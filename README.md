@@ -2,14 +2,14 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-Version `0.3.1` build `13` runs one app instance per user and keeps Quit responsive while sleep restoration finishes. It saves both power-source choices. Battery operation starts disabled until you select it. Approve helper installation once; ordinary switching and quitting use the installed authenticated helper without confirmation dialogs. Updating, repairing, or removing that privileged installation can still require macOS authorization.
+Version `0.3.2` build `14` runs one app instance per user and keeps Quit responsive while sleep restoration finishes. It saves both power-source choices. Battery operation starts disabled until you select it. Approve helper installation once; ordinary switching and quitting use the installed authenticated helper without confirmation dialogs. Updating, repairing, or removing that privileged installation can still require macOS authorization.
 
-Open LidSwitch again from Finder or Spotlight to show its controls in a standard window. Closing that window leaves the menu bar app running.
+Click the LidSwitch icon in the menu bar or in Thaw to open the controls. Finder and Spotlight open the same window. The icon keeps its place when the power status changes. Closing that window leaves the menu bar app running.
 
 ## Safety model
 
 - Protection is off after install, app launch, login, or reboot. Source choices persist; the master switch does not automatically turn on at launch.
-- First setup installs helper version `13` into the root-owned `Current` release directory and removes old startup artifacts. An unavailable installation offers **Repair Helper**.
+- First setup installs helper version `14` into the root-owned `Current` release directory and removes old startup artifacts. An unavailable installation offers **Repair Helper**.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.
