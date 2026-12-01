@@ -19,6 +19,8 @@ extension HelperControlError: LocalizedError {
             switch reason {
             case "containment-pending", "containment-extinction-unproven":
                 return "The helper cannot prove that an earlier power-setting process has stopped. Sleep restoration remains blocked for safety."
+            case "containment-extinguished-explicit-recovery-required":
+                return "The earlier power-setting process has stopped, but the helper could not verify the saved sleep settings."
             default:
                 return "The helper could not safely complete this request."
             }
@@ -38,6 +40,7 @@ extension HelperControlError: LocalizedError {
             return status == Int32(LS_XPC_STATUS_AUTHENTICATION_OR_PROTOCOL_FAILURE.rawValue)
         case let .rejected(reason):
             return reason == "containment-extinction-unproven"
+                || reason == "containment-extinguished-explicit-recovery-required"
         case .indeterminateTransport:
             return false
         }
@@ -46,6 +49,12 @@ extension HelperControlError: LocalizedError {
 
 enum HelperRestoreGuidance {
     static let repairDetail = "Normal sleep has not been verified. Choose Repair Helper to run the administrator recovery check. Keep LidSwitch open until restoration is verified."
+
+    static func nextStep(requiresRepair: Bool) -> String {
+        requiresRepair
+            ? "Keep LidSwitch open and choose Repair Helper. macOS will ask for administrator approval."
+            : "Keep LidSwitch open and try Restore Sleep again."
+    }
 
     static func failureDetail(_ error: Error) -> String {
         (error as? HelperControlError)?.errorDescription

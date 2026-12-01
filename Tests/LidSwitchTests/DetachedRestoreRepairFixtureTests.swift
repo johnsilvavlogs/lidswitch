@@ -78,6 +78,23 @@ final class DetachedRestoreRepairFixtureTests: XCTestCase {
     }
 
     @MainActor
+    func testQuitOffersTheVisibleRepairActionWhenAnExpiredSessionCannotBeVerified() async {
+        let fixture = Fixture(reason: "containment-pending")
+        fixture.update { $0.restoreError = .rejected("containment-extinguished-explicit-recovery-required") }
+        let controller = makeController(fixture)
+        controller.refresh()
+        await settle(controller)
+
+        var allowedToQuit: Bool?
+        controller.prepareForSystemTermination { allowedToQuit = $0 }
+        await settle(controller)
+        XCTAssertEqual(allowedToQuit, false)
+        XCTAssertEqual(controller.primaryAction, .prepareHelper)
+        XCTAssertTrue(controller.errorMessage?.contains("choose Repair Helper") == true)
+        XCTAssertEqual(fixture.read { $0.repairs }, 0)
+    }
+
+    @MainActor
     func testInterruptedRestoreStaysPromptFreeAndCanConvergeOnRetry() async {
         let fixture = Fixture(reason: "recovery-required")
         fixture.update { $0.restoreError = .indeterminateTransport(60) }

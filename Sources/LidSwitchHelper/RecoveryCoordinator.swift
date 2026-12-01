@@ -122,6 +122,57 @@ final class RecoveryCoordinator {
         } ?? false
     }
 
+    /// Explicit RESTORE may finish an already applied rollback once the
+    /// contained process is proved extinct, or resume a prior terminal cleanup.
+    /// Incomplete readback leaves the recovery evidence in place.
+    func finishVerifiedRollback(
+        store: RecoveryAuthorityStore,
+        transaction: VerifiedRootStateDirectory.Transaction,
+        terminalReason: String,
+        activeSession: UUID? = nil,
+        matchingActiveState: (AppliedState) -> Bool = { _ in true }
+    ) -> RecoveryAssessment? {
+        guard case let .valid(proof) = store.proofRecord(),
+              proof == .containmentExtinguished || (proof.kind == .terminal && proof.sessionID == activeSession)
+        else { return nil }
+        let applied = store.appliedRecord()
+        // The sessionless, no-applied case uses the existing detached idle
+        // assessment, including its empty-ledger requirement.
+        if applied == .missing, activeSession == nil { return nil }
+
+        let unverified: RecoveryAssessment = .recoveryRequired(RecoveryProof.containmentExtinguished.reason)
+        let state: AppliedState
+        switch applied {
+        case let .privateAuthority(current): state = current
+        // Interruption after terminal proof publication may have already moved
+        // the applied record to its exact recovery quarantine.
+        case let .quarantinedApplied(current) where proof.kind == .terminal: state = current
+        default: return unverified
+        }
+
+        guard store.containmentReceiptRecord() == .absent,
+              store.authorityRootInventoryIsSafe,
+              store.journalRecord() == .absent,
+              store.recoveryBudgetRecord() != .invalid,
+              state.isReconnectable,
+              let owner = state.owner,
+              owner.euid == configuration.expectedOwnerUID,
+              owner.bootID == bootIdentity(),
+              (activeSession == nil || state.sessionID == activeSession),
+              matchingActiveState(state),
+              case let .privateAuthority(terminalEntries, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
+              terminalEntries.last == state.sessionID,
+              case .privateAuthority = store.ledger(RecoveryAuthorityStore.reservationBasename),
+              let snapshot = strictSnapshot(),
+              !snapshot.sleepDisabled,
+              (state.originalACSleep == nil || snapshot.acSleepMinutes == state.originalACSleep),
+              (state.originalBatterySleep == nil || snapshot.batterySleepMinutes == state.originalBatterySleep)
+        else { return unverified }
+
+        let reason = proof.kind == .terminal ? proof.reason : terminalReason
+        return finishTerminalRollback(state, store, transaction, reason: reason)
+    }
+
     func recoverWithinTransaction(
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction,
@@ -914,6 +965,15 @@ final class RecoveryCoordinator {
             )
         }
 
+        return finishTerminalRollback(state, store, transaction, reason: reason)
+    }
+
+    private func finishTerminalRollback(
+        _ state: AppliedState,
+        _ store: RecoveryAuthorityStore,
+        _ transaction: VerifiedRootStateDirectory.Transaction,
+        reason: String
+    ) -> RecoveryAssessment {
         let proof = RecoveryProof(kind: .terminal, sessionID: state.sessionID, reason: reason)
         let proofOutcome: RecoveryPublicationOutcome
         if case let .valid(prior) = store.proofRecord(), prior.kind == .migrated {
@@ -1149,7 +1209,7 @@ final class RecoveryCoordinator {
             // fresh, known-power safe-idle snapshot and empty session ledgers;
             // no generic recovery-required proof is reclassified.
             guard permitDetachedContainmentRecovery,
-                  proof.reason == "containment-extinguished-explicit-recovery-required",
+                  proof == .containmentExtinguished,
                   terminalEntries.isEmpty,
                   reservationEntries.isEmpty
             else { return .recoveryRequired(proof.reason) }
@@ -1274,20 +1334,13 @@ final class RecoveryCoordinator {
               store.advanceContainmentReceipt(expected: closed, next: extinct, transaction),
               case let .valid(current) = store.containmentReceiptRecord(), current == extinct
         else { return false }
-        // Preserve an existing terminal/migrated proof; otherwise durably
-        // require explicit recovery before removing the fence, so no
-        // reconnect/begin path can auto-rearm.
+        // Preserve a verified non-recovery proof. Otherwise require explicit
+        // recovery before removing the fence so reconnect/begin stay blocked.
         switch store.proofRecord() {
         case .absent, .invalid:
-            guard store.markRecoveryRequired(
-                "containment-extinguished-explicit-recovery-required",
-                transaction
-            ).isVerified else { return false }
+            guard store.publishProof(.containmentExtinguished, transaction).isVerified else { return false }
         case let .valid(current) where current.kind == .recoveryRequired:
-            guard store.markRecoveryRequired(
-                "containment-extinguished-explicit-recovery-required",
-                transaction
-            ).isVerified else { return false }
+            guard store.publishProof(.containmentExtinguished, transaction).isVerified else { return false }
         case .valid: break
         }
         return store.removeContainmentReceipt(expected: extinct, transaction) == .removed

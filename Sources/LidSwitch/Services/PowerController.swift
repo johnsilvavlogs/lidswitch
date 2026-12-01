@@ -2210,9 +2210,7 @@ final class PowerController: ObservableObject {
                     self.restoreRequiresHelperRepair = recoveryRequiresRepair
                     let detail = recoveryFailureMessage
                         ?? "macOS still reports an active sleep override."
-                    let action = self.restoreRequiresHelperRepair
-                        ? "Keep LidSwitch open and choose Repair Helper. macOS will ask for administrator approval."
-                        : "Keep LidSwitch open and try Restore Sleep again."
+                    let action = HelperRestoreGuidance.nextStep(requiresRepair: self.restoreRequiresHelperRepair)
                     self.alert = .installedHelperRestoreFailure(message: "Normal sleep has not been verified. \(detail) \(action)")
                     self.announce(self.errorMessage ?? "System sleep restoration could not be verified.")
                 }
@@ -2462,6 +2460,7 @@ final class PowerController: ObservableObject {
                 for: expectedOwner, snapshotProviders: snapshotProviders, waiter: safeRollbackWaiter
             )
             var recoveryFailureMessage: String?
+            var recoveryRequiresRepair = false
             if !(expectedOwner?.provesFullRollback(next) == true
                     || expectedOwner?.hasAuthenticatedTerminalProof == true
                     || (expectedOwner == nil && Self.isVerifiedSafeIdle(next))) {
@@ -2474,6 +2473,7 @@ final class PowerController: ObservableObject {
                     self.snapshotProviders.invalidateInventory()
                     next = safeRollbackWaiter()
                 } catch {
+                    recoveryRequiresRepair = (error as? HelperControlError)?.requiresInlineRepair == true
                     let detail = (error as NSError).localizedDescription
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     recoveryFailureMessage = detail.isEmpty
@@ -2499,6 +2499,7 @@ final class PowerController: ObservableObject {
                 }
                 if restored {
                     self.releaseCleanupOwnership(expectedOwner, afterSafeSnapshot: next)
+                    self.restoreRequiresHelperRepair = false
                     if let savedPreferenceFailure {
                         self.alert = .operationFailure(message: savedPreferenceFailure)
                         self.announce(savedPreferenceFailure)
@@ -2515,9 +2516,11 @@ final class PowerController: ObservableObject {
                     }
                 } else {
                     self.keepAwakeRequested = false
+                    self.restoreRequiresHelperRepair = self.restoreRequiresHelperRepair || recoveryRequiresRepair
                     let detail = recoveryFailureMessage
                         ?? "macOS still reports an active sleep override."
-                    self.alert = .operationFailure(message: "LidSwitch stopped renewing the session, but safe idle was not proved. \(detail) Keep LidSwitch open and retry Restore Sleep.")
+                    let action = HelperRestoreGuidance.nextStep(requiresRepair: self.restoreRequiresHelperRepair)
+                    self.alert = .installedHelperRestoreFailure(message: "Normal sleep has not been verified. \(detail) \(action)")
                     self.announce(self.errorMessage ?? "Restore required before quitting.")
                     if terminationReplyID == nil { self.refresh(forceFresh: true) }
                 }

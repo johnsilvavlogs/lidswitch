@@ -11,7 +11,7 @@
   ],
   "properties": {
     "releaseTag": {
-      "const": "v0.3.2"
+      "const": "v0.3.3"
     },
     "repository": {
       "const": "johnsilvavlogs/lidswitch"
