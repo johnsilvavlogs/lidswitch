@@ -1239,6 +1239,14 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
     }
 
     func testExpiredSessionRestoreReconcilesExtinctContainmentWithoutAnotherPowerSetter() throws {
+        try verifyExpiredSessionRestore(afterRelaunch: false)
+    }
+
+    func testRelaunchedAppRestoresExpiredSessionOnlyAfterTheFormerOwnerIsGone() throws {
+        try verifyExpiredSessionRestore(afterRelaunch: true)
+    }
+
+    private func verifyExpiredSessionRestore(afterRelaunch: Bool) throws {
         let fixture = try Fixture()
         defer { fixture.dispose() }
         let clock = IntegerBox()
@@ -1250,6 +1258,7 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         relaunchedPeer.start_tvsec += 1
         let originalPID = peer.pid
         let originalPeerIsLive = IntegerBox()
+        let originalPIDIsAbsent = IntegerBox()
         originalPeerIsLive.set(1)
         let authority = HelperSessionAuthority(
             configuration: fixture.configuration,
@@ -1258,7 +1267,7 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
             statusProjectionWriter: { task, _ in fixture.statusWriteOutcome(task: task) },
             monotonicNow: { TimeInterval(clock.value) },
             peerIsLive: { $0.pid != originalPID || originalPeerIsLive.value != 0 },
-            peerPIDIsAbsent: { $0 == originalPID && originalPeerIsLive.value == 0 },
+            peerPIDIsAbsent: { $0 == originalPID && originalPIDIsAbsent.value != 0 },
             bootIdentity: { Self.boot },
             timerStarter: { _ in NSObject() },
             recoveryCoordinatorFactory: { fixture.coordinator }
@@ -1349,8 +1358,19 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         XCTAssertEqual(fixture.store.appliedRecord(), retainedApplied)
         XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
 
-        originalPeerIsLive.set(0)
-        let restored = authority.handle(connection: 5, peer: relaunchedPeer, operation: restoreOperation,
+        let requestingPeer = afterRelaunch ? relaunchedPeer : peer
+        if afterRelaunch {
+            originalPeerIsLive.set(0)
+            // A failed identity match can also mean the old PID was reused.
+            let uncertainOwner = authority.handle(connection: 5, peer: requestingPeer, operation: restoreOperation,
+                                                  sessionID: detachedSession)
+            XCTAssertNotEqual(uncertainOwner.result, 0)
+            XCTAssertEqual(uncertainOwner.state, HelperControlReply.State.recoveryRequired.rawValue)
+            XCTAssertEqual(fixture.store.appliedRecord(), retainedApplied)
+            XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+            originalPIDIsAbsent.set(1)
+        }
+        let restored = authority.handle(connection: 6, peer: requestingPeer, operation: restoreOperation,
                                         sessionID: detachedSession)
         XCTAssertEqual(restored.result, 0)
         XCTAssertEqual(restored.state, HelperControlReply.State.terminal.rawValue)
@@ -1366,13 +1386,13 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         XCTAssertTrue(fixture.waitForStatusProjectionDrain())
 
         let nextSession = UUID()
-        let next = authority.handle(connection: 6, peer: relaunchedPeer, operation: beginOperation,
+        let next = authority.handle(connection: 7, peer: requestingPeer, operation: beginOperation,
                                     sessionID: nextSession, powerPolicy: .all)
         XCTAssertEqual(next.result, 0)
         XCTAssertEqual(next.state, HelperControlReply.State.active.rawValue)
         XCTAssertTrue(fixture.waitForStatusProjectionDrain())
         clock.set(clock.value + 1)
-        let renewed = authority.handle(connection: 6, peer: relaunchedPeer, operation: UInt32(LS_OPERATION_RENEW.rawValue),
+        let renewed = authority.handle(connection: 7, peer: requestingPeer, operation: UInt32(LS_OPERATION_RENEW.rawValue),
                                        sessionID: nextSession)
         XCTAssertEqual(renewed.result, 0)
         XCTAssertGreaterThan(renewed.expiryMonotonic, next.expiryMonotonic)
