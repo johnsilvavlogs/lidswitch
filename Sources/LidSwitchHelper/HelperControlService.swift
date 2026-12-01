@@ -138,6 +138,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
     // without weakening production's public-kernel peer capture/recheck.
     private let monotonicNow: () -> TimeInterval
     private let peerIsLive: (Peer) -> Bool
+    private let peerPIDIsAbsent: (pid_t) -> Bool
     private let bootIdentity: () -> String?
     private var activeSession: UUID?
     private var activeConnection: UInt64?
@@ -192,7 +193,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
          peerIsLive: @escaping (ls_peer_identity_t) -> Bool = { raw in
             var value = raw
             return ls_peer_identity_is_live(&value)
-         }, bootIdentity: @escaping () -> String? = BootIdentity.current,
+         }, peerPIDIsAbsent: @escaping (pid_t) -> Bool = HelperSessionAuthority.systemPeerPIDIsAbsent,
+         bootIdentity: @escaping () -> String? = BootIdentity.current,
          timerStarter: @escaping HelperTimerStarter = HelperSessionAuthority.startSystemTimer,
          recoveryCoordinatorFactory: (() -> RecoveryCoordinator)? = nil,
          activationAllowed: Bool = true) {
@@ -212,6 +214,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         self.monotonicNow = monotonicNow
         self.peerIsLive = { peer in peerIsLive(peer.cValue) }
+        self.peerPIDIsAbsent = peerPIDIsAbsent
         self.bootIdentity = bootIdentity
         self.timerStarter = timerStarter
         self.recoveryCoordinatorFactory = recoveryCoordinatorFactory ?? {
@@ -426,6 +429,16 @@ final class HelperSessionAuthority: @unchecked Sendable {
         return timer as AnyObject
     }
 
+    private static func systemPeerPIDIsAbsent(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        var info = proc_bsdinfo()
+        errno = 0
+        // Include zombies. Missing identity, a reused PID, and a failed
+        // kernel read are all weaker evidence than an explicit ESRCH.
+        let count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+        return count <= 0 && errno == ESRCH
+    }
+
     func handle(connection: UInt64, peer rawPeer: ls_peer_identity_t?, operation: UInt32, sessionID: UUID,
                 powerPolicy: SessionPowerPolicy = .pluggedInOnly) -> AuthorityReply {
         lock.lock(); defer { lock.unlock() }
@@ -456,9 +469,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
             registerAuthorityUnavailableIfActive()
             return snapshot(result: 75, reason: "unsafe-root-state-directory", requested: sessionID)
         }
-        // A detached RESTORE is the app's prompt-free recovery path. It may
-        // only retire an already-ambiguous containment receipt after exact
-        // extinction proof; it never sends a signal or retries a power setter.
+        // Check exact extinction for an explicit RESTORE before entering the
+        // root transaction. This attempt has no signal or power setter path.
         if detachedRestoreOperation {
             _ = RecoveryCoordinator.reconcileExtinctExpiredContainment(store: store)
         }
@@ -493,17 +505,16 @@ final class HelperSessionAuthority: @unchecked Sendable {
     ) -> AuthorityReply {
         if store.containmentReceiptRecord() != .absent {
             recoveryRequired = true
-            if operation == UInt32(LS_OPERATION_SNAPSHOT.rawValue) {
-                return snapshot(result: 75, reason: "containment-pending", requested: sessionID)
-            }
-            return snapshot(result: 75, reason: "containment-pending", requested: sessionID)
+            let replySession = operation == UInt32(LS_OPERATION_RESTORE.rawValue) ? activeSession ?? sessionID : sessionID
+            return snapshot(result: 75, reason: "containment-pending", requested: replySession)
         }
         // Administrator recovery can terminalize the durable generation while
         // this helper process still has its former owner cached in memory.
         // Adopt only the complete private terminal proof; never re-enter power
         // rollback after that proof has already removed the applied authority.
         if let terminal = adoptDurableTerminalForActiveSession(store: store) {
-            return snapshot(result: 75, reason: terminal.reason, requested: terminal.sessionID)
+            let replySession = operation == UInt32(LS_OPERATION_RESTORE.rawValue) ? terminal.sessionID : sessionID
+            return snapshot(result: 75, reason: terminal.reason, requested: replySession)
         }
         switch operation {
         case UInt32(LS_OPERATION_BEGIN.rawValue):
@@ -814,11 +825,48 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard let activeSession else {
             return restoreActive(reason: "peer-restore", store: store, transaction: transaction)
         }
-        guard activePeer == peer else {
+        guard let activePeer else {
             return snapshot(result: 77, reason: "terminal-peer-mismatch", requested: activeSession)
         }
-        guard activeConnection == connection || connection > connectionHighWatermark else {
+        let samePeer = activePeer == peer
+        let containmentProof = RecoveryProof.containmentExtinguished
+        if !samePeer {
+            guard monotonicNow() >= expiry,
+                  !peerIsLive(activePeer),
+                  store.proofRecord() == .valid(containmentProof)
+            else { return snapshot(result: 77, reason: "terminal-peer-mismatch", requested: activeSession) }
+        }
+        guard connection > connectionHighWatermark || (samePeer && activeConnection == connection) else {
             return snapshot(result: 77, reason: "terminal-connection-replay", requested: activeSession)
+        }
+        if !samePeer, !peerPIDIsAbsent(activePeer.pid) {
+            return snapshot(result: 75, reason: containmentProof.reason, requested: Self.zeroUUID)
+        }
+        if let outcome = recoveryCoordinatorFactory().finishVerifiedRollback(
+            store: store,
+            transaction: transaction,
+            terminalReason: rollbackRetry?.reason ?? "peer-restore",
+            activeSession: activeSession,
+            matchingActiveState: { state in
+                guard let boot = self.bootIdentity() else { return false }
+                return state.owner == activePeer.owner(bootID: boot)
+                    && state.leaseExpiryMonotonic == self.expiry
+                    && state.powerPolicy == self.activePowerPolicy
+            }
+        ) {
+            if case let .terminalIdle(session, reason) = outcome {
+                return completeActiveRestore(session: session, reason: reason, result: 0)
+            }
+            recoveryRequired = true
+            if case let .recoveryRequired(reason) = outcome {
+                return snapshot(result: 75, reason: reason, requested: Self.zeroUUID)
+            }
+            return snapshot(result: 75, reason: "rollback-unverified", requested: Self.zeroUUID)
+        }
+        // A relaunched app may verify a finished rollback. It cannot take
+        // ownership of the old session or reach its ordinary setter path.
+        guard samePeer else {
+            return snapshot(result: 75, reason: containmentProof.reason, requested: Self.zeroUUID)
         }
         return restoreActive(reason: "peer-restore", store: store, transaction: transaction)
     }
@@ -1217,10 +1265,14 @@ final class HelperSessionAuthority: @unchecked Sendable {
             registerRollbackFailure(reason: reason, kind: retryKind, publishStatus: true)
             return snapshot(result: 75, reason: "rollback-unverified", requested: session)
         }
+        return completeActiveRestore(session: session, reason: terminalReason, result: terminalResult)
+    }
+
+    private func completeActiveRestore(session: UUID, reason: String, result: Int32) -> AuthorityReply {
         activeSession = nil; activeConnection = nil; activePeer = nil; reconnectDeadline = nil; expiry = 0
         rollbackRetry = nil; recoveryRequired = false
-        hydrateTerminal(session: session, reason: terminalReason)
-        return snapshot(result: terminalResult, reason: terminalReason, requested: session)
+        hydrateTerminal(session: session, reason: reason)
+        return snapshot(result: result, reason: reason, requested: session)
     }
 
     /// An authenticated app that has no bound generation can ask its installed
@@ -1232,7 +1284,12 @@ final class HelperSessionAuthority: @unchecked Sendable {
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> AuthorityReply {
-        let outcome = recoveryCoordinatorFactory().recoverWithinTransaction(
+        let coordinator = recoveryCoordinatorFactory()
+        let outcome = coordinator.finishVerifiedRollback(
+            store: store,
+            transaction: transaction,
+            terminalReason: "detached-user-restore"
+        ) ?? coordinator.recoverWithinTransaction(
             store: store,
             transaction: transaction,
             intent: .userRestore,
@@ -1527,12 +1584,14 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private func snapshot(result: Int32, reason: String, requested: UUID) -> AuthorityReply {
         let source = power.powerSource()
         let isPriorTerminal = activeSession == nil && lastTerminalSession == requested
-        return AuthorityReply(result: result, reason: isPriorTerminal ? lastTerminalReason : reason, sessionID: activeSession ?? requested,
-                              expiryMonotonic: activeSession == nil ? 0 : expiry,
-                              // A rejected pristine/idle request is not a
-                              // terminal authority claim. Only the exact
-                              // retained terminal generation receives state 2.
-                              state: recoveryRequired ? 3 : (activeSession == nil ? (isPriorTerminal ? 2 : 0) : 1),
+        // Only active authority carries a lease. A cached session awaiting
+        // recovery must not override the request binding or expiry on the wire.
+        let rejectedExpiredLease = result != 0 && activeSession != nil && monotonicNow() >= expiry
+        let state: UInt32 = (recoveryRequired || rejectedExpiredLease) ? 3 : (activeSession == nil ? (isPriorTerminal ? 2 : 0) : 1)
+        return AuthorityReply(result: result, reason: isPriorTerminal ? lastTerminalReason : reason,
+                              sessionID: state == 1 ? activeSession ?? requested : requested,
+                              expiryMonotonic: state == 1 ? expiry : 0,
+                              state: state,
                               power: source == .ac ? 1 : (source == .battery ? 2 : 0),
                               sleepDisabled: power.sleepDisabled() ?? false,
                               acSleepMinutes: power.acSleepMinutes() ?? -1,

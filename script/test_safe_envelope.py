@@ -88,7 +88,7 @@ STATIC_DATA_FREEZE = {
     "script/run_swift_tests_safely.sh": ("3ed759e0bec484870885cf69f8cdee54a0cbe5e042cacc66e83ede0a0bd047a4", 7714),
     "script/run_swift_build_safely.sh": ("e3ea1a4b22d18c9fe427c33a704f429f63a8565d712890188d48aef7a69d01bd", 9673),
     "script/benchmark_baseline.sh": ("700a32f104aa0e7e849b644f0574e7dab5784173860e64f0660a0619bd6437aa", 3894),
-    "script/source_snapshot_manifest.jsonl": ("e3784291a9ddbb758998fd30af891c0d79505a6352ff2f766a3884e5c257b7e5", 3578),
+    "script/source_snapshot_manifest.jsonl": ("05241d1d32b8dafe3946cfb08355956c98d45a96fe1f6206b664a1d90cf9d1aa", 3578),
     # This document embeds the external self-test digest, so embedding its own
     # digest here would create a circular freeze. It is descriptor-read as data;
     # the canonical bootstrap-provided self digest and the manager's manifest

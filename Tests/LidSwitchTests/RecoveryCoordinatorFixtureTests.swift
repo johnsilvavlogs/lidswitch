@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import LidSwitchXPCBridge
 import XCTest
+@testable import LidSwitch
 @testable import LidSwitchCore
 @testable import LidSwitchHelper
 
@@ -1235,6 +1236,146 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         authority.reconcileForTesting()
         XCTAssertEqual(fixture.power.setCalls, ["sleep=0"],
                        "a tick must preserve the same no-second-setter fence")
+    }
+
+    func testExpiredSessionRestoreReconcilesExtinctContainmentWithoutAnotherPowerSetter() throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        let clock = IntegerBox()
+        clock.set(100)
+        var peer = ls_peer_identity_t()
+        XCTAssertTrue(ls_peer_identity_for_current_process(&peer))
+        var relaunchedPeer = peer
+        relaunchedPeer.pid += 1
+        relaunchedPeer.start_tvsec += 1
+        let originalPID = peer.pid
+        let originalPeerIsLive = IntegerBox()
+        originalPeerIsLive.set(1)
+        let authority = HelperSessionAuthority(
+            configuration: fixture.configuration,
+            power: fixture.power,
+            recoveryStoreFactory: { _ in fixture.store },
+            statusProjectionWriter: { task, _ in fixture.statusWriteOutcome(task: task) },
+            monotonicNow: { TimeInterval(clock.value) },
+            peerIsLive: { $0.pid != originalPID || originalPeerIsLive.value != 0 },
+            peerPIDIsAbsent: { $0 == originalPID && originalPeerIsLive.value == 0 },
+            bootIdentity: { Self.boot },
+            timerStarter: { _ in NSObject() },
+            recoveryCoordinatorFactory: { fixture.coordinator }
+        )
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        let originalSession = UUID()
+        let beginOperation = UInt32(LS_OPERATION_BEGIN.rawValue)
+        let restoreOperation = UInt32(LS_OPERATION_RESTORE.rawValue)
+        let detachedSession = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        fixture.power.battery = 12
+        let started = authority.handle(connection: 1, peer: peer, operation: beginOperation,
+                                       sessionID: originalSession, powerPolicy: .all)
+        XCTAssertEqual(started.result, 0)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        try fixture.activateStore(lockTimeout: 0)
+        fixture.power.setCalls.removeAll()
+
+        let identity = ContainedProcessIdentity(pid: Int32.max - 9, startSeconds: 10, startMicroseconds: 1)
+        let rootDeadline = UInt64(MonotonicClock.seconds() * 1_000_000_000)
+        let cleanupDeadline = rootDeadline + 30_000_000_000
+        let receipt = ContainedProcessReceipt(
+            token: UUID(), executable: "/usr/bin/pmset", commandFingerprint: "0123456789abcdef",
+            leader: identity, members: [.init(identity: identity, executable: "/usr/bin/pmset", commandFingerprint: "0123456789abcdef")],
+            processGroupID: identity.pid, sessionID: identity.pid - 1,
+            rootDeadlineNanoseconds: rootDeadline, cleanupDeadlineNanoseconds: cleanupDeadline,
+            phase: .term, termSignalIssued: true,
+            cleanupOwnerToken: UUID(), ownerDeadlineNanoseconds: cleanupDeadline
+        )
+        fixture.power.batterySetContainmentFailure = receipt
+        clock.set(Int(started.expiryMonotonic) + 1)
+        authority.reconcileForTesting()
+        let rollbackSetters = ["sleep=0", "ac=10", "battery=12"]
+        XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+        XCTAssertEqual(fixture.store.proof()?.reason, "containment-pending")
+        XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename)?.last, originalSession)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        // Stand in for the command runner's persisted handoff without spawning a real child.
+        XCTAssertEqual(fixture.store.withTransaction { fixture.store.publishInitialContainmentReceipt(receipt, $0) }, true)
+        let retainedApplied = fixture.store.appliedRecord()
+        guard case .privateAuthority = retainedApplied else { return XCTFail("Expected the expired applied authority to remain") }
+
+        let pending = authority.handle(connection: 2, peer: peer, operation: restoreOperation, sessionID: detachedSession)
+        XCTAssertNotEqual(pending.result, 0)
+        XCTAssertEqual(pending.reason, "containment-pending")
+        XCTAssertEqual(pending.state, HelperControlReply.State.recoveryRequired.rawValue)
+        XCTAssertEqual(pending.sessionID, originalSession)
+        let pendingState = try XCTUnwrap(HelperControlReply.State(rawValue: pending.state))
+        XCTAssertNoThrow(try RawHelperControlClient.validateRejectedReply(
+            operation: restoreOperation, requestedSessionID: detachedSession, replySessionID: pending.sessionID,
+            state: pendingState, expiryMonotonic: pending.expiryMonotonic
+        ))
+        XCTAssertEqual(fixture.store.containmentReceiptRecord(), .valid(receipt))
+        XCTAssertEqual(fixture.store.appliedRecord(), retainedApplied)
+        XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+
+        let snapshotOperation = UInt32(LS_OPERATION_SNAPSHOT.rawValue)
+        let requestedSession = UUID()
+        let rejectedSnapshot = authority.handle(connection: 2, peer: peer, operation: snapshotOperation,
+                                                sessionID: requestedSession)
+        XCTAssertNotEqual(rejectedSnapshot.result, 0)
+        XCTAssertEqual(rejectedSnapshot.sessionID, requestedSession)
+        let rejectedSnapshotState = try XCTUnwrap(HelperControlReply.State(rawValue: rejectedSnapshot.state))
+        XCTAssertNoThrow(try RawHelperControlClient.validateRejectedReply(
+            operation: snapshotOperation, requestedSessionID: requestedSession, replySessionID: rejectedSnapshot.sessionID,
+            state: rejectedSnapshotState, expiryMonotonic: rejectedSnapshot.expiryMonotonic
+        ))
+
+        XCTAssertTrue(RecoveryCoordinator.reconcileExtinctExpiredContainment(
+            store: fixture.store, clock: { cleanupDeadline + 1 }, cleanupStep: { _, _, _ in .extinguished }
+        ))
+        XCTAssertEqual(fixture.store.containmentReceiptRecord(), .absent)
+        fixture.power.battery = 7
+        let conflict = authority.handle(connection: 3, peer: peer, operation: restoreOperation, sessionID: detachedSession)
+        XCTAssertNotEqual(conflict.result, 0)
+        XCTAssertEqual(conflict.state, HelperControlReply.State.recoveryRequired.rawValue)
+        let conflictState = try XCTUnwrap(HelperControlReply.State(rawValue: conflict.state))
+        XCTAssertNoThrow(try RawHelperControlClient.validateRejectedReply(
+            operation: restoreOperation, requestedSessionID: detachedSession, replySessionID: conflict.sessionID,
+            state: conflictState, expiryMonotonic: conflict.expiryMonotonic
+        ))
+        XCTAssertEqual(fixture.store.appliedRecord(), retainedApplied)
+        XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+
+        fixture.power.battery = 12
+        let liveOwnerRejection = authority.handle(connection: 4, peer: relaunchedPeer, operation: restoreOperation,
+                                                  sessionID: detachedSession)
+        XCTAssertNotEqual(liveOwnerRejection.result, 0)
+        XCTAssertEqual(fixture.store.appliedRecord(), retainedApplied)
+        XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+
+        originalPeerIsLive.set(0)
+        let restored = authority.handle(connection: 5, peer: relaunchedPeer, operation: restoreOperation,
+                                        sessionID: detachedSession)
+        XCTAssertEqual(restored.result, 0)
+        XCTAssertEqual(restored.state, HelperControlReply.State.terminal.rawValue)
+        XCTAssertEqual(restored.sessionID, originalSession)
+        let restoredState = try XCTUnwrap(HelperControlReply.State(rawValue: restored.state))
+        XCTAssertNoThrow(try RawHelperControlClient.validateSuccessfulReply(
+            operation: restoreOperation, requestedSessionID: detachedSession, replySessionID: restored.sessionID,
+            state: restoredState, expiryMonotonic: restored.expiryMonotonic
+        ))
+        XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+        XCTAssertEqual(fixture.store.proof()?.kind, .terminal)
+        XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+
+        let nextSession = UUID()
+        let next = authority.handle(connection: 6, peer: relaunchedPeer, operation: beginOperation,
+                                    sessionID: nextSession, powerPolicy: .all)
+        XCTAssertEqual(next.result, 0)
+        XCTAssertEqual(next.state, HelperControlReply.State.active.rawValue)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        clock.set(clock.value + 1)
+        let renewed = authority.handle(connection: 6, peer: relaunchedPeer, operation: UInt32(LS_OPERATION_RENEW.rawValue),
+                                       sessionID: nextSession)
+        XCTAssertEqual(renewed.result, 0)
+        XCTAssertGreaterThan(renewed.expiryMonotonic, next.expiryMonotonic)
     }
 
     func testProjectionGenerationWatermarkSurvivesTaskRemoval() throws {
@@ -3132,6 +3273,7 @@ private final class RecoveryFixturePower: HelperPowerSystem {
     var skipNextBatteryRead = false
     var throwBeforeSleepMutation = false
     var throwAfterSleepMutation = false
+    var batterySetContainmentFailure: ContainedProcessReceipt?
 
     func powerSource() -> HelperPowerSource { source }
     func sleepDisabled() -> Bool? { disabled }
@@ -3174,6 +3316,10 @@ private final class RecoveryFixturePower: HelperPowerSystem {
     func setBatterySleepMinutes(_ minutes: Int) throws {
         setCalls.append("battery=\(minutes)")
         battery = minutes
+        if let receipt = batterySetContainmentFailure {
+            batterySetContainmentFailure = nil
+            throw HelperPowerMutationError.containmentPending(receipt)
+        }
     }
 
     func prepareForOwnedMutation(_ mutation: Mutation) {

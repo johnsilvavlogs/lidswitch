@@ -60,6 +60,12 @@ struct RecoveryProof: Equatable {
     let sessionID: UUID?
     let reason: String
 
+    static let containmentExtinguished = RecoveryProof(
+        kind: .recoveryRequired,
+        sessionID: nil,
+        reason: "containment-extinguished-explicit-recovery-required"
+    )
+
     var detachedTransitionDisposition: DetachedTransitionDisposition? {
         guard kind == .detachedTransitionPending else { return nil }
         return .init(sessionID: sessionID, reason: reason)
@@ -1926,10 +1932,7 @@ final class RecoveryAuthorityStore {
         case .detached:
             let isDetachedSafe = current.kind == .detachedSafeIdle
                 && current.sessionID == nil
-            let isExactContainmentFence = current.kind == .recoveryRequired
-                && current.sessionID == nil
-                && current.reason == "containment-extinguished-explicit-recovery-required"
-            guard (isDetachedSafe || isExactContainmentFence),
+            guard (isDetachedSafe || current == .containmentExtinguished),
                   terminalEntries.isEmpty,
                   reservationEntries.isEmpty
             else { return .notPublished(.parser) }
