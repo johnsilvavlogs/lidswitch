@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.4.1` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.4.2` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -9,7 +9,7 @@ LidSwitch `0.4.1` is a SwiftPM menu bar app with four targets:
 
 ## Session flow
 
-1. The user prepares helper version `23` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `24` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. The master switch starts a session for the selected **Plugged in** or **On battery** sources. The selection persists across launches. Activation requires a new request.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
@@ -148,8 +148,14 @@ isolated helper/XPC canary must inject inventory races, PID reuse, process
 members, failed status writes, and restart timing before any release-readiness
 claim is made.
 
+## Local session history
+
+The first heartbeat can read the previous session’s status before the helper publishes the new file. After an authenticated start, the event-driven observer allows one normal polling interval for that first publication before recording a missing status. A fresh match ends that allowance immediately. Power, termination, lease expiry and renewal checks run from the first observation.
+
+The app groups routine renewals into five-minute summaries. At the entry limit, start, failure and stop events take priority over summaries. When the existing history is private and a new summary would be discarded immediately, the writer leaves the file alone. Permission repairs and interrupted writes still pass through the full write and verification sequence. Failed saves share one scheduled retry with exponential backoff. A successful explicit flush cancels that retry.
+
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.1`, `CFBundleVersion=23`, and helper version `23` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.2`, `CFBundleVersion=24`, and helper version `24` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.
