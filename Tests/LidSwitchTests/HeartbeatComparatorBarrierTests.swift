@@ -198,6 +198,36 @@ final class HeartbeatComparatorBarrierTests: XCTestCase {
         XCTAssertEqual(entries.map(\.sessionID), [sessionID.uuidString.lowercased()])
     }
 
+    func testForcedDiagnosticFlushesShareOneRetryAndCancelItAfterRecovery() throws {
+        let root = try TestSandbox.makeDirectory(label: "diagnostic-single-retry").url
+        let file = root.appendingPathComponent("history.json")
+        let unavailable = BarrierBox(true)
+        let writes = BarrierBox(0)
+        let store = SessionDiagnosticStore(file: file, publisher: { data in
+            if unavailable.value { throw POSIXError(.EIO) }
+            try data.write(to: file)
+            guard chmod(file.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+            writes.mutate { $0 += 1 }
+        })
+        let session = UUID()
+        store.record(event: "start", reason: "lease-issued", sessionID: session)
+        store.onWriterForTesting {
+            guard let retry = store.scheduledRetryForTesting else { return XCTFail("Missing backoff") }
+            store.recordRenewal(reason: "safety-probes-valid", sessionID: session)
+            store.record(event: "end", reason: "user-end", sessionID: session)
+            XCTAssertFalse(store.flushStructuralSynchronously())
+            XCTAssertFalse(store.flushStructuralSynchronously())
+            XCTAssertTrue(retry === store.scheduledRetryForTesting)
+            XCTAssertFalse(retry.isCancelled)
+            unavailable.mutate { $0 = false }
+            XCTAssertTrue(store.flushStructuralSynchronously())
+            XCTAssertTrue(retry.isCancelled)
+            XCTAssertNil(store.scheduledRetryForTesting)
+        }
+        XCTAssertEqual(store.entries().map(\.event), ["start", "renew-summary", "end"])
+        XCTAssertEqual(writes.value, 1)
+    }
+
     func testCoordinatorStopReconcilesWriteThenThrowWithoutDuplicatingTerminalRecords() throws {
         let root = try TestSandbox.makeDirectory(label: "stop-flush-failure").url
         let file = root.appendingPathComponent("history.json")

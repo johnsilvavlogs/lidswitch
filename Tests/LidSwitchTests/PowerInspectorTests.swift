@@ -3463,13 +3463,33 @@ final class SessionSafetyTests: XCTestCase {
         try encoder.encode(structuralEntries).write(to: structuralFile)
         XCTAssertEqual(chmod(structuralFile.path, 0o600), 0)
 
-        let structuralStore = SessionDiagnosticStore(file: structuralFile)
+        let writes = LockedBox(0)
+        let structuralStore = SessionDiagnosticStore(
+            file: structuralFile,
+            writeObserver: { writes.withValue { $0 += 1 } }
+        )
+        let original = try Data(contentsOf: structuralFile)
         structuralStore.recordRenewal(reason: "safety-probes-valid", sessionID: sessionID)
         XCTAssertTrue(structuralStore.flushForTesting())
 
         let compactedStructuralEntries = structuralStore.entries()
         XCTAssertEqual(compactedStructuralEntries.count, 200)
         XCTAssertTrue(compactedStructuralEntries.allSatisfy { $0.event == "start" })
+        XCTAssertEqual(writes.value, 0, "An immediately evicted summary must not replace a full private file")
+        XCTAssertEqual(try Data(contentsOf: structuralFile), original)
+
+        // A retained summary or structural event must still publish normally.
+        structuralStore.record(event: "end", reason: "user-end", sessionID: sessionID)
+        XCTAssertTrue(structuralStore.flushStructuralSynchronously())
+        XCTAssertEqual(writes.value, 1)
+        XCTAssertEqual(structuralStore.entries().last?.event, "end")
+        XCTAssertEqual(chmod(structuralFile.path, 0o644), 0)
+        structuralStore.recordRenewal(reason: "safety-probes-valid", sessionID: sessionID)
+        XCTAssertTrue(structuralStore.flushForTesting())
+        XCTAssertEqual(writes.value, 2, "A nonprivate file still needs its permissions repaired")
+        var repaired = stat()
+        XCTAssertEqual(lstat(structuralFile.path, &repaired), 0)
+        XCTAssertEqual(repaired.st_mode & 0o777, 0o600)
     }
 
     func testSessionDiagnosticsPublishOwnerOnlyUnderPermissiveUmask() throws {

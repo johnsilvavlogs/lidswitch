@@ -139,6 +139,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private var lastRestartHint: TimeInterval?
     private var lastRecoveryAcknowledgement: Date?
     private var projectionUnavailableIsRecorded = false
+    private var firstProjectionExpectedBy: TimeInterval?
 
     init(
         observationInterval: TimeInterval = 1,
@@ -272,6 +273,11 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             awaitingOverrideCheck = false
             lastRestartHint = nil
             self.eventDrivenObservation = eventDrivenObservation && eventDrivenStatusPath != nil
+            // The authenticated reply can arrive before the asynchronous
+            // public rename. Keep probing immediately, but give that first
+            // publication the same diagnostic window as the polling path.
+            firstProjectionExpectedBy = self.eventDrivenObservation && initiallyAcknowledged
+                ? startedMonotonic + observationInterval : nil
             phase = initiallyAcknowledged ? .active : .starting(deadlineMonotonic: startedMonotonic + acknowledgementTimeout)
             nextRenewalMonotonic = startedMonotonic + renewalInterval
             leaseExpiresMonotonic = initialLeaseExpiresMonotonic
@@ -400,7 +406,10 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
                 )
             }
         }
-        if !hasFreshActiveProjection, !projectionUnavailableIsRecorded {
+        if hasFreshActiveProjection {
+            firstProjectionExpectedBy = nil
+        } else if !projectionUnavailableIsRecorded,
+                  firstProjectionExpectedBy.map({ checkedMonotonic >= $0 }) ?? true {
             // Projection loss is useful operator context, not renewal or
             // terminal authority. Record it once per in-memory generation so
             // it cannot turn a short-lived writer fault into diagnostic spam.
@@ -993,10 +1002,10 @@ final class SessionDiagnosticStore: @unchecked Sendable {
     private var pendingRenewals: [String: (sessionID: UUID, count: Int, reason: String)] = [:]
     private var pendingRenewalWindowStartedAt: Date?
     private let writerQueue = DispatchQueue(label: "com.johnsilva.lidswitch.session-diagnostics.writer", qos: .utility)
-    private var writeScheduled = false
+    private var scheduledWrite: DispatchWorkItem?
     private var structuralEvents: [SessionDiagnosticEntry] = []
     private let writerSpecific = DispatchSpecificKey<UInt8>()
-    private var retryDelay: TimeInterval = 0.1
+    private var retryDelay: TimeInterval?
 
     init(
         file: URL,
@@ -1107,39 +1116,68 @@ final class SessionDiagnosticStore: @unchecked Sendable {
         }
     }
 
+    #if DEBUG
+    // Hold the serial writer for deterministic checks without racing a live
+    // backoff timer or sleeping on the test runner.
+    func onWriterForTesting(_ body: () -> Void) { writerQueue.sync(execute: body) }
+
+    var scheduledRetryForTesting: DispatchWorkItem? {
+        lock.lock(); defer { lock.unlock() }
+        return retryDelay == nil ? nil : scheduledWrite
+    }
+    #endif
+
     private func scheduleWriteUnlocked() {
-        guard !writeScheduled else { return }
-        writeScheduled = true
+        guard scheduledWrite == nil else { return }
+        if let retryDelay {
+            let retry: DispatchWorkItem
+            switch retryLifetimePolicy {
+            case .singletonPersistent:
+                retry = DispatchWorkItem { _ = self.drainPendingWrites(scheduled: true) }
+            case .externalOwner:
+                retry = DispatchWorkItem { [weak self] in _ = self?.drainPendingWrites(scheduled: true) }
+            }
+            scheduledWrite = retry
+            writerQueue.asyncAfter(deadline: .now() + retryDelay, execute: retry)
+            return
+        }
         // Accepted writes intentionally retain this store. There is no
         // implicit cancellation policy for structural evidence: a store can
         // deallocate only after its accepted queue work has attempted publish.
-        writerQueue.async {
+        let write = DispatchWorkItem {
             self.beforeDrain()
-            _ = self.drainPendingWrites()
+            _ = self.drainPendingWrites(scheduled: true)
         }
+        scheduledWrite = write
+        writerQueue.async(execute: write)
     }
 
     @discardableResult
-    private func drainPendingWrites(materializingPendingRenewals: Bool = false) -> Bool {
+    private func drainPendingWrites(materializingPendingRenewals: Bool = false, scheduled: Bool = false) -> Bool {
         lock.lock()
         if materializingPendingRenewals {
             materializePendingRenewalsUnlocked(at: now())
         }
         let events = structuralEvents
         structuralEvents.removeAll(keepingCapacity: true)
-        writeScheduled = false
+        if scheduled, events.isEmpty { scheduledWrite = nil }
         lock.unlock()
         guard !events.isEmpty else { return true }
         // All filesystem reads, JSON decoding, compaction, and publication run
         // after releasing the handoff lock. The heartbeat only ever appends a
         // bounded in-memory event, even while a slow disk is unavailable.
-        let entries = mergedEntries(loadUnlocked(), adding: events)
-        let persisted = persist(entries)
+        let previous = loadUnlocked()
+        let entries = mergedEntries(previous, adding: events)
+        let persisted = persist(entries, previous: previous, events: events)
         lock.lock()
+        defer { lock.unlock() }
+        if scheduled { scheduledWrite = nil }
         if persisted {
-            retryDelay = 0.1
+            // A successful explicit flush supersedes a sleeping retry.
+            scheduledWrite?.cancel()
+            scheduledWrite = nil
+            retryDelay = nil
             if !structuralEvents.isEmpty { scheduleWriteUnlocked() }
-            lock.unlock()
             return true
         } else {
             // Publish failure is non-authoritative but lossless: retain the
@@ -1148,20 +1186,12 @@ final class SessionDiagnosticStore: @unchecked Sendable {
             // coalesced before they reach this queue; structural events never
             // drop merely because a publisher is unavailable.
             structuralEvents = events + structuralEvents
-            let delay = retryDelay
-            retryDelay = min(retryDelay * 2, 5)
-            writeScheduled = true
-            switch retryLifetimePolicy {
-            case .singletonPersistent:
-                writerQueue.asyncAfter(deadline: .now() + delay) {
-                    _ = self.drainPendingWrites()
-                }
-            case .externalOwner:
-                writerQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    _ = self?.drainPendingWrites()
-                }
+            // A failed forced flush must not start a second retry chain or
+            // increase the backoff for the already scheduled attempt.
+            if scheduledWrite == nil {
+                retryDelay = retryDelay.map { min($0 * 2, 5) } ?? 0.1
+                scheduleWriteUnlocked()
             }
-            lock.unlock()
             return false
         }
     }
@@ -1210,13 +1240,25 @@ final class SessionDiagnosticStore: @unchecked Sendable {
     }
 
     @discardableResult
-    private func persist(_ rawEntries: [SessionDiagnosticEntry]) -> Bool {
+    private func persist(
+        _ rawEntries: [SessionDiagnosticEntry],
+        previous: [SessionDiagnosticEntry],
+        events: [SessionDiagnosticEntry]
+    ) -> Bool {
         var entries = rawEntries
         while entries.count > maximumEntries { evictOne(from: &entries) }
-        var data = (try? encoder.encode(entries)) ?? Data("[]".utf8)
+        // A full structural history evicts the incoming summary immediately.
+        // Skip only a fresh, fully discarded batch. An ambiguous rename or
+        // a change in privacy still needs the complete publication barrier.
+        if retryDelay == nil, entries.count == maximumEntries, entries == previous,
+           events.allSatisfy({ $0.schema == 2 && $0.event == "renew-summary" }),
+           !entries.contains(where: { $0.event == "renew-summary" }),
+           hasPrivateHistory() { return true }
+        guard var data = try? encoder.encode(entries) else { return false }
         while data.count > maximumBytes, entries.count > 1 {
             evictOne(from: &entries)
-            data = (try? encoder.encode(entries)) ?? Data("[]".utf8)
+            guard let smaller = try? encoder.encode(entries) else { return false }
+            data = smaller
         }
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1229,6 +1271,13 @@ final class SessionDiagnosticStore: @unchecked Sendable {
             // the caller requeues the exact drained event sequence.
             return false
         }
+    }
+
+    private func hasPrivateHistory() -> Bool {
+        var info = stat()
+        return lstat(file.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+            && info.st_uid == getuid() && info.st_nlink == 1 && info.st_mode & 0o7777 == 0o600
+            && info.st_size > 0 && info.st_size <= maximumBytes
     }
 
     private func evictOne(from entries: inout [SessionDiagnosticEntry]) {

@@ -1153,6 +1153,67 @@ final class HeartbeatLivenessFixtureTests: XCTestCase {
         XCTAssertEqual(restores.read { $0 }, 0, "hard expiry remains helper-owned even after recovered baseline")
     }
 
+    func testEventDrivenStartDoesNotReportAnAsynchronousFirstPublicationAsAnOutage() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-first-projection").url
+        let file = root.appendingPathComponent("helper-status")
+        let base = Date(timeIntervalSince1970: 10_000)
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let session = UUID()
+        let diagnostics = SessionDiagnosticStore(file: root.appendingPathComponent("history.json"))
+        let previous = HelperStatusRecord(state: "terminal", reason: "user-end", sessionID: UUID(), updatedAt: base)
+        let status = HeartbeatLivenessBox<HelperStatusRecord?>(previous)
+        let observed = DispatchSemaphore(value: 0)
+        let coordinator = SessionHeartbeatCoordinator(
+            eventDrivenStatusPath: file.path,
+            eventDrivenStatusOwner: getuid(),
+            now: { base.addingTimeInterval(clock.read { $0 }) },
+            monotonicNow: { clock.read { $0 } },
+            observe: { _ in
+                let projection = status.read { $0 }
+                observed.signal()
+                return SessionHeartbeatObservation(power: .ac, authority: .verified, helperStatus: projection)
+            },
+            renew: { _, _, _ in XCTFail("No renewal is due"); return .renewed(expiryMonotonic: 40) },
+            revoke: {}, diagnostics: diagnostics, onAcknowledged: { _ in },
+            onEnded: { _, _ in XCTFail("A late public status cannot end the authenticated session") }
+        )
+        coordinator.start(sessionID: session, initialLeaseExpiresMonotonic: 30,
+                          initiallyAcknowledged: true, eventDrivenObservation: true)
+        XCTAssertEqual(observed.wait(timeout: .now() + 2), .success)
+        clock.mutate { $0 = 0.1 }
+        status.mutate { $0 = nil }
+        coordinator.evaluateForTesting()
+        clock.mutate { $0 = 0.2 }
+        status.mutate { $0 = HelperStatusRecord(state: "active", reason: "verified", sessionID: session, updatedAt: base) }
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(diagnostics.entries().map(\.event), ["start"])
+
+        // A loss after the first good publication counts even in the first second.
+        status.mutate { $0 = nil }
+        clock.mutate { $0 = 0.3 }
+        coordinator.evaluateForTesting()
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(diagnostics.entries().map(\.event), ["start", "degraded"])
+        XCTAssertTrue(coordinator.stop(reason: "user-end"))
+
+        // A new generation gets one ordinary polling interval, even if hints
+        // arrive continuously. Repeated notifications must not move that deadline.
+        clock.mutate { $0 = 5 }
+        let second = UUID()
+        coordinator.start(sessionID: second, initialLeaseExpiresMonotonic: 35,
+                          initiallyAcknowledged: true, eventDrivenObservation: true)
+        for time in [5.0, 5.5, 5.999] {
+            clock.mutate { $0 = time }
+            coordinator.evaluateForTesting()
+        }
+        XCTAssertEqual(diagnostics.entries().map(\.event), ["start", "degraded", "end", "start"])
+        clock.mutate { $0 = 6 }
+        coordinator.evaluateForTesting()
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(diagnostics.entries().map(\.event), ["start", "degraded", "end", "start", "degraded"])
+        XCTAssertTrue(coordinator.stop(reason: "user-end"))
+    }
+
     func testProjectionDegradationIsOncePerGenerationAndResetsOnStart() throws {
         let root = try TestSandbox.makeDirectory(label: "heartbeat-projection-reset").url
         let clock = HeartbeatLivenessBox<TimeInterval>(0)
