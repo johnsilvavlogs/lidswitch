@@ -1006,6 +1006,9 @@ final class SessionDiagnosticStore: @unchecked Sendable {
     private var structuralEvents: [SessionDiagnosticEntry] = []
     private let writerSpecific = DispatchSpecificKey<UInt8>()
     private var retryDelay: TimeInterval?
+    // Only the serial writer reads or sets this. A queued immediate write
+    // can already own the next attempt when a synchronous flush fails.
+    private var publicationUnverified = false
 
     init(
         file: URL,
@@ -1169,6 +1172,7 @@ final class SessionDiagnosticStore: @unchecked Sendable {
         let previous = loadUnlocked()
         let entries = mergedEntries(previous, adding: events)
         let persisted = persist(entries, previous: previous, events: events)
+        publicationUnverified = !persisted
         lock.lock()
         defer { lock.unlock() }
         if scheduled { scheduledWrite = nil }
@@ -1250,7 +1254,7 @@ final class SessionDiagnosticStore: @unchecked Sendable {
         // A full structural history evicts the incoming summary immediately.
         // Skip only a fresh, fully discarded batch. An ambiguous rename or
         // a change in privacy still needs the complete publication barrier.
-        if retryDelay == nil, entries.count == maximumEntries, entries == previous,
+        if !publicationUnverified, entries.count == maximumEntries, entries == previous,
            events.allSatisfy({ $0.schema == 2 && $0.event == "renew-summary" }),
            !entries.contains(where: { $0.event == "renew-summary" }),
            hasPrivateHistory() { return true }

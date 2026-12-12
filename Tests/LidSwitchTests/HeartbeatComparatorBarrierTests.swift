@@ -228,6 +228,43 @@ final class HeartbeatComparatorBarrierTests: XCTestCase {
         XCTAssertEqual(writes.value, 1)
     }
 
+    func testQueuedSummaryRetriesFullVerificationAfterAmbiguousPermissionRepair() throws {
+        let root = try TestSandbox.makeDirectory(label: "diagnostic-repair-retry").url
+        let file = root.appendingPathComponent("history.json")
+        let id = UUID()
+        let seed = SessionDiagnosticStore(file: file, maximumEntries: 1)
+        seed.record(event: "start", reason: "lease-issued", sessionID: id)
+        XCTAssertTrue(seed.flushStructuralSynchronously())
+        let before = seed.entries()
+        XCTAssertEqual(before.map(\.event), ["start"])
+        XCTAssertEqual(chmod(file.path, 0o644), 0)
+
+        let clock = BarrierBox(Date(timeIntervalSince1970: 1_000))
+        let attempts = BarrierBox(0)
+        let verified = BarrierBox(0)
+        let writer = SessionDiagnosticStore(
+            file: file, maximumEntries: 1, renewalFlushInterval: 1,
+            now: { clock.value }, writeObserver: { verified.mutate { $0 += 1 } },
+            publisher: { payload in
+                attempts.mutate { $0 += 1 }
+                try payload.write(to: file, options: .atomic)
+                guard chmod(file.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+                if attempts.value == 1 { throw POSIXError(.EIO) }
+            }
+        )
+        writer.onWriterForTesting {
+            writer.recordRenewal(reason: "safety-probes-valid", sessionID: id)
+            clock.mutate { $0 = $0.addingTimeInterval(1) }
+            writer.recordRenewal(reason: "safety-probes-valid", sessionID: id)
+            // Force a flush ahead of the work queued by the periodic summary.
+            // The file is private after the rename, but its durability is unknown.
+            XCTAssertFalse(writer.flushStructuralSynchronously())
+        }
+        XCTAssertEqual(writer.entries(), before)
+        XCTAssertEqual(attempts.value, 2)
+        XCTAssertEqual(verified.value, 1)
+    }
+
     func testCoordinatorStopReconcilesWriteThenThrowWithoutDuplicatingTerminalRecords() throws {
         let root = try TestSandbox.makeDirectory(label: "stop-flush-failure").url
         let file = root.appendingPathComponent("history.json")
