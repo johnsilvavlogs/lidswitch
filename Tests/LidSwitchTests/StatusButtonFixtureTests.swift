@@ -4,6 +4,14 @@ import XCTest
 
 final class StatusButtonFixtureTests: XCTestCase {
     @MainActor
+    func testMissingExtrasBarOffersControlsOnceWithoutReopeningADismissedPanel() async {
+        XCTAssertFalse(LidSwitchStatusButton.needsLaunchPanel(presented: false, hasButton: true, hasExtrasBar: true))
+        XCTAssertTrue(LidSwitchStatusButton.needsLaunchPanel(presented: false, hasButton: true, hasExtrasBar: false))
+        XCTAssertTrue(LidSwitchStatusButton.needsLaunchPanel(presented: false, hasButton: false, hasExtrasBar: true))
+        XCTAssertFalse(LidSwitchStatusButton.needsLaunchPanel(presented: true, hasButton: false, hasExtrasBar: false))
+    }
+
+    @MainActor
     func testStatusChangesPreserveAccessibilityIdentityAndAction() async throws {
         let button = NSButton(frame: .zero)
         button.title = "Placeholder"

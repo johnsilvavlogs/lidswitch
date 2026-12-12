@@ -474,7 +474,8 @@ enum Shell {
         var machine = RunnerMachine(commandDeadline: timeoutDeadline)
         var groupQuiescent = false
         var fatalObservation = false
-        while fixtureOutcome(.init(directChildReaped: leaderExited, processGroupQuiescent: groupQuiescent,
+        var closedPipeWait: Int32 = 1
+        observation: while fixtureOutcome(.init(directChildReaped: leaderExited, processGroupQuiescent: groupQuiescent,
                                    stdoutEOF: stdoutEOF, stderrEOF: stderrEOF,
                                    cleanupDeadlineExpired: false)) != .complete {
             let now = monotonicNow()
@@ -488,7 +489,10 @@ enum Shell {
             if fatalObservation { machine.forceCleanup(now: now) }
             switch machine.advance(now: now, childReaped: leaderExited, group: group,
                                    stdout: stdoutEOF ? .eof : .open, stderr: stderrEOF ? .eof : .open) {
-            case .completed: break
+            case .completed:
+                // Both pipes are at EOF. A poll of two -1 descriptors is
+                // just a sleep, even when the group has already gone.
+                break observation
             case .containmentFailed:
                 system.close(stdoutRead); system.close(stderrRead)
                 reservationActive = false
@@ -503,12 +507,16 @@ enum Shell {
             }
             var descriptors = [pollfd(fd: stdoutEOF ? -1 : stdoutRead, events: Int16(POLLIN | POLLHUP), revents: 0),
                                pollfd(fd: stderrEOF ? -1 : stderrRead, events: Int16(POLLIN | POLLHUP), revents: 0)]
+            // Pipe closure can precede waitid visibility by a few microseconds.
+            // Check once promptly, then back off for a live descendant.
+            let pipesClosed = stdoutEOF && stderrEOF
             let polled = descriptors.withUnsafeMutableBufferPointer {
-                system.poll($0.baseAddress, nfds_t($0.count), 20)
+                system.poll($0.baseAddress, nfds_t($0.count), pipesClosed ? closedPipeWait : 20)
             }
+            if pipesClosed { closedPipeWait = min(20, closedPipeWait * 2) }
             if polled >= 0 || system.errno() == EINTR {
-                let stdoutDrain = system.drain(stdoutRead, output)
-                let stderrDrain = system.drain(stderrRead, errorOutput)
+                let stdoutDrain = stdoutEOF ? .eof : system.drain(stdoutRead, output)
+                let stderrDrain = stderrEOF ? .eof : system.drain(stderrRead, errorOutput)
                 stdoutEOF = stdoutEOF || stdoutDrain == .eof
                 stderrEOF = stderrEOF || stderrDrain == .eof
                 fatalObservation = fatalObservation || stdoutDrain == .fatal || stderrDrain == .fatal

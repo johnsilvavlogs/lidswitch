@@ -585,6 +585,12 @@ public extension ContainedProcessRunner {
         case indeterminate
     }
 
+    internal enum CleanupCommandEvidence: Equatable {
+        case fingerprint(String)
+        case mismatch
+        case unavailable
+    }
+
     internal enum LeaderExitObservation: Equatable {
         case exitedExact, notExited, notChild, identityUnproven, interruptedLimit
         case failed(Int32)
@@ -594,9 +600,17 @@ public extension ContainedProcessRunner {
         cleanupObservation(
             receipt,
             inspectProcess: cleanupProcessEvidence,
-            fingerprint: { exactCommandFingerprint($0, executable: $1) },
+            commandEvidence: { cleanupCommandEvidence($0, executable: $1) },
             exitedChild: { leaderExitObservation($0) },
-            inventory: { cleanupInventory(receipt) }
+            inventory: { cleanupInventory(receipt) },
+            exitedChildAfterLookupLoss: { receipt in
+                for _ in 0..<3 {
+                    usleep(1_000)
+                    let exit = leaderExitObservation(receipt)
+                    if exit != .notExited { return exit }
+                }
+                return .identityUnproven
+            }
         )
     }
 
@@ -607,9 +621,10 @@ public extension ContainedProcessRunner {
     internal static func cleanupObservation(
         _ receipt: ContainedProcessReceipt,
         inspectProcess: (pid_t) -> CleanupProcessEvidence,
-        fingerprint: (pid_t, String) -> String?,
+        commandEvidence: (pid_t, String) -> CleanupCommandEvidence,
         exitedChild: (ContainedProcessReceipt) -> LeaderExitObservation,
-        inventory: () -> CleanupInventoryEvidence
+        inventory: () -> CleanupInventoryEvidence,
+        exitedChildAfterLookupLoss: (ContainedProcessReceipt) -> LeaderExitObservation = { _ in .identityUnproven }
     ) -> ContainedProcessCleanupMachine.Observation {
         var present: [ContainedProcessIdentity] = []
         var exactExitedLeader = false
@@ -628,12 +643,20 @@ public extension ContainedProcessRunner {
                 guard processGroup == receipt.processGroupID, session == receipt.sessionID else {
                     return .groupOrSessionMismatch
                 }
-                if member.identity == receipt.leader, !receipt.leaderReaped,
-                   exitedChild(receipt) == .exitedExact {
+                let canReapLeader = member.identity == receipt.leader && !receipt.leaderReaped
+                let exit = canReapLeader ? exitedChild(receipt) : .identityUnproven
+                if exit == .exitedExact {
                     exactExitedLeader = true
                 } else {
-                    guard fingerprint(member.identity.pid, member.executable) == member.commandFingerprint else {
-                        return .memberReusedOrUnknown
+                    let observed = commandEvidence(member.identity.pid, member.executable)
+                    if observed != .fingerprint(member.commandFingerprint) {
+                        // XNU may stop answering argv before waitid can
+                        // report exit. A bounded fresh exit proof can only
+                        // permit reap, with full inventory still required.
+                        guard observed == .unavailable, exit == .notExited,
+                              exitedChildAfterLookupLoss(receipt) == .exitedExact
+                        else { return .memberReusedOrUnknown }
+                        exactExitedLeader = true
                     }
                 }
                 present.append(current)
@@ -665,41 +688,78 @@ public extension ContainedProcessRunner {
 
     private static func cleanupProcessEvidence(_ pid: pid_t) -> CleanupProcessEvidence {
         guard pid > 0 else { return .unknown }
-        var info = proc_bsdinfo()
-        errno = 0
-        // XNU's nonzero arg explicitly includes zombies; arg=0 would make an
-        // unreaped child look absent and cannot support extinction proof.
-        let count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
-        guard count == Int32(MemoryLayout<proc_bsdinfo>.size) else {
-            return count <= 0 && errno == ESRCH ? .absent : .unknown
+        func readBSDInfo() -> (info: proc_bsdinfo?, error: Int32) {
+            var info = proc_bsdinfo()
+            errno = 0
+            // The nonzero argument includes zombies, whose PID must remain
+            // visible until the direct child has been reaped.
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            let count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, size)
+            if count == size { return (info, 0) }
+            return (nil, count <= 0 ? errno : 0)
         }
-        return cleanupBSDInfoEvidence(pid, info: info, group: { getpgid(pid) }, session: { getsid(pid) })
+        let initial = readBSDInfo()
+        guard let info = initial.info else { return initial.error == ESRCH ? .absent : .unknown }
+        return cleanupBSDInfoEvidence(
+            pid, info: info,
+            group: { let result = getpgid(pid); return (result, errno) },
+            session: { let result = getsid(pid); return (result, errno) },
+            refreshAfterLookupLoss: {
+                usleep(1_000)
+                return readBSDInfo().info
+            }
+        )
     }
 
     internal static func cleanupBSDInfoEvidence(
         _ pid: pid_t,
         info: proc_bsdinfo,
-        group: () -> pid_t,
-        session: () -> pid_t
+        group: () -> (id: pid_t, error: Int32),
+        session: () -> (id: pid_t, error: Int32),
+        refreshAfterLookupLoss: () -> proc_bsdinfo? = { nil }
     ) -> CleanupProcessEvidence {
-        guard pid > 0, info.pbi_pid == UInt32(pid), info.pbi_start_tvsec > 0,
-              info.pbi_start_tvsec <= UInt64(Int64.max), info.pbi_start_tvusec < 1_000_000,
-              info.pbi_ppid <= UInt32(Int32.max), info.pbi_pgid <= UInt32(Int32.max)
-        else { return .unknown }
-        let identity = ContainedProcessIdentity(pid: pid, startSeconds: Int64(info.pbi_start_tvsec),
-                                                startMicroseconds: Int32(info.pbi_start_tvusec))
+        func identity(of info: proc_bsdinfo) -> ContainedProcessIdentity? {
+            guard pid > 0, info.pbi_pid == UInt32(pid), info.pbi_start_tvsec > 0,
+                  info.pbi_start_tvsec <= UInt64(Int64.max), info.pbi_start_tvusec < 1_000_000,
+                  info.pbi_ppid <= UInt32(Int32.max), info.pbi_pgid <= UInt32(Int32.max)
+            else { return nil }
+            return .init(pid: pid, startSeconds: Int64(info.pbi_start_tvsec),
+                         startMicroseconds: Int32(info.pbi_start_tvusec))
+        }
+        guard let birth = identity(of: info) else { return .unknown }
         if info.pbi_status == UInt32(SZOMB) {
-            return .exited(identity, parent: Int32(info.pbi_ppid), processGroup: Int32(info.pbi_pgid))
+            return .exited(birth, parent: Int32(info.pbi_ppid), processGroup: Int32(info.pbi_pgid))
         }
         let observedGroup = group()
         let observedSession = session()
-        guard observedGroup > 0, observedSession > 0,
-              observedGroup == Int32(info.pbi_pgid) else { return .unknown }
-        return .present(identity, processGroup: observedGroup, session: observedSession)
+        let validGroup = observedGroup.id > 0 && observedGroup.id == Int32(info.pbi_pgid)
+        if validGroup, observedSession.id > 0 {
+            return .present(birth, processGroup: observedGroup.id, session: observedSession.id)
+        }
+        // During exit, XNU can remove PGID/SID lookup before publishing
+        // SZOMB. Allow only an exact same-birth, same-parent zombie to close
+        // this gap. A lookup failure never proves absence or live identity.
+        let groupDisappeared = observedGroup.id == -1 && observedGroup.error == ESRCH
+        let sessionDisappeared = observedSession.id == -1 && observedSession.error == ESRCH
+        guard (validGroup || groupDisappeared), (observedSession.id > 0 || sessionDisappeared) else {
+            return .unknown
+        }
+        for _ in 0..<3 {
+            guard let fresh = refreshAfterLookupLoss(), identity(of: fresh) == birth,
+                  fresh.pbi_ppid == info.pbi_ppid, fresh.pbi_pgid == info.pbi_pgid || fresh.pbi_pgid == 0
+            else { return .unknown }
+            if fresh.pbi_status == UInt32(SZOMB) {
+                return .exited(birth, parent: Int32(fresh.pbi_ppid), processGroup: Int32(fresh.pbi_pgid))
+            }
+        }
+        return .unknown
     }
 
     private static func cleanupInventory(_ receipt: ContainedProcessReceipt) -> CleanupInventoryEvidence {
-        guard let pids = ProcessGroupSnapshot.stableMembers(receipt.processGroupID) else { return .indeterminate }
+        guard let pids = ProcessGroupSnapshot.stableMembers(
+            receipt.processGroupID, expectedMemberCount: Int32(receipt.members.count)
+        ), pids.allSatisfy({ pid in receipt.members.contains { $0.identity.pid == pid } })
+        else { return .indeterminate }
         var identities: [ContainedProcessIdentity] = []
         for pid in pids {
             switch cleanupProcessEvidence(pid) {
@@ -777,7 +837,7 @@ public extension ContainedProcessRunner {
         for member in receipt.members where processIdentity(member.identity.pid) == member.identity
             && getpgid(member.identity.pid) == receipt.processGroupID
             && getsid(member.identity.pid) == receipt.sessionID
-            && exactCommandFingerprint(member.identity.pid, executable: member.executable) == member.commandFingerprint {
+            && cleanupCommandEvidence(member.identity.pid, executable: member.executable) == .fingerprint(member.commandFingerprint) {
             var interrupts = 0
             while containmentNowNanoseconds() < min(receipt.cleanupDeadlineNanoseconds, receipt.ownerDeadlineNanoseconds),
                   processIdentity(member.identity.pid) == member.identity {
@@ -1011,27 +1071,31 @@ public enum ContainedProcessRunner {
         }
         let output = BoundedOutput(limit: maximumOutputBytes)
         let errors = BoundedOutput(limit: maximumOutputBytes)
+        var drainBuffer = [UInt8](repeating: 0, count: 16 * 1_024)
         var stdoutEOF = false
         var stderrEOF = false
         var leaderExited = false
         var status: Int32 = 0
         while true {
             leaderExited = leaderExited || leaderHasExited(spawned.child)
-            let group = groupObservation(spawned.child, leaderExited: leaderExited)
-            let groupGone = group == .gone
-            let stdoutSafe = drain(spawned.stdout, into: output, eof: &stdoutEOF)
-            let stderrSafe = drain(spawned.stderr, into: errors, eof: &stderrEOF)
+            let stdoutSafe = drain(spawned.stdout, into: output, eof: &stdoutEOF, buffer: &drainBuffer)
+            let stderrSafe = drain(spawned.stderr, into: errors, eof: &stderrEOF, buffer: &drainBuffer)
             guard stdoutSafe && stderrSafe else {
                 return transferContainment(receipt: receipt, sink: sink, stdout: output.text,
                                            stderr: errors.text + "\ncontained-pipe-read-failed")
             }
-            // The synchronous runner never signals. Incomplete inventory,
-            // output bounds, timeouts, and I/O faults transfer the still
-            // tracked child to durable cleanup before a signal is eligible.
-            if group == .unknown || output.truncated || errors.truncated {
+            if output.truncated || errors.truncated {
                 return transferContainment(receipt: receipt, sink: sink, stdout: output.text, stderr: errors.text)
             }
-            if leaderExited && groupGone && stdoutEOF && stderrEOF {
+            // Before the exit and EOF proofs, inventory cannot permit
+            // completion. The unreaped leader reserves the group throughout
+            // the synchronous window, so only enumerate at that boundary.
+            let readyToReap = leaderExited && stdoutEOF && stderrEOF
+            let group = readyToReap ? groupObservation(spawned.child) : .live
+            if group == .unknown {
+                return transferContainment(receipt: receipt, sink: sink, stdout: output.text, stderr: errors.text)
+            }
+            if readyToReap && group == .gone {
                 guard reapSynchronously(spawned.child, status: &status) == .reaped else {
                     return transferContainment(receipt: receipt, sink: sink, stdout: output.text,
                                                stderr: errors.text + "\ncontained-reap-ambiguous")
@@ -1039,9 +1103,6 @@ public enum ContainedProcessRunner {
                 guard sink.release(receipt) else {
                     return .init(stdout: output.text, stderr: errors.text + "\ncontained-receipt-release-pending",
                                  exitCode: normalizedExit(status), outcome: .containmentPending, containmentReceipt: receipt)
-                }
-                if output.truncated || errors.truncated {
-                    return .init(stdout: output.text, stderr: errors.text, exitCode: normalizedExit(status), outcome: .outputTruncated)
                 }
                 if let signal = waitStatusSignal(status) {
                     return .init(stdout: output.text, stderr: errors.text, exitCode: 128 + signal, outcome: .signaled(signal))
@@ -1187,11 +1248,16 @@ public enum ContainedProcessRunner {
         return true
     }
 
-    private static func drain(_ descriptor: Int32, into output: BoundedOutput, eof: inout Bool) -> Bool {
-        var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
+    private static func drain(
+        _ descriptor: Int32, into output: BoundedOutput, eof: inout Bool, buffer: inout [UInt8]
+    ) -> Bool {
         while !eof {
             let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
-            if count > 0 { output.append(Data(buffer.prefix(count))); continue }
+            if count > 0 {
+                output.append(Data(buffer.prefix(count)))
+                if output.truncated { return true }
+                continue
+            }
             if count == 0 { eof = true; return true }
             if errno == EINTR { continue }
             if errno == EAGAIN || errno == EWOULDBLOCK { return true }
@@ -1204,7 +1270,7 @@ public enum ContainedProcessRunner {
         while true {
             var info = siginfo_t()
             if waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG | WNOWAIT) == 0 {
-                return info.si_pid != 0
+                return info.si_pid == child && [CLD_EXITED, CLD_KILLED, CLD_DUMPED].contains(info.si_code)
             }
             if errno != EINTR { return false }
         }
@@ -1227,6 +1293,10 @@ public enum ContainedProcessRunner {
                          exitCode: 125, outcome: .containmentPending, containmentReceipt: receipt)
         }
         let freshCleanupDeadline = min(maximumLifetime, max(receipt.cleanupDeadlineNanoseconds, now &+ 5_000_000_000))
+        if freshCleanupDeadline == receipt.cleanupDeadlineNanoseconds {
+            return .init(stdout: stdout, stderr: stderr + "\ncontained-cleanup-pending",
+                         exitCode: 125, outcome: .containmentPending, containmentReceipt: receipt)
+        }
         guard let refreshed = receipt.refreshingCleanupDeadline(freshCleanupDeadline),
               sink.replace(receipt, refreshed)
         else {
@@ -1246,15 +1316,13 @@ public enum ContainedProcessRunner {
         cleanupDeadline: UInt64
     ) -> ContainedProcessReceipt? {
         let session = getsid(spawned.child)
-        guard let leader = processIdentity(spawned.child), session > 0,
-              exactCommandFingerprint(spawned.child, executable: command.executable) == commandFingerprint(command)
-        else { return nil }
+        guard let leader = processIdentity(spawned.child), session > 0 else { return nil }
         // The suspended child normally has no descendants, but the receipt
         // still enumerates and independently binds every initial member. A
         // later arrival remains an unbound ambiguity fence rather than being
         // assigned the leader's executable/argv fingerprint.
         guard case let .exact(initialMembers) = exactInventory(processGroup: spawned.child, session: session),
-              !initialMembers.isEmpty, initialMembers.contains(leader)
+              initialMembers.count <= 64, initialMembers.contains(leader)
         else { return nil }
         var members: [ContainedProcessMember] = []
         for identity in initialMembers {
@@ -1262,11 +1330,12 @@ public enum ContainedProcessRunner {
             members.append(.init(identity: identity, executable: binding.executable,
                                  commandFingerprint: binding.fingerprint))
         }
+        let fingerprint = commandFingerprint(command)
         guard members.contains(where: {
-            $0.identity == leader && $0.executable == command.executable && $0.commandFingerprint == commandFingerprint(command)
+            $0.identity == leader && $0.executable == command.executable && $0.commandFingerprint == fingerprint
         }) else { return nil }
         return .init(token: UUID(), executable: command.executable,
-                     commandFingerprint: commandFingerprint(command), leader: leader,
+                     commandFingerprint: fingerprint, leader: leader,
                      members: members, processGroupID: spawned.child, sessionID: session,
                      rootDeadlineNanoseconds: rootDeadline, cleanupDeadlineNanoseconds: cleanupDeadline)
     }
@@ -1297,7 +1366,8 @@ public enum ContainedProcessRunner {
     /// that disappears while being inspected, or a PID whose SID is not the
     /// recorded SID is intentionally indeterminate rather than empty.
     private static func exactInventory(processGroup: pid_t, session: pid_t) -> ExactInventory {
-        guard let pids = ProcessGroupSnapshot.stableMembers(processGroup) else { return .indeterminate }
+        guard let pids = ProcessGroupSnapshot.stableMembers(processGroup, expectedMemberCount: 1),
+              pids.count <= 64 else { return .indeterminate }
         var result: [ContainedProcessIdentity] = []
         for pid in pids {
             guard getsid(pid) == session, getpgid(pid) == processGroup, let identity = processIdentity(pid) else {
@@ -1305,36 +1375,41 @@ public enum ContainedProcessRunner {
             }
             result.append(identity)
         }
-        guard Set(result.map { "\($0.pid):\($0.startSeconds):\($0.startMicroseconds)" }).count == result.count else {
-            return .indeterminate
-        }
-        return .exact(result.sorted { $0.pid < $1.pid })
+        return .exact(result)
     }
 
-    /// Resolve the supported `kern.procargs2` MIB by name, append the target
-    /// PID, then perform bounded size/read calls. This deliberately avoids an
-    /// invented libproc flavor or locally copied KERN_PROCARGS2 number.
-    private static func exactCommandFingerprint(_ pid: pid_t, executable: String?) -> String? {
-        guard let binding = exactExecutableAndFingerprint(pid),
-              executable == nil || binding.executable == executable
-        else { return nil }
-        return binding.fingerprint
+    private static func cleanupCommandEvidence(_ pid: pid_t, executable: String) -> CleanupCommandEvidence {
+        guard let observed = processExecutable(pid) else { return .unavailable }
+        guard observed == executable else { return .mismatch }
+        return argvEvidence(pid, executable: observed)
     }
 
     private static func exactExecutableAndFingerprint(_ pid: pid_t) -> (executable: String, fingerprint: String)? {
+        guard let executable = processExecutable(pid),
+              case let .fingerprint(fingerprint) = argvEvidence(pid, executable: executable)
+        else { return nil }
+        return (executable, fingerprint)
+    }
+
+    private static func processExecutable(_ pid: pid_t) -> String? {
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         let pathCount = path.withUnsafeMutableBufferPointer {
             proc_pidpath(pid, $0.baseAddress, UInt32($0.count))
         }
         guard pathCount > 0 else { return nil }
-        let resolved = String(cString: path)
-        guard let arguments = boundedKernelArguments(pid) else { return nil }
-        guard !arguments.isEmpty, arguments[0] == resolved else { return nil }
-        var hash: UInt64 = 0xcbf29ce484222325
-        for byte in arguments.joined(separator: "\u{0}").utf8 { hash ^= UInt64(byte); hash &*= 0x100000001b3 }
-        return (resolved, String(format: "%016llx", hash))
+        return String(cString: path)
     }
 
+    private static func argvEvidence(_ pid: pid_t, executable: String) -> CleanupCommandEvidence {
+        guard let arguments = boundedKernelArguments(pid) else { return .unavailable }
+        guard arguments.first == executable else { return .mismatch }
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in arguments.joined(separator: "\u{0}").utf8 { hash ^= UInt64(byte); hash &*= 0x100000001b3 }
+        return .fingerprint(String(format: "%016llx", hash))
+    }
+
+    /// Resolve the supported `kern.procargs2` MIB by name, append the target
+    /// PID, then perform bounded size/read calls.
     private static func boundedKernelArguments(_ pid: pid_t) -> [String]? {
         let maximumBytes = 64 * 1_024
         var mib = [Int32](repeating: 0, count: Int(CTL_MAXNAME))
@@ -1438,10 +1513,10 @@ public enum ContainedProcessRunner {
     /// containing no PID other than that exact leader is therefore the only
     /// successful group-quiescence observation; unstable or failed reads are
     /// deliberately indeterminate.
-    private static func groupObservation(_ group: pid_t, leaderExited: Bool) -> GroupObservation {
-        guard let members = ProcessGroupSnapshot.stableMembers(group) else { return .unknown }
+    private static func groupObservation(_ group: pid_t) -> GroupObservation {
+        guard let members = ProcessGroupSnapshot.stableMembers(group, expectedMemberCount: 1) else { return .unknown }
         if members.contains(where: { $0 != group }) { return .live }
-        return leaderExited ? .gone : .live
+        return .gone
     }
 
 }

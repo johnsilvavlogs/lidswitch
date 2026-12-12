@@ -54,9 +54,11 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         let sessionID: UUID
         let generationVersion: UInt64
         let leaseExpiresMonotonic: TimeInterval
+        let attempt: UInt64
     }
 
     private let queue: DispatchQueue
+    private let queueIdentity = DispatchSpecificKey<UInt8>()
     private let observationInterval: TimeInterval
     private let renewalInterval: TimeInterval
     private let acknowledgementTimeout: TimeInterval
@@ -81,7 +83,9 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private var nextRenewalMonotonic = TimeInterval.greatestFiniteMagnitude
     private var leaseExpiresMonotonic = TimeInterval.greatestFiniteMagnitude
     private var generationVersion: UInt64 = 0
-    private var lastRecoveryAcknowledgement: String?
+    private var renewalAttempt: UInt64 = 0
+    private var pendingRenewalAttempt: UInt64?
+    private var lastRecoveryAcknowledgement: Date?
     private var projectionUnavailableIsRecorded = false
 
     init(
@@ -114,6 +118,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         self.diagnostics = diagnostics
         self.onAcknowledged = onAcknowledged
         self.onEnded = onEnded
+        queue.setSpecific(key: queueIdentity, value: 1)
     }
 
     /// Existing isolated fixtures do not model wire mode. Production uses the
@@ -261,12 +266,14 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
 
     private func evaluate() {
         guard let sessionID, !isTerminal, renewalAuthorityIsValid else { return }
-        let checkedMonotonic = monotonicNow()
         let observation = observe(sessionID)
         guard renewalAuthorityIsValid else { return }
         if finishIfTerminalObservation(observation, sessionID: sessionID) {
             return
         }
+        // A bounded observation can cross the renewal or expiry boundary.
+        // Use its completion time so the next timer tick is not required.
+        let checkedMonotonic = monotonicNow()
         let matchingStatus = matchingStatus(in: observation, sessionID: sessionID)
 
         let hasFreshActiveProjection = matchingStatus?.state == "active"
@@ -279,42 +286,27 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             projectionUnavailableIsRecorded = true
         }
 
-        // Native disconnect remains immediate remote rollback. A hard lease
-        // expiry is different: the helper's own expiry path already owns the
-        // rollback, so local terminalization must not send a late RESTORE.
+        // Disconnect already took priority above. At hard expiry the helper
+        // owns rollback, and the app must not send a late RESTORE.
         if finishIfHardExpiry(sessionID: sessionID, at: checkedMonotonic) {
             return
         }
-        switch observation.power {
-        case .ac, .battery:
-            guard allows(observation.power) else { return }
-        case .disconnected:
-            // Handled above so disconnect retains its immediate RESTORE even
-            // when the same tick observes a locally expired lease.
-            return
-        case .unknown:
-            // Unknown app-side power is not terminal evidence. Withhold RENEW
-            // and let the helper's existing hard lease bound rollback; a selected
-            // sample before expiry may continue this exact generation.
-            return
-        }
+        // Unknown app-side power withholds RENEW until a selected source is
+        // observed or the helper-owned expiry is reached.
+        guard allows(observation.power) else { return }
         if let matchingStatus,
-           matchingStatus.state == "active",
+           hasFreshActiveProjection,
            matchingStatus.reason == "override-recovered",
-           matchingStatus.isFresh(at: now()),
-           lastRecoveryAcknowledgement != "\(sessionID.uuidString)-\(matchingStatus.updatedAt.timeIntervalSince1970)"
+           lastRecoveryAcknowledgement != matchingStatus.updatedAt
         {
-            lastRecoveryAcknowledgement = "\(sessionID.uuidString)-\(matchingStatus.updatedAt.timeIntervalSince1970)"
+            lastRecoveryAcknowledgement = matchingStatus.updatedAt
             diagnostics.record(event: "recovered", reason: "override-recovered", sessionID: sessionID)
             onAcknowledged(sessionID)
         }
 
         switch phase {
         case let .starting(deadlineMonotonic):
-            if let matchingStatus,
-               matchingStatus.state == "active",
-               matchingStatus.isFresh(at: now())
-            {
+            if hasFreshActiveProjection {
                 phase = .active
                 diagnostics.record(event: "acknowledged", reason: "helper-active", sessionID: sessionID)
                 onAcknowledged(sessionID)
@@ -336,69 +328,49 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         // the helper-chosen expiry instead of converting one missed probe into
         // a local RESTORE.
         guard case .verified = observation.authority else {
-            nextRenewalMonotonic = min(checkedMonotonic + observationInterval, leaseExpiresMonotonic)
+            scheduleRenewalRetry(attemptedAt: checkedMonotonic)
             return
         }
-        guard let permit = renewalWritePermit(for: sessionID) else { return }
         do {
-            let advance = try renew(sessionID, .recoverTransportOnce) { [weak self] in
-                self?.commitAllowed(permit) == true
-            }
-            try applyLeaseAdvance(advance, sessionID: sessionID)
+            guard let advance = try attemptRenewal(sessionID: sessionID, mode: .recoverTransportOnce) else { return }
+            try applyLeaseAdvance(advance, sessionID: sessionID, attemptedAt: checkedMonotonic)
         } catch {
             // The client validates rejection binding before exposing its
             // reason; nevertheless a rejected transport response is not a
             // terminal fact until durable helper status or expiry confirms it.
-            guard !isTerminal else { return }
-            nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
+            guard renewalAuthorityIsValid, !isTerminal else { return }
+            scheduleRenewalRetry(attemptedAt: checkedMonotonic)
         }
     }
 
-    private func applyLeaseAdvance(_ advance: SessionHeartbeatAdvance, sessionID: UUID) throws {
+    private func applyLeaseAdvance(_ advance: SessionHeartbeatAdvance, sessionID: UUID, attemptedAt: TimeInterval) throws {
         // A reply already in flight when Stop was requested cannot extend the
         // local deadline or publish a renewed session after cancellation.
         guard renewalAuthorityIsValid, !isTerminal else { return }
         switch advance {
         case let .renewed(expiryMonotonic):
-            // A valid authenticated reply still cannot move this generation's
-            // local hard deadline backwards or leave it unchanged.
-            guard expiryMonotonic > leaseExpiresMonotonic else {
-                nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
-                return
-            }
-            let issuedMonotonic = monotonicNow()
-            nextRenewalMonotonic = issuedMonotonic + renewalInterval
-            leaseExpiresMonotonic = expiryMonotonic
-            diagnostics.recordRenewal(reason: "safety-probes-valid", sessionID: sessionID)
-        case .indeterminateNoAdvance:
-            // The authenticated helper response deliberately retained its old
-            // hard deadline. Preserve that deadline and never record a false
-            // renewal, issue BEGIN, or convert uncertainty into RESTORE.
-            nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
-        case .reconnectedButUnbound:
-            // The helper authenticated this generation but deliberately did
-            // not bind the new connection. Do not direct-RENEW; a later normal
-            // logical cycle will spend its one reconnect allowance first.
-            nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
+            recordRenewal(expiryMonotonic: expiryMonotonic, sessionID: sessionID, attemptedAt: attemptedAt)
+        case .indeterminateNoAdvance, .reconnectedButUnbound:
+            // Preserve the existing helper deadline and defer recovery to the
+            // next logical cycle. Neither reply authorizes a direct RENEW.
+            scheduleRenewalRetry(attemptedAt: attemptedAt)
         case let .reconnected(originalExpiryMonotonic):
             // Never replace the in-memory hard deadline with a reconnect
             // baseline until it is proved non-regressing. A greater baseline
             // can represent a lost successful RENEW; equal is merely a rebind.
-            let preReconnectExpiry = leaseExpiresMonotonic
-            guard originalExpiryMonotonic >= preReconnectExpiry else {
-                nextRenewalMonotonic = min(monotonicNow() + observationInterval, preReconnectExpiry)
+            guard originalExpiryMonotonic.isFinite, originalExpiryMonotonic >= leaseExpiresMonotonic else {
+                scheduleRenewalRetry(attemptedAt: attemptedAt)
                 return
             }
             // A strictly greater, exact-generation reconnect baseline is the
             // authenticated evidence of a reply-lost prior renewal. Retain it
             // as the hard deadline, but do not record a new local renewal: the
             // immediate direct RENEW still has to prove a further advancement.
-            if originalExpiryMonotonic > preReconnectExpiry {
-                leaseExpiresMonotonic = originalExpiryMonotonic
-            }
+            leaseExpiresMonotonic = originalExpiryMonotonic
             // Re-observe before exactly one direct-only RENEW. The raw client
             // already spent the single reconnect allowance to reach this case.
             let reobserved = observe(sessionID)
+            guard renewalAuthorityIsValid else { return }
             if finishIfTerminalObservation(reobserved, sessionID: sessionID) {
                 return
             }
@@ -406,80 +378,79 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             if finishIfHardExpiry(sessionID: sessionID, at: reobservedMonotonic) {
                 return
             }
-            guard allows(reobserved.power), case .verified = reobserved.authority,
-                  let permit = renewalWritePermit(for: sessionID) else {
-                nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
+            guard allows(reobserved.power), case .verified = reobserved.authority else {
+                scheduleRenewalRetry(attemptedAt: reobservedMonotonic)
                 return
             }
-            let immediate = try renew(sessionID, .directOnly) { [weak self] in
-                self?.commitAllowed(permit) == true
-            }
+            guard let immediate = try attemptRenewal(sessionID: sessionID, mode: .directOnly) else { return }
             guard renewalAuthorityIsValid, !isTerminal else { return }
             switch immediate {
             case let .renewed(expiryMonotonic):
-                // A delayed direct reply cannot commit below the reconnect
-                // baseline or merely equal the pre-reconnect deadline.
-                guard expiryMonotonic > originalExpiryMonotonic,
-                      expiryMonotonic > preReconnectExpiry else {
-                    nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
-                    return
-                }
-                let issuedMonotonic = monotonicNow()
-                nextRenewalMonotonic = issuedMonotonic + renewalInterval
-                leaseExpiresMonotonic = expiryMonotonic
-                diagnostics.recordRenewal(reason: "safety-probes-valid", sessionID: sessionID)
-            case .indeterminateNoAdvance:
-                // The direct request did not advance. Preserve the current
-                // (possibly reply-lost recovered) deadline and do not turn a
-                // no-advance reply into a newly recorded success.
-                nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
-            case .reconnectedButUnbound:
-                // A direct-only call must never consume another reconnect.
-                // Preserve the deadline and let the next normal cycle recover.
-                nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
-            case .reconnected:
-                // Direct-only RENEW must never recursively reconnect. Treat an
-                // unexpected fixture/protocol result as no commit.
-                nextRenewalMonotonic = min(monotonicNow() + observationInterval, leaseExpiresMonotonic)
+                recordRenewal(expiryMonotonic: expiryMonotonic, sessionID: sessionID, attemptedAt: reobservedMonotonic)
+            case .indeterminateNoAdvance, .reconnectedButUnbound, .reconnected:
+                // Keep the authenticated reconnect baseline even if direct
+                // RENEW failed to extend it. Direct-only never rebinds again.
+                scheduleRenewalRetry(attemptedAt: reobservedMonotonic)
             }
         }
     }
 
-    private func renewalWritePermit(for sessionID: UUID) -> RenewalWritePermit? {
+    private func scheduleRenewalRetry(attemptedAt: TimeInterval) {
+        // A slow exchange already spent its retry interval. Recover on the
+        // next observation instead of subtracting another interval from the
+        // helper's reconnect grace or the hard lease deadline.
+        nextRenewalMonotonic = min(attemptedAt + observationInterval, leaseExpiresMonotonic)
+    }
+
+    private func recordRenewal(expiryMonotonic: TimeInterval, sessionID: UUID, attemptedAt: TimeInterval) {
+        guard expiryMonotonic.isFinite, expiryMonotonic > leaseExpiresMonotonic else {
+            scheduleRenewalRetry(attemptedAt: attemptedAt)
+            return
+        }
+        // Keep the normal renewal cadence anchored to the attempt. Time
+        // spent authenticating a reply cannot eat into the next lease window.
+        nextRenewalMonotonic = attemptedAt + renewalInterval
+        leaseExpiresMonotonic = expiryMonotonic
+        diagnostics.recordRenewal(reason: "safety-probes-valid", sessionID: sessionID)
+    }
+
+    private func attemptRenewal(sessionID: UUID, mode: SessionHeartbeatRenewalMode) throws -> SessionHeartbeatAdvance? {
         guard renewalAuthorityIsValid,
               self.sessionID == sessionID,
               !isTerminal
         else { return nil }
-        return RenewalWritePermit(
+        renewalAttempt &+= 1
+        let permit = RenewalWritePermit(
             sessionID: sessionID,
             generationVersion: generationVersion,
-            leaseExpiresMonotonic: leaseExpiresMonotonic
+            leaseExpiresMonotonic: leaseExpiresMonotonic,
+            attempt: renewalAttempt
         )
+        pendingRenewalAttempt = permit.attempt
+        defer { pendingRenewalAttempt = nil }
+        return try renew(sessionID, mode) { [weak self] in
+            self?.commitAllowed(permit) == true
+        }
     }
 
     private func commitAllowed(_ permit: RenewalWritePermit) -> Bool {
-        guard renewalAuthorityIsValid,
-              self.sessionID == permit.sessionID,
-              !isTerminal,
-              generationVersion == permit.generationVersion,
-              leaseExpiresMonotonic == permit.leaseExpiresMonotonic
-        else { return false }
+        // The exchange must consume its permit synchronously on this queue.
+        // An escaped closure returns before accessing any queue-owned state.
+        guard DispatchQueue.getSpecific(key: queueIdentity) != nil,
+              pendingRenewalAttempt == permit.attempt,
+              generationCanRenew(permit) else { return false }
+        pendingRenewalAttempt = nil
         // This is the sole per-write native observation. The permit prevents a
         // delayed closure from reusing a tick after a generation/expiry change.
         // Fresh terminal authority must resolve here, rather than becoming a
         // rejected RENEW that the caller merely schedules for another tick.
         let observation = observe(permit.sessionID)
+        guard generationCanRenew(permit) else { return false }
         if finishIfTerminalObservation(observation, sessionID: permit.sessionID) {
             return false
         }
         guard allows(observation.power),
               case .verified = observation.authority
-        else { return false }
-        guard renewalAuthorityIsValid,
-              self.sessionID == permit.sessionID,
-              !isTerminal,
-              generationVersion == permit.generationVersion,
-              leaseExpiresMonotonic == permit.leaseExpiresMonotonic
         else { return false }
         // One final clock sample owns the hard-expiry decision after the fresh
         // observation and exact permit revalidation. No later comparison may
@@ -489,6 +460,13 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             return false
         }
         return renewalAuthorityIsValid
+    }
+
+    private func generationCanRenew(_ permit: RenewalWritePermit) -> Bool {
+        renewalAuthorityIsValid && !isTerminal
+            && sessionID == permit.sessionID
+            && generationVersion == permit.generationVersion
+            && leaseExpiresMonotonic == permit.leaseExpiresMonotonic
     }
 
     private func matchingStatus(
@@ -564,7 +542,14 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         guard !isTerminal else { return true }
         // The terminal latch is deliberately first: it invalidates every
         // renewal commit before the authoritative END/RESTORE exchange.
-        setRenewalAuthorityInvalidated(true)
+        let mayFinish = authorityLock.withLock {
+            // An explicit stop that invalidated authority during a probe owns
+            // the queued terminal exchange and its reason.
+            guard !notify || !renewalAuthorityInvalidated else { return false }
+            renewalAuthorityInvalidated = true
+            return true
+        }
+        guard mayFinish else { return true }
         phase = .terminal
         generationVersion &+= 1
         cancelTimer()

@@ -98,7 +98,7 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
         var inventoryReads = 0
         let observed = ContainedProcessRunner.cleanupObservation(
             claimed, inspectProcess: { _ in self.evidence() },
-            fingerprint: { _, _ in fingerprintReads += 1; return nil },
+            commandEvidence: { _, _ in fingerprintReads += 1; return .unavailable },
             exitedChild: { _ in .exitedExact },
             inventory: { inventoryReads += 1; return .exact([self.leader]) }
         )
@@ -118,14 +118,14 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
         info.pbi_start_tvusec = UInt64(leader.startMicroseconds)
         let zombie = ContainedProcessRunner.cleanupBSDInfoEvidence(
             leader.pid, info: info,
-            group: { XCTFail("getpgid excludes zombie lookup"); return -1 },
-            session: { XCTFail("getsid excludes zombie lookup"); return -1 }
+            group: { XCTFail("getpgid excludes zombie lookup"); return (-1, ESRCH) },
+            session: { XCTFail("getsid excludes zombie lookup"); return (-1, ESRCH) }
         )
         XCTAssertEqual(zombie, .exited(leader, parent: getpid(), processGroup: 0))
         let claimed = try XCTUnwrap(receipt().claimed(by: owner, until: 50))
         let observed = ContainedProcessRunner.cleanupObservation(
             claimed, inspectProcess: { _ in zombie },
-            fingerprint: { _, _ in XCTFail("an exact exited child does not require argv"); return nil },
+            commandEvidence: { _, _ in XCTFail("an exact exited child does not require argv"); return .unavailable },
             exitedChild: { receipt in
                 ContainedProcessRunner.leaderExitObservation(
                     receipt, inspectProcess: { _ in zombie },
@@ -138,8 +138,113 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
         XCTAssertNotEqual(observed, .leaderReapedAndExtinct, "a zombie outside the PGID list is still present")
         info.pbi_start_tvusec = 1_000_000
         XCTAssertEqual(ContainedProcessRunner.cleanupBSDInfoEvidence(
-            leader.pid, info: info, group: { 41 }, session: { 9 }
+            leader.pid, info: info, group: { (41, 0) }, session: { (9, 0) }
         ), .unknown)
+    }
+
+    func testKernelLookupLossDuringExitAcceptsOnlyFreshSameBirthZombie() {
+        var running = proc_bsdinfo()
+        running.pbi_pid = UInt32(leader.pid)
+        running.pbi_ppid = UInt32(getpid())
+        running.pbi_pgid = UInt32(leader.pid)
+        running.pbi_status = UInt32(SRUN)
+        running.pbi_start_tvsec = UInt64(leader.startSeconds)
+        running.pbi_start_tvusec = UInt64(leader.startMicroseconds)
+        var zombie = running
+        zombie.pbi_status = UInt32(SZOMB)
+        var reads = 0
+        XCTAssertEqual(ContainedProcessRunner.cleanupBSDInfoEvidence(
+            leader.pid, info: running,
+            group: { (-1, ESRCH) }, session: { (-1, ESRCH) },
+            refreshAfterLookupLoss: {
+                reads += 1
+                return reads == 1 ? running : zombie
+            }
+        ), .exited(leader, parent: getpid(), processGroup: leader.pid))
+        XCTAssertEqual(reads, 2)
+
+        var reused = zombie
+        reused.pbi_start_tvusec += 1
+        var moved = zombie
+        moved.pbi_pgid += 1
+        var orphaned = zombie
+        orphaned.pbi_ppid += 1
+        for changed in [reused, moved, orphaned] {
+            XCTAssertEqual(ContainedProcessRunner.cleanupBSDInfoEvidence(
+                leader.pid, info: running,
+                group: { (self.leader.pid, 0) }, session: { (-1, ESRCH) },
+                refreshAfterLookupLoss: { changed }
+            ), .unknown)
+        }
+        XCTAssertEqual(ContainedProcessRunner.cleanupBSDInfoEvidence(
+            leader.pid, info: running,
+            group: { (-1, EPERM) }, session: { (-1, ESRCH) },
+            refreshAfterLookupLoss: { XCTFail("unrelated lookup errors stay fenced"); return zombie }
+        ), .unknown)
+        reads = 0
+        XCTAssertEqual(ContainedProcessRunner.cleanupBSDInfoEvidence(
+            leader.pid, info: running,
+            group: { (-1, ESRCH) }, session: { (-1, ESRCH) },
+            refreshAfterLookupLoss: { reads += 1; return running }
+        ), .unknown)
+        XCTAssertEqual(reads, 3)
+    }
+
+    func testArgvDisappearingAfterNonconsumingProbeCanOnlyPermitExactReap() throws {
+        let claimed = try XCTUnwrap(receipt().claimed(by: owner, until: 50))
+        var retries = 0
+        let observed = ContainedProcessRunner.cleanupObservation(
+            claimed, inspectProcess: { _ in self.evidence() },
+            commandEvidence: { _, _ in .unavailable }, exitedChild: { _ in .notExited },
+            inventory: { .exact([self.leader]) },
+            exitedChildAfterLookupLoss: { _ in retries += 1; return .exitedExact }
+        )
+        XCTAssertEqual(retries, 1)
+        XCTAssertEqual(observed, .exitedDirectChildExact)
+        XCTAssertEqual(action(claimed, now: 20, observation: observed), .reapLeader)
+
+        let incomplete = ContainedProcessRunner.cleanupObservation(
+            claimed, inspectProcess: { _ in self.evidence() },
+            commandEvidence: { _, _ in .unavailable }, exitedChild: { _ in .notExited },
+            inventory: { .indeterminate },
+            exitedChildAfterLookupLoss: { _ in .exitedExact }
+        )
+        XCTAssertEqual(action(claimed, now: 20, observation: incomplete), .retainFence)
+        for mismatch in [ContainedProcessRunner.CleanupCommandEvidence.mismatch, .fingerprint("fedcba9876543210")] {
+            let mismatched = ContainedProcessRunner.cleanupObservation(
+                claimed, inspectProcess: { _ in self.evidence() },
+                commandEvidence: { _, _ in mismatch }, exitedChild: { _ in .notExited },
+                inventory: { .exact([self.leader]) },
+                exitedChildAfterLookupLoss: { _ in XCTFail("a concrete mismatch stays fenced"); return .exitedExact }
+            )
+            XCTAssertEqual(action(claimed, now: 20, observation: mismatched), .retainFence)
+        }
+        let waitFailed = ContainedProcessRunner.cleanupObservation(
+            claimed, inspectProcess: { _ in self.evidence() },
+            commandEvidence: { _, _ in .unavailable }, exitedChild: { _ in .failed(EIO) },
+            inventory: { .exact([self.leader]) },
+            exitedChildAfterLookupLoss: { _ in XCTFail("an unrelated wait error stays fenced"); return .exitedExact }
+        )
+        XCTAssertEqual(action(claimed, now: 20, observation: waitFailed), .retainFence)
+    }
+
+    func testSmallGroupSnapshotAvoidsSystemWideProbeWithoutAcceptingFullBuffer() {
+        var capacities: [Int32] = []
+        let singleton = ProcessGroupSnapshot.Adapter(
+            probe: { _ in XCTFail("stable singleton needs no size probe"); return .failure },
+            read: { _, capacity in capacities.append(capacity); return .members([self.leader.pid], count: 1) }
+        )
+        XCTAssertEqual(ProcessGroupSnapshot.stableMembers(leader.pid, adapter: singleton, expectedMemberCount: 1), [leader.pid])
+        XCTAssertEqual(capacities, [2, 2])
+
+        capacities.removeAll()
+        let group = [leader.pid, leader.pid + 1]
+        let filled = ProcessGroupSnapshot.Adapter(
+            probe: { _ in .capacity(1_500) },
+            read: { _, capacity in capacities.append(capacity); return .members(group, count: 2) }
+        )
+        XCTAssertEqual(ProcessGroupSnapshot.stableMembers(leader.pid, adapter: filled, expectedMemberCount: 1), group)
+        XCTAssertEqual(capacities, [2, 1_501, 1_501])
     }
 
     func testExpiredAmbiguousExactChildCanReapWithoutSignalAndNeedsFreshExtinction() throws {
@@ -165,7 +270,7 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
 
         var inventoryReads = 0
         let fresh = ContainedProcessRunner.cleanupObservation(
-            reaped, inspectProcess: { _ in .absent }, fingerprint: { _, _ in nil },
+            reaped, inspectProcess: { _ in .absent }, commandEvidence: { _, _ in .unavailable },
             exitedChild: { _ in XCTFail("absent members must not be reaped again"); return .identityUnproven },
             inventory: { inventoryReads += 1; return .exact([]) }
         )
@@ -270,7 +375,7 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
         ]
         for (process, exit, expected) in cases {
             let observed = ContainedProcessRunner.cleanupObservation(
-                claimed, inspectProcess: { _ in process }, fingerprint: { _, _ in nil },
+                claimed, inspectProcess: { _ in process }, commandEvidence: { _, _ in .unavailable },
                 exitedChild: { _ in exit }, inventory: { .exact([self.leader]) }
             )
             XCTAssertEqual(observed, expected)
@@ -289,7 +394,7 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
         for values in inventories {
             var index = 0
             let observed = ContainedProcessRunner.cleanupObservation(
-                claimed, inspectProcess: { _ in self.evidence() }, fingerprint: { _, _ in nil },
+                claimed, inspectProcess: { _ in self.evidence() }, commandEvidence: { _, _ in .unavailable },
                 exitedChild: { _ in .exitedExact },
                 inventory: { defer { index += 1 }; return values[index] }
             )
@@ -311,7 +416,7 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
         let observed = ContainedProcessRunner.cleanupObservation(
             reaped,
             inspectProcess: { $0 == self.leader.pid ? .absent : self.evidence(descendant) },
-            fingerprint: { _, _ in "fedcba9876543210" },
+            commandEvidence: { _, _ in .fingerprint("fedcba9876543210") },
             exitedChild: { _ in XCTFail("reaped leader must not receive another wait probe"); return .identityUnproven },
             inventory: { .exact([descendant]) }
         )
@@ -387,7 +492,7 @@ final class ContainedProcessRecoveryRegressionTests: XCTestCase {
         XCTAssertEqual(reaped.deadlineClock, .legacyMixed)
         XCTAssertEqual(ContainedProcessReceipt.parse(reaped.storagePayload), reaped)
         let extinction = ContainedProcessRunner.cleanupObservation(
-            reaped, inspectProcess: { _ in .absent }, fingerprint: { _, _ in nil },
+            reaped, inspectProcess: { _ in .absent }, commandEvidence: { _, _ in .unavailable },
             exitedChild: { _ in .identityUnproven }, inventory: { .exact([]) }
         )
         XCTAssertEqual(action(reaped, now: 121, observation: extinction), .extinguished)

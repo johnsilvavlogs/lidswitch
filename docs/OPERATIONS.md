@@ -3,7 +3,7 @@
 ## Normal use
 
 1. Leave the lid open while setting up.
-2. Open LidSwitch.
+2. Open LidSwitch. If the icon is hidden, launch the app from Finder or Spotlight. To show the icon again, enable LidSwitch in **System Settings → Menu Bar → Allow in the Menu Bar**.
 3. Approve helper installation if requested. This authorization persists for the installed helper.
 4. Choose **Plugged in**, **On battery**, or both. Battery operation is initially off.
 5. Turn on **Keep Mac awake** and wait for **Awake** with the current power source shown below it before closing the lid.
@@ -42,7 +42,10 @@ pmset -g batt
 pmset -g live
 pmset -g custom
 launchctl print system/com.johnsilva.lidswitch.helper
+/Applications/LidSwitch.app/Contents/MacOS/LidSwitch --print-helper-status
 ```
+
+`helperReportedState` and `helperReportFresh` describe the helper's last published report. The diagnostic command runs in a separate process. Its `sessionActive` and `sessionPending` fields describe only that process. Use the panel to check whether the running app owns a verified session.
 
 `SleepDisabled=1` is valid only with a current lease and fresh matching helper status. If LidSwitch is inactive and it remains `1`, use **Restore Sleep**.
 
@@ -67,7 +70,7 @@ The following old components must remain disabled/unloaded until removed:
 /Library/Application Support/LidSwitch/lidswitch-helper
 ```
 
-Version `0.2.16` removes them during preparation. Do not re-enable them.
+Helper preparation removes these older components. Do not re-enable them.
 
 Preparation first creates/verifies only the fixed root lock. It does not treat
 that as migration authorization. The administrator transaction must boot out

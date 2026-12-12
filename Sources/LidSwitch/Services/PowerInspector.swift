@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import IOKit
 import LidSwitchCore
+import os
 
 enum PowerInspector {
     enum InspectionPolicy: Equatable, Sendable { case reuseIfFresh, forceFresh }
@@ -90,8 +91,7 @@ enum PowerInspector {
         let dynamicPaths: (appliedState: String, helperStatus: String, originalAC: String, originalBattery: String, legacyRoot: String, legacyLogin: String)
         let source: @Sendable () -> PowerSource
         let sleepDisabled: @Sendable () -> Bool?
-        let acIdleSleep: @Sendable () -> Int?
-        let batteryIdleSleep: @Sendable () -> Int?
+        let idleSleepTimers: @Sendable () -> (ac: Int?, battery: Int?)
         let preferences: @Sendable () -> DesiredStateStore.ReadResult
         let systemBuild: @Sendable () -> String?
         let activationLease: @Sendable (String?) -> ActivationLeaseStore.ReadResult
@@ -103,20 +103,18 @@ enum PowerInspector {
             dynamicPaths: (appliedState: String, helperStatus: String, originalAC: String, originalBattery: String, legacyRoot: String, legacyLogin: String),
             source: @escaping @Sendable () -> PowerSource,
             sleepDisabled: @escaping @Sendable () -> Bool?,
-            acIdleSleep: @escaping @Sendable () -> Int?,
+            idleSleepTimers: @escaping @Sendable () -> (ac: Int?, battery: Int?),
             preferences: @escaping @Sendable () -> DesiredStateStore.ReadResult,
             systemBuild: @escaping @Sendable () -> String?,
             activationLease: @escaping @Sendable (String?) -> ActivationLeaseStore.ReadResult,
             helperStatus: @escaping @Sendable () -> HelperStatusRecord?,
             dynamicMetadata: @escaping @Sendable (String) -> String,
-            now: @escaping @Sendable () -> Date,
-            batteryIdleSleep: @escaping @Sendable () -> Int? = { nil }
+            now: @escaping @Sendable () -> Date
         ) {
             self.dynamicPaths = dynamicPaths
             self.source = source
             self.sleepDisabled = sleepDisabled
-            self.acIdleSleep = acIdleSleep
-            self.batteryIdleSleep = batteryIdleSleep
+            self.idleSleepTimers = idleSleepTimers
             self.preferences = preferences
             self.systemBuild = systemBuild
             self.activationLease = activationLease
@@ -158,12 +156,13 @@ enum PowerInspector {
 
             let desired = dependencies.preferences()
             let lease = dependencies.activationLease(systemBuild)
+            let idleSleep = dependencies.idleSleepTimers()
             return PowerSnapshot(
                 source: source,
                 sleepDisabled: sleepDisabled ?? false,
                 sleepDisabledVerified: sleepDisabled != nil,
-                acIdleSleepMinutes: dependencies.acIdleSleep(),
-                batteryIdleSleepMinutes: dependencies.batteryIdleSleep(),
+                acIdleSleepMinutes: idleSleep.ac,
+                batteryIdleSleepMinutes: idleSleep.battery,
                 preferences: PowerInspector.resolvedPreferences(desired),
                 desiredStateTruth: PowerInspector.desiredStateTruth(desired),
                 helperArtifactsPresent: artifactsPresent,
@@ -378,7 +377,9 @@ enum PowerInspector {
                 BenchmarkProbe.record("installation_inventory_static_miss_drift")
             }
             BenchmarkProbe.record("inspection_artifact_validation")
-            let before = makeFingerprint()
+            // The synchronous collection starts from the request's sample.
+            // The async path has to resample after waiting on its queue.
+            let before = fingerprint
             let collection = dependencies.collect(before)
             let after = makeFingerprint()
             let candidate = before == after
@@ -508,38 +509,93 @@ enum PowerInspector {
         dynamicPaths: (AppPaths.rootAppliedStatePath, AppPaths.rootHelperStatusPath, AppPaths.rootOriginalACSleepPath, AppPaths.rootOriginalBatterySleepPath, AppPaths.legacyRootHelperPath, AppPaths.legacyLoginAgentFile.path),
         source: nativePowerSource,
         sleepDisabled: nativeSleepDisabled,
-        acIdleSleep: nativeACIdleSleep,
+        idleSleepTimers: nativeIdleSleepTimers,
         preferences: { DesiredStateStore.readPreferences() },
         systemBuild: SystemBuild.current,
         activationLease: validatedActivationLease,
         helperStatus: { helperStatus() },
         dynamicMetadata: structuralMetadataFingerprint,
-        now: Date.init,
-        batteryIdleSleep: nativeBatteryIdleSleep
+        now: Date.init
     ))
 
+    private static let installedArtifactPaths = [
+        AppPaths.rootHelperPath, AppPaths.rootHelperVersionPath,
+        AppPaths.launchDaemonPath, AppPaths.rootEnrollmentPolicyPath,
+    ]
     private static let productionInstallationInventoryEngine = InstallationInventoryEngine(dependencies: InstallationInventoryDependencies(
         fingerprintPaths: productionInventoryFingerprintPaths,
-        installedArtifactPathCount: 3,
+        installedArtifactPathCount: installedArtifactPaths.count,
         now: Date.init,
         staticMetadata: staticMetadataFingerprint,
         collect: { fingerprint in
-            let bundle = validateBundle(at: Bundle.main.bundleURL)
-            return InstallationInventoryCollection(
-                staticArtifactsPresent: fingerprint.prefix(3).contains { !$0.hasSuffix(":missing") },
-                staticValidationValid: staticArtifactValidation(),
-                helperLaunchd: helperLoadedState(),
-                legacyLaunchd: legacyLoadedState(),
-                bundleValidation: bundle
+            collectInstallationInventory(
+                staticArtifactsPresent: fingerprint.prefix(installedArtifactPaths.count).contains { !$0.hasSuffix(":missing") },
+                validateStaticArtifacts: staticArtifactValidation,
+                probeHelper: helperLoadedState,
+                probeLegacy: legacyLoadedState,
+                validateBundle: { validateBundle(at: Bundle.main.bundleURL) }
             )
         }
     ))
 
+    /// All checks are independent reads. The inventory engine brackets the
+    /// entire joined collection with its static fingerprint checks.
+    static func collectInstallationInventory(
+        staticArtifactsPresent: Bool,
+        validateStaticArtifacts: @escaping @Sendable () -> Bool,
+        probeHelper: @escaping @Sendable () -> LaunchdPresence,
+        probeLegacy: @escaping @Sendable () -> LaunchdPresence,
+        validateBundle: @escaping @Sendable () -> BundleValidationResult
+    ) -> InstallationInventoryCollection {
+        let results = OSAllocatedUnfairLock(initialState: (
+            staticValid: false,
+            helper: LaunchdPresence.indeterminate,
+            legacy: LaunchdPresence.indeterminate,
+            bundle: BundleValidationResult(integrity: false, version: false, codesignExitCode: nil, indeterminate: true)
+        ))
+        let checks: [@Sendable () -> Void] = [
+            {
+                let result = validateBundle()
+                results.withLock { $0.bundle = result }
+            },
+            {
+                let result = probeHelper()
+                results.withLock { $0.helper = result }
+            },
+            {
+                let result = probeLegacy()
+                results.withLock { $0.legacy = result }
+            },
+            {
+                let result = validateStaticArtifacts()
+                results.withLock { $0.staticValid = result }
+            },
+        ]
+        #if DEBUG
+        let recorder = BenchmarkProbe.recorder
+        #endif
+        DispatchQueue.concurrentPerform(iterations: checks.count) { index in
+            #if DEBUG
+            if let recorder {
+                BenchmarkProbe.withRecorder(recorder) { checks[index]() }
+                return
+            }
+            #endif
+            checks[index]()
+        }
+        return results.withLock { result in
+            InstallationInventoryCollection(
+                staticArtifactsPresent: staticArtifactsPresent,
+                staticValidationValid: result.staticValid,
+                helperLaunchd: result.helper,
+                legacyLaunchd: result.legacy,
+                bundleValidation: result.bundle
+            )
+        }
+    }
+
     private static var productionInventoryFingerprintPaths: [String] {
-        [
-            AppPaths.rootHelperPath,
-            AppPaths.rootHelperVersionPath,
-            AppPaths.launchDaemonPath,
+        installedArtifactPaths + [
             AppPaths.bundledHelperFile.path,
             Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist").path,
             Bundle.main.executableURL?.path ?? Bundle.main.bundleURL.path,
@@ -618,9 +674,15 @@ enum PowerInspector {
         }
     }
 
+    static func installedHelperVersionMatches() -> Bool {
+        rootArtifactText(AppPaths.rootHelperVersionPath, maximumBytes: 256)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == AppPaths.helperVersion
+    }
+
     private static func staticArtifactValidation() -> Bool {
-        rootArtifactText(AppPaths.rootHelperVersionPath, maximumBytes: 256)?.trimmingCharacters(in: .whitespacesAndNewlines) == AppPaths.helperVersion
+        installedHelperVersionMatches()
             && artifact(rootArtifactText(AppPaths.launchDaemonPath, maximumBytes: 64 * 1_024), matches: PrivilegedHelperManager.diagnosticLaunchDaemonPlist())
+            && RawHelperControlClient.installedEnrollmentMatchesCurrentProcess()
             && helperArtifactMatches(bundledHelper: AppPaths.bundledHelperFile, installedHelperPath: AppPaths.rootHelperPath)
     }
 
@@ -746,29 +808,29 @@ enum PowerInspector {
         return strictBool(raw)
     }
 
-    private static func nativeACIdleSleep() -> Int? {
-        guard let settings = currentPowerPreference("AC Power") as? [String: Any] else { return nil }
-        return strictInt(settings["System Sleep Timer"])
-    }
-
-    private static func nativeBatteryIdleSleep() -> Int? {
-        guard let settings = currentPowerPreference("Battery Power") as? [String: Any] else { return nil }
-        return strictInt(settings["System Sleep Timer"])
-    }
-
-    private static func currentPowerPreference(_ key: String) -> Any? {
+    private static func nativeIdleSleepTimers() -> (ac: Int?, battery: Int?) {
         BenchmarkProbe.record("native_cfpreferences_read", count: 2)
-        _ = CFPreferencesSynchronize(
-            powerManagementDomain as CFString,
+        let domain = powerManagementDomain as CFString
+        guard CFPreferencesSynchronize(
+            domain,
             kCFPreferencesAnyUser,
             kCFPreferencesCurrentHost
-        )
-        return CFPreferencesCopyValue(
-            key as CFString,
-            powerManagementDomain as CFString,
+        ) else { return (nil, nil) }
+        let settings = CFPreferencesCopyMultiple(
+            ["AC Power", "Battery Power"] as CFArray,
+            domain,
             kCFPreferencesAnyUser,
             kCFPreferencesCurrentHost
-        )
+        ) as? [String: Any]
+        return parseIdleSleepTimers(from: settings ?? [:])
+    }
+
+    static func parseIdleSleepTimers(from settings: [String: Any]) -> (ac: Int?, battery: Int?) {
+        func timer(for source: String) -> Int? {
+            let sourceSettings = settings[source] as? [String: Any]
+            return strictInt(sourceSettings?["System Sleep Timer"])
+        }
+        return (timer(for: "AC Power"), timer(for: "Battery Power"))
     }
 
     static func strictBool(_ raw: Any?) -> Bool? {
@@ -913,7 +975,7 @@ enum PowerInspector {
         return HelperStatusRecord.parse(raw)
     }
 
-    static func sessionHeartbeatObservation(sessionID: UUID) -> SessionHeartbeatObservation {
+    static func sessionHeartbeatObservation() -> SessionHeartbeatObservation {
         BenchmarkProbe.record("native_iokit_read")
         let power: SessionHeartbeatObservation.Power
         if let unmanagedInfo = IOPSCopyPowerSourcesInfo() {
@@ -934,29 +996,11 @@ enum PowerInspector {
             power = .unknown
         }
 
-        let leaseOutcome = ActivationLeaseStore.read()
-        let leaseIsValid: Bool
-        switch leaseOutcome {
-        case let .value(lease):
-            leaseIsValid = lease.sessionID == sessionID
-                && BootIdentity.current().map { bootID in
-                    SystemBuild.current().map { build in
-                        lease.validationFailure(
-                            now: Date(), nowMonotonic: MonotonicClock.seconds(), currentBootID: bootID,
-                            expectedOwnerUID: getuid(), currentSystemBuild: build
-                        ) == nil
-                    } ?? false
-                } ?? false
-        case .legacyPlaintext, .staleLegacyCanonical, .unsafePath, .retainedResidue, .io, .indeterminate:
-            BenchmarkProbe.record("activation_lease_read_rejected")
-            leaseIsValid = false
-        case .missing, .missingWithRecognizedLegacyArchive, .invalid:
-            leaseIsValid = false
-        }
-
+        // A file lease is migration evidence only. Its descriptor walk was
+        // discarded by every raw-XPC tick, including the renewal boundary.
         return SessionHeartbeatObservation(
             power: power,
-            leaseIsValid: leaseIsValid,
+            authority: power == .unknown ? .indeterminate : .verified,
             helperStatus: helperStatus()
         )
     }

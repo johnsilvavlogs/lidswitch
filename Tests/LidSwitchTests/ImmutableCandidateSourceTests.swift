@@ -55,6 +55,24 @@ final class ImmutableCandidateSourceTests: XCTestCase {
         XCTAssertTrue(ReleaseHelperTrustAnchor.matches(candidate(), generated: anchor()))
     }
 
+    func testReadinessRequiresThisAppOwnerAndExactEnrolledHelper() {
+        let running = CodeIdentity(identifier: AppPaths.bundleIdentifier,
+                                   cdhash: Data(repeating: 0x76, count: 20), teamIdentifier: nil)
+        let old = CodeIdentity(identifier: running.identifier, cdhash: Data(repeating: 0x77, count: 20), teamIdentifier: nil)
+        let policy = EnrollmentPolicy(
+            ownerUID: 501, profile: .manualExact, appIdentifier: running.identifier, appCDHash: running.cdhash,
+            helperIdentifier: AppPaths.helperLabel, helperCDHash: cdhash, helperSHA256: digest,
+            helperSize: 42, qualifiedBuild: ReleaseIdentity.qualifiedSystemBuild, teamIdentifier: nil
+        ).storagePayload
+        XCTAssertTrue(RawHelperControlClient.enrollmentMatches(policy, user: 501, runningApp: running, helper: anchor()))
+        XCTAssertFalse(RawHelperControlClient.enrollmentMatches(policy, user: 501, runningApp: old, helper: anchor()))
+        XCTAssertFalse(RawHelperControlClient.enrollmentMatches(policy, user: 502, runningApp: running, helper: anchor()))
+        XCTAssertFalse(RawHelperControlClient.enrollmentMatches(policy, user: 501, runningApp: running, helper: anchor(helperSize: 41)))
+        XCTAssertFalse(RawHelperControlClient.enrollmentMatches(nil, user: 501, runningApp: running, helper: anchor()))
+        XCTAssertFalse(RawHelperControlClient.enrollmentMatches(policy + "\n", user: 501, runningApp: running, helper: anchor()))
+        XCTAssertFalse(RawHelperControlClient.enrollmentMatches(policy, user: 501, runningApp: running, helper: nil))
+    }
+
     func testNormalBuildAnchorCategoricallyFailsClosed() {
         XCTAssertFalse(ReleaseHelperTrustAnchor.matches(
             helperIdentifier: AppPaths.helperLabel,

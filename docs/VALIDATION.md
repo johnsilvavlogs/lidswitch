@@ -62,7 +62,7 @@ try: sys.argv=[p]+sys.argv[3:]; exec(code,{"__name__":"__main__","__file__":p,"_
 except BaseException:
  if isinstance(sys.exc_info()[1],SystemExit) and sys.exc_info()[1].code==74: raise
  raise SystemExit(74)
-' script/test_safe_envelope.py e5fbb4e36aa5ad1bee832ad2c8a18d45954e288d0ddae461ae9703cf1ffe9115
+' script/test_safe_envelope.py 385fff8956cbe765fbd4bb3591b490807cb3245e6c05ba01d8d5a8bea8725102
 ```
 
 Do not substitute bare `python3`, `/usr/bin/env python`, an Anaconda/interpreter
@@ -568,9 +568,10 @@ fixture seams. It does **not** dynamically prove Swift, real Darwin process
 behavior, actual Command Line Tools identity, Seatbelt enforcement, or `F_FULLFSYNC`.
 
 `native-macos` and `full-release` are blocked future profiles, not current validation claims.
-Immutable candidate/DMG qualification is unavailable; `validate_dmg.sh` truthfully refuses rather
-than validating an artifact. Harmless source and fixture validation above remains the only current
-no-launch evidence, and it does not establish a candidate, DMG, native-macOS, or release verdict.
+The legacy `validate_dmg.sh` refuses to validate an artifact. Follow the
+[manual packaging procedure](DISTRIBUTION.md#local-zero-cost-immutable-candidate-path)
+to bind the signed binaries and extracted DMG to the held build. Source and
+fixture checks alone cannot qualify a package or establish native behavior.
 
 The controlled live canary is a manual deployment check, excluded from no-launch gates.
 Run it only for an authorized installation after immutable candidate/DMG qualification exists.
@@ -619,7 +620,7 @@ build, and installed app/helper signatures and bytes; it neither installs nor st
   --executable-relative-path Contents/MacOS/LidSwitch
 ```
 
-It requires `LIDSWITCH_CONTROLLED_CANARY=1`, qualified build `25F84`, known AC or battery power, a successfully bound
+It requires `LIDSWITCH_CONTROLLED_CANARY=1`, qualified build `26B123`, known AC or battery power, a successfully bound
 lid-open observation, a verified active session, and those preflight/receipt paths:
 
 ```bash

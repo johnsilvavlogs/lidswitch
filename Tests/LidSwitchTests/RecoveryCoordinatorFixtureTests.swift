@@ -1238,6 +1238,179 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
                        "a tick must preserve the same no-second-setter fence")
     }
 
+    // A stopped pmset, a terminal lease from an earlier boot and two abandoned
+    // claim writes were observed together after an interrupted restoration.
+    func testRestartFinishesAlreadyRestoredSessionWithoutUserRepair() throws {
+        for previousBoot in [false, true] {
+            for interruptedWrites in [false, true] {
+                let fixture = try Fixture()
+                defer { fixture.dispose() }
+                let state = try seedFinishedRollback(in: fixture, previousBoot: previousBoot,
+                                                     interruptedWrites: interruptedWrites)
+                let timer = SessionReconciliationTimer(handler: {})
+                let authority = HelperSessionAuthority(
+                    configuration: fixture.configuration, power: fixture.power,
+                    recoveryStoreFactory: { _ in fixture.store },
+                    statusProjectionWriter: { task, _ in fixture.statusWriteOutcome(task: task) },
+                    peerIsLive: { _ in true }, bootIdentity: { Self.boot },
+                    timerStarter: { _ in timer }, recoveryCoordinatorFactory: { fixture.coordinator }
+                )
+                guard authority.prepareBeforeListening() == .ready else {
+                    XCTFail("previousBoot=\(previousBoot) interruptedWrites=\(interruptedWrites) assessment=\(String(describing: authority.lastPreparationAssessmentForTesting))")
+                    continue
+                }
+                XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+                XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+                XCTAssertEqual(fixture.store.proof()?.sessionID, state.sessionID)
+                XCTAssertEqual(fixture.store.proof()?.kind, .terminal)
+                XCTAssertEqual(fixture.power.setCalls, [])
+                XCTAssertTrue(fixture.store.authorityRootInventoryIsSafe)
+                XCTAssertFalse(timer.monitoring)
+                XCTAssertTrue(try fixture.readBytes("helper-status").hasPrefix("state=terminal\n"))
+                let replay = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                              sessionID: state.sessionID, powerPolicy: .all)
+                XCTAssertNotEqual(replay.result, 0)
+                XCTAssertEqual(fixture.power.setCalls, [])
+                XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+                let fresh = UUID()
+                let start = authority.handle(connection: 2, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                             sessionID: fresh, powerPolicy: .all)
+                XCTAssertEqual(start.result, 0, start.reason)
+                XCTAssertTrue(timer.monitoring)
+                XCTAssertEqual(fixture.power.setCalls, ["sleep=1"])
+                let end = authority.handle(connection: 2, operation: UInt32(LS_OPERATION_END.rawValue), sessionID: fresh)
+                XCTAssertEqual(end.result, 0, end.reason)
+                XCTAssertFalse(timer.monitoring)
+                XCTAssertEqual(fixture.power.setCalls, ["sleep=1", "sleep=0"])
+                XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+            }
+        }
+    }
+
+    func testTerminalRestartRejectsUncertainEvidenceOrChangedSleepWithoutSecondSetter() throws {
+        enum Conflict: CaseIterable { case ac, battery, disabled, ledger, foreign, malformed, budget, proof, receipt }
+        for conflict in Conflict.allCases {
+            let fixture = try Fixture()
+            defer { fixture.dispose() }
+            let state = try seedFinishedRollback(in: fixture)
+            switch conflict {
+            case .ac: fixture.power.ac = 1
+            case .battery: fixture.power.battery = 1
+            case .disabled: fixture.power.disabled = true
+            case .ledger: XCTAssertTrue(fixture.record(UUID(), in: RecoveryAuthorityStore.terminalBasename))
+            case .foreign: try fixture.createPrivateFile("unknown-artifact", bytes: "preserve")
+            case .malformed: try fixture.createPrivateFile(".contained-process-receipt.new.WRONG", bytes: "x")
+            case .budget: try fixture.createPrivateFile(RecoveryAuthorityStore.recoveryBudgetBasename, bytes: "x")
+            case .proof: try fixture.replacePrivateFile(RecoveryAuthorityStore.proofBasename, payload: "x")
+            case .receipt: try fixture.createPrivateFile(RecoveryAuthorityStore.containmentReceiptBasename, bytes: "x")
+            }
+            guard case .recoveryRequired = fixture.coordinator.recover(intent: .startup, allowReconnect: true)
+            else { XCTFail("unsafe promotion \(conflict)"); continue }
+            XCTAssertEqual(fixture.store.appliedRecord(), .privateAuthority(state), "\(conflict)")
+            XCTAssertEqual(fixture.power.setCalls, [], "\(conflict)")
+            XCTAssertFalse(fixture.store.authorityRootInventoryIsSafe, "orphan evidence was removed for \(conflict)")
+        }
+    }
+
+    func testTerminalCleanupDoesNotRequireReconnectBudgetOrDestroyProofOnStatusFailure() throws {
+        for budget in [nil, RecoveryBudgetState.Phase.reserved, .spent] {
+            let fixture = try Fixture()
+            defer { fixture.dispose() }
+            let state = try seedFinishedRollback(in: fixture, interruptedWrites: false)
+            XCTAssertTrue(fixture.record(state.sessionID, in: RecoveryAuthorityStore.reservationBasename))
+            if let budget {
+                try fixture.createPrivateFile(RecoveryAuthorityStore.recoveryBudgetBasename,
+                                              bytes: RecoveryBudgetState(sessionID: state.sessionID, phase: budget).payload)
+            }
+            try fixture.createPrivateFile(RecoveryAuthorityStore.statusProjectionBasename, bytes: "malformed\n")
+            XCTAssertEqual(fixture.coordinator.recover(intent: .startup, allowReconnect: true),
+                           .terminalIdle(state.sessionID, "startup-recovery"))
+            XCTAssertEqual(fixture.store.statusProjectionTaskRecord(), .invalid)
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+            XCTAssertEqual(fixture.store.proof()?.kind, .terminal)
+            XCTAssertEqual(fixture.store.proof()?.sessionID, state.sessionID)
+            XCTAssertEqual(fixture.store.recoveryBudgetRecord(), .absent)
+            XCTAssertEqual(fixture.power.setCalls, [])
+        }
+    }
+
+    func testRestartVerifiesExtinctCommandAcrossBootAndInterruptedFinalRemoval() throws {
+        enum Boundary: CaseIterable { case previousBoot, unexpired, closed, quarantine, duplicate }
+        for boundary in Boundary.allCases {
+            let fixture = try Fixture()
+            defer { fixture.dispose() }
+            let state = try seedFinishedRollback(in: fixture, previousBoot: boundary != .unexpired,
+                                                 interruptedWrites: false)
+            let identity = ContainedProcessIdentity(pid: Int32.max - 9, startSeconds: 10, startMicroseconds: 1)
+            let owner = UUID()
+            var receipt = ContainedProcessReceipt(
+                token: UUID(), executable: "/usr/bin/pmset", commandFingerprint: "0123456789abcdef",
+                leader: identity, members: [.init(identity: identity, executable: "/usr/bin/pmset", commandFingerprint: "0123456789abcdef")],
+                processGroupID: identity.pid, sessionID: identity.pid - 1,
+                rootDeadlineNanoseconds: 10, cleanupDeadlineNanoseconds: 20, phase: .ambiguous,
+                cleanupOwnerToken: owner, ownerDeadlineNanoseconds: .max
+            )
+            if boundary != .previousBoot, boundary != .unexpired {
+                receipt = try XCTUnwrap(receipt.markingKernelExtinctionVerified(owner: owner, deadline: .max)?
+                    .advancing(to: .extinguished, owner: owner, deadline: .max))
+            }
+            let name = RecoveryAuthorityStore.containmentReceiptBasename
+            let quarantine = try XCTUnwrap(VerifiedRootStateDirectory.quarantineBasename(for: name))
+            if boundary != .quarantine { try fixture.createPrivateFile(name, bytes: receipt.storagePayload) }
+            if boundary == .quarantine || boundary == .duplicate {
+                try fixture.createPrivateFile(quarantine, bytes: receipt.storagePayload)
+            }
+            let result = fixture.coordinator.recover(intent: .startup, allowReconnect: true)
+            if boundary == .unexpired || boundary == .duplicate {
+                XCTAssertEqual(result, .recoveryRequired("containment-pending"))
+                XCTAssertEqual(fixture.store.appliedRecord(), .privateAuthority(state))
+                XCTAssertEqual(try fixture.readBytes(name), receipt.storagePayload)
+            } else {
+                XCTAssertEqual(result, .terminalIdle(state.sessionID, "startup-recovery"), "\(boundary)")
+                XCTAssertEqual(fixture.store.containmentReceiptRecord(), .absent)
+                XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+                XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+            }
+            XCTAssertEqual(fixture.power.setCalls, [])
+        }
+    }
+
+    @discardableResult
+    private func seedFinishedRollback(in fixture: Fixture, previousBoot: Bool = true,
+                                      interruptedWrites: Bool = true) throws -> AppliedState {
+        let state = AppliedState.currentAuthority(
+            sessionID: UUID(), changedSleepDisabled: true,
+            changedACSleep: false, originalACSleep: 0,
+            changedBatterySleep: false, originalBatterySleep: 0, powerPolicy: .all,
+            owner: .init(pid: 42, startSeconds: 4, startMicroseconds: 1, asid: 1, euid: getuid(),
+                         bootID: previousBoot ? "00000000-0000-4000-8000-000000000002" : Self.boot),
+            leaseExpiryMonotonic: 284017
+        )
+        fixture.power.source = .battery
+        fixture.power.ac = 0
+        fixture.power.battery = 0
+        fixture.power.disabled = false
+        try fixture.installPrivateApplied(state)
+        XCTAssertTrue(fixture.record(state.sessionID, in: RecoveryAuthorityStore.terminalBasename))
+        XCTAssertTrue(fixture.publishProof(.containmentExtinguished))
+        if interruptedWrites {
+            let leader = ContainedProcessIdentity(pid: 4822, startSeconds: 10, startMicroseconds: 1)
+            let receipt = ContainedProcessReceipt(
+                token: UUID(), executable: "/usr/bin/pmset", commandFingerprint: "0123456789abcdef",
+                leader: leader, members: [.init(identity: leader, executable: "/usr/bin/pmset", commandFingerprint: "0123456789abcdef")],
+                processGroupID: leader.pid, sessionID: 638, rootDeadlineNanoseconds: 10, cleanupDeadlineNanoseconds: 20
+            )
+            for _ in 0..<2 {
+                let owner = UUID()
+                let orphan = try XCTUnwrap(receipt.claimed(by: owner, until: 30)?
+                    .advancing(to: .ambiguous, owner: owner, deadline: 30))
+                try fixture.createPrivateFile(".contained-process-receipt.new.\(UUID().uuidString.lowercased())",
+                                              bytes: orphan.storagePayload)
+            }
+        }
+        return state
+    }
+
     func testExpiredSessionRestoreReconcilesExtinctContainmentWithoutAnotherPowerSetter() throws {
         try verifyExpiredSessionRestore(afterRelaunch: false)
     }
@@ -1246,7 +1419,11 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         try verifyExpiredSessionRestore(afterRelaunch: true)
     }
 
-    private func verifyExpiredSessionRestore(afterRelaunch: Bool) throws {
+    func testExpiredSessionFinishesOnTimerWhenRollbackIsProvedWithoutUserAction() throws {
+        try verifyExpiredSessionRestore(afterRelaunch: false, automatic: true)
+    }
+
+    private func verifyExpiredSessionRestore(afterRelaunch: Bool, automatic: Bool = false) throws {
         let fixture = try Fixture()
         defer { fixture.dispose() }
         let clock = IntegerBox()
@@ -1340,6 +1517,22 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         ))
         XCTAssertEqual(fixture.store.containmentReceiptRecord(), .absent)
         fixture.power.battery = 7
+        if automatic {
+            clock.set(Int(try XCTUnwrap(authority.rollbackNextAttemptForTesting)) + 1)
+            authority.reconcileForTesting()
+            XCTAssertEqual(fixture.store.appliedRecord(), retainedApplied)
+            XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+            fixture.power.battery = 12
+            clock.set(Int(try XCTUnwrap(authority.rollbackNextAttemptForTesting)) + 1)
+            authority.reconcileForTesting()
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+            XCTAssertEqual(fixture.store.proof()?.sessionID, originalSession)
+            XCTAssertEqual(fixture.store.proof()?.kind, .terminal)
+            XCTAssertEqual(authority.rollbackAttemptCountForTesting, 0)
+            XCTAssertEqual(fixture.power.setCalls, rollbackSetters)
+            XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+            return
+        }
         let conflict = authority.handle(connection: 3, peer: peer, operation: restoreOperation, sessionID: detachedSession)
         XCTAssertNotEqual(conflict.result, 0)
         XCTAssertEqual(conflict.state, HelperControlReply.State.recoveryRequired.rawValue)

@@ -226,7 +226,7 @@ private struct BenchmarkFixture: Sendable {
             ),
             source: { .ac },
             sleepDisabled: { false },
-            acIdleSleep: { 5 },
+            idleSleepTimers: { (5, nil) },
             preferences: { .value(.disabled) },
             systemBuild: { ReleaseIdentity.qualifiedSystemBuild },
             activationLease: { _ in .missing("benchmark-fixture") },

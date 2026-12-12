@@ -6,7 +6,7 @@ import LidSwitchXPCBridge
 enum HelperControlError: Error, Equatable {
     case unavailable
     /// The request may have reached the helper but its reply was not known to
-    /// this client. It is the only error class eligible for RECONNECT.
+    /// this client. It is the only unauthenticated error eligible for RECONNECT.
     case indeterminateTransport(Int32)
     case transport(Int32)
     case rejected(String)
@@ -150,16 +150,7 @@ final class RawHelperControlClient: @unchecked Sendable {
         if transportBindings[sessionID] == .reconnectRequired {
             return try reconnectLocked(sessionID: sessionID, exchange: exchange)
         }
-        do {
-            return try renewDirectLocked(sessionID: sessionID, exchange: exchange)
-        } catch let HelperControlError.indeterminateTransport(status) {
-            // `exchangeLocked` released the old client. Retain this exact
-            // session marker, but leave the single recovery exchange to the
-            // next heartbeat cycle. That boundary prevents one logical RENEW
-            // from emitting both RENEW and RECONNECT on the wire.
-            transportBindings[sessionID] = .reconnectRequired
-            throw HelperControlError.indeterminateTransport(status)
-        }
+        return try renewDirectLocked(sessionID: sessionID, exchange: exchange)
     }
 
     private func reconnectLocked(
@@ -198,14 +189,26 @@ final class RawHelperControlClient: @unchecked Sendable {
             return .reconnectedButUnbound(reason: "reconnect-required")
         }
         do {
-            let reply = try Self.acceptedReply(
-                from: exchange(UInt32(LS_OPERATION_RENEW.rawValue), sessionID)
-            )
+            let outcome = try exchange(UInt32(LS_OPERATION_RENEW.rawValue), sessionID)
+            // The authenticated helper can still own this exact generation
+            // after the local transport lost its binding. Keep the rejection
+            // and use a fresh connection on the next logical heartbeat only.
+            if case let .rejected(reply) = outcome,
+               reply.reason == "connection-mismatch",
+               reply.sessionID == sessionID,
+               reply.state == .active,
+               transportBindings[sessionID] == .bound {
+                transportBindings[sessionID] = .reconnectRequired
+                invalidateClientLocked()
+            }
+            let reply = try Self.acceptedReply(from: outcome)
             // Both successful and accepted no-advance RENEW replies require a
             // helper-side activeConnection match before native power is read.
             transportBindings[sessionID] = .bound
             return Self.classifyRenewalReply(reply)
         } catch let HelperControlError.indeterminateTransport(status) {
+            // The bridge discarded the old connection. Defer RECONNECT to
+            // the next logical heartbeat even after a direct-only attempt.
             transportBindings[sessionID] = .reconnectRequired
             throw HelperControlError.indeterminateTransport(status)
         }
@@ -703,12 +706,42 @@ final class RawHelperControlClient: @unchecked Sendable {
         }
     }
 
-    private func connectedClient() throws -> OpaquePointer {
-        if let rawClient { return rawClient }
+    private static func installedEnrollmentText() -> String? {
         let readPolicy = BoundedFileReadPolicy(maximumBytes: EnrollmentPolicy.maximumBytes, expectedOwnerUID: 0,
                                                requireSingleLink: true, rejectGroupOrWorldWritable: true,
                                                requireNonEmpty: true, safeParentDepth: 1)
-        guard case let .success(raw) = BoundedFileReader.readUTF8(path: AppPaths.rootEnrollmentPolicyPath, policy: readPolicy),
+        guard case let .success(raw) = BoundedFileReader.readUTF8(path: AppPaths.rootEnrollmentPolicyPath, policy: readPolicy) else { return nil }
+        return raw
+    }
+
+    static func installedEnrollmentMatchesCurrentProcess() -> Bool {
+        enrollmentMatches(installedEnrollmentText(), user: getuid(),
+                          runningApp: CodeIdentity.current(), helper: ReleaseHelperTrustAnchor.value)
+    }
+
+    /// A matching executable alone is insufficient after an app-only update.
+    /// The root policy must enroll this exact app, owner and bundled helper.
+    /// This check only controls readiness. XPC still authenticates both peers.
+    static func enrollmentMatches(
+        _ raw: String?, user: uid_t, runningApp: CodeIdentity?, helper: ReleaseHelperTrustAnchor.Value?
+    ) -> Bool {
+        guard let raw, let runningApp, let helper, user != 0,
+              runningApp.identifier == AppPaths.bundleIdentifier,
+              runningApp.teamIdentifier == nil, runningApp.cdhash.count == 20,
+              helper.helperIdentifier == AppPaths.helperLabel else { return false }
+        let expected = EnrollmentPolicy(
+            ownerUID: user, profile: .manualExact, appIdentifier: runningApp.identifier,
+            appCDHash: runningApp.cdhash, helperIdentifier: helper.helperIdentifier,
+            helperCDHash: helper.helperCDHash, helperSHA256: helper.helperSHA256,
+            helperSize: helper.helperSize, qualifiedBuild: ReleaseIdentity.qualifiedSystemBuild,
+            teamIdentifier: nil
+        )
+        return raw == expected.storagePayload
+    }
+
+    private func connectedClient() throws -> OpaquePointer {
+        if let rawClient { return rawClient }
+        guard let raw = Self.installedEnrollmentText(),
               let enrollment = EnrollmentPolicy.parse(raw), enrollment.helperIdentifier == helperIdentity.identifier,
               enrollment.helperCDHash == helperIdentity.cdhash else { throw HelperControlError.unavailable }
         let expectedUID: uid_t = 0

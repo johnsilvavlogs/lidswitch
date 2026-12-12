@@ -1279,8 +1279,9 @@ final class RecoveryAuthorityStore {
     /// exclusive temp is created. Reconcile only exact known-authority temps,
     /// only under the fixed root lock, and only after proving the rest of the
     /// root is independently classifiable. Unknown evidence remains immutable.
-    private func reconcileAbandonedPublicationTemporaries(
-        _ transaction: VerifiedRootStateDirectory.Transaction
+    func reconcileAbandonedPublicationTemporaries(
+        _ transaction: VerifiedRootStateDirectory.Transaction,
+        limitedTo allowedBasename: String? = nil
     ) -> Bool {
         guard let names = directory.boundedEntryNames() else { return false }
         var candidates: [(name: String, basename: String, maximumBytes: Int)] = []
@@ -1291,6 +1292,7 @@ final class RecoveryAuthorityStore {
             case .malformed:
                 return false
             case let .canonical(basename, maximumBytes):
+                guard allowedBasename == nil || allowedBasename == basename else { return false }
                 candidates.append((name, basename, maximumBytes))
             }
         }
@@ -2266,15 +2268,26 @@ final class RecoveryAuthorityStore {
     }
 
     func containmentReceiptRecord() -> ContainmentReceiptRecord {
-        switch directory.entryState(Self.containmentReceiptBasename) {
-        case .absent:
-            return evidenceState(for: Self.containmentReceiptBasename) == .absent ? .absent : .invalid
-        case .unknown: return .invalid
-        case .present:
-            guard case let .privateMode(raw) = classifiedText(Self.containmentReceiptBasename, maximumBytes: 4_096),
+        switch recoverableLeafName(Self.containmentReceiptBasename) {
+        case .absent: return .absent
+        case .invalid: return .invalid
+        case let .bound(name):
+            guard name == Self.containmentReceiptBasename,
+                  case let .privateMode(raw) = classifiedText(name, maximumBytes: 4_096),
                   let receipt = ContainedProcessReceipt.parse(raw) else { return .invalid }
             return .valid(receipt)
         }
+    }
+
+    /// Only the final, fully parsed record is eligible to resume a removal.
+    /// A quarantined receipt remains a fence for every ordinary operation.
+    func extinguishedContainmentReceipt() -> ContainedProcessReceipt? {
+        guard case let .bound(name) = recoverableLeafName(Self.containmentReceiptBasename),
+              case let .privateMode(raw) = classifiedText(name, maximumBytes: 4_096),
+              let receipt = ContainedProcessReceipt.parse(raw),
+              receipt.phase == .extinguished, receipt.leaderReaped, receipt.noSecondMutation,
+              receipt.storagePayload == raw else { return nil }
+        return receipt
     }
 
     /// Initial publication is an exact insert/idempotence boundary. A second
@@ -2313,11 +2326,15 @@ final class RecoveryAuthorityStore {
         until deadline: UInt64,
         _ transaction: VerifiedRootStateDirectory.Transaction
     ) -> ContainedProcessReceipt? {
-        guard case let .valid(current) = containmentReceiptRecord(), current.token == token,
-              let claimed = (current.cleanupOwnerToken == owner && current.ownerDeadlineNanoseconds > now) ? current
-                : (current.claimed(by: owner, until: deadline)
+        guard case let .valid(current) = containmentReceiptRecord(), current.token == token else { return nil }
+        // Under this same lock the validated live claim is already durable.
+        // Rewriting it on each poll adds no authority and risks a torn temp.
+        if current.cleanupOwnerToken == owner && current.ownerDeadlineNanoseconds > now {
+            return current
+        }
+        guard let claimed = current.claimed(by: owner, until: deadline)
                     ?? current.reclaimed(by: owner, now: now, until: deadline)
-                    ?? current.reclaimedAmbiguousForExtinctionProof(by: owner, now: now, until: deadline)),
+                    ?? current.reclaimedAmbiguousForExtinctionProof(by: owner, now: now, until: deadline),
               publish(claimed.storagePayload, Self.containmentReceiptBasename, transaction, parser: {
                   ContainedProcessReceipt.parse($0) == claimed
               }).isVerified

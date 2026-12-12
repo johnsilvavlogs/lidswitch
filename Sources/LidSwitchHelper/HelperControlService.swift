@@ -6,6 +6,32 @@ import LidSwitchXPCBridge
 typealias HelperTimerHandler = @Sendable () -> Void
 typealias HelperTimerStarter = (@escaping HelperTimerHandler) -> AnyObject?
 
+/// Retain a single ready source for the daemon's lifetime without waking a
+/// sleeping or idle Mac to discover that no session exists.
+final class SessionReconciliationTimer {
+    private let source = DispatchSource.makeTimerSource(
+        queue: DispatchQueue(label: "com.johnsilva.lidswitch.helper.reconcile")
+    )
+    private(set) var monitoring = false
+
+    init(handler: @escaping HelperTimerHandler) {
+        source.setEventHandler(handler: handler)
+        source.activate()
+    }
+
+    func setMonitoring(_ active: Bool) {
+        guard monitoring != active else { return }
+        monitoring = active
+        if active {
+            source.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        } else {
+            source.schedule(deadline: .distantFuture)
+        }
+    }
+
+    deinit { source.cancel() }
+}
+
 enum HelperDaemonPreparation: Equatable {
     case ready
     /// Durable recovery is fail-closed for autonomous activity, but the
@@ -140,7 +166,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private let peerIsLive: (Peer) -> Bool
     private let peerPIDIsAbsent: (pid_t) -> Bool
     private let bootIdentity: () -> String?
-    private var activeSession: UUID?
+    private var activeSession: UUID? {
+        didSet { (timerToken as? SessionReconciliationTimer)?.setMonitoring(activeSession != nil) }
+    }
     private var activeConnection: UInt64?
     /// Bridge-issued IDs increase for one helper process. Keeping only the
     /// high-watermark rejects every old connection forever without an
@@ -409,6 +437,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard timerToken == nil else { return false }
         guard let token = timerStarter({ [weak self] in self?.tick() }) else { return false }
         timerToken = token
+        // A restart can bind a still-live session before creating the source.
+        (token as? SessionReconciliationTimer)?.setMonitoring(activeSession != nil)
         return true
     }
 
@@ -422,11 +452,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
     }
 
     private static func startSystemTimer(_ handler: @escaping HelperTimerHandler) -> AnyObject? {
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.johnsilva.lidswitch.helper.reconcile"))
-        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
-        timer.setEventHandler(handler: handler)
-        timer.resume()
-        return timer as AnyObject
+        SessionReconciliationTimer(handler: handler)
     }
 
     private static func systemPeerPIDIsAbsent(_ pid: pid_t) -> Bool {
@@ -842,17 +868,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         if !samePeer, !peerPIDIsAbsent(activePeer.pid) {
             return snapshot(result: 75, reason: containmentProof.reason, requested: Self.zeroUUID)
         }
-        if let outcome = recoveryCoordinatorFactory().finishVerifiedRollback(
-            store: store,
-            transaction: transaction,
-            terminalReason: rollbackRetry?.reason ?? "peer-restore",
-            activeSession: activeSession,
-            matchingActiveState: { state in
-                guard let boot = self.bootIdentity() else { return false }
-                return state.owner == activePeer.owner(bootID: boot)
-                    && state.leaseExpiryMonotonic == self.expiry
-                    && state.powerPolicy == self.activePowerPolicy
-            }
+        if let outcome = verifyCompletedRollback(
+            session: activeSession, peer: activePeer, reason: rollbackRetry?.reason ?? "peer-restore",
+            store: store, transaction: transaction
         ) {
             if case let .terminalIdle(session, reason) = outcome {
                 return completeActiveRestore(session: session, reason: reason, result: 0)
@@ -869,6 +887,24 @@ final class HelperSessionAuthority: @unchecked Sendable {
             return snapshot(result: 75, reason: containmentProof.reason, requested: Self.zeroUUID)
         }
         return restoreActive(reason: "peer-restore", store: store, transaction: transaction)
+    }
+
+    private func verifyCompletedRollback(
+        session: UUID, peer: Peer, reason: String,
+        store: RecoveryAuthorityStore, transaction: VerifiedRootStateDirectory.Transaction
+    ) -> RecoveryAssessment? {
+        recoveryCoordinatorFactory().finishVerifiedRollback(
+            store: store,
+            transaction: transaction,
+            terminalReason: reason,
+            activeSession: session,
+            matchingActiveState: { state in
+                guard let boot = self.bootIdentity() else { return false }
+                return state.owner == peer.owner(bootID: boot)
+                    && state.leaseExpiryMonotonic == self.expiry
+                    && state.powerPolicy == self.activePowerPolicy
+            }
+        )
     }
 
     private func tick() {
@@ -888,6 +924,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 publishStatus: false
             )
             return
+        }
+        if case .mutationUncertain? = rollbackRetry?.kind {
+            recoveryCoordinatorFactory().verifyTerminalContainment(store: store)
         }
         guard store.withTransaction({ transaction in
             self.tickLocked(session: session, store: store, transaction: transaction)
@@ -918,9 +957,16 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 // proof that only RecoveryCoordinator may consume on retry.
                 revalidatingNoMutationRetry = true
             case .mutationUncertain:
-                // Preserve bounded retry accounting/status cadence without
-                // re-entering RecoveryCoordinator: its terminal path could
-                // issue a second pmset command after an unproved first command.
+                // Cleanup can finish after END or expiry returned. Retry only
+                // verification, never a setter, for this exact cached owner.
+                if let peer = activePeer,
+                   case let .terminalIdle(completed, reason)? = verifyCompletedRollback(
+                       session: session, peer: peer, reason: retry.reason,
+                       store: store, transaction: transaction
+                   ) {
+                    _ = completeActiveRestore(session: completed, reason: reason, result: 0)
+                    return
+                }
                 registerRollbackFailure(reason: retry.reason, kind: retry.kind, publishStatus: false)
                 return
             }
@@ -1470,6 +1516,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
             attempts: attempt,
             nextAttempt: monotonicNow() + delay
         )
+        if attempt == Self.rollbackAttemptLimit {
+            (timerToken as? SessionReconciliationTimer)?.setMonitoring(false)
+        }
         if publishStatus, let session = activeSession {
             projectStatus(state: "recovery-required", reason: "\(reason)-rollback-unverified", sessionID: session)
         }

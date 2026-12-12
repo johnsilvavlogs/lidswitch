@@ -29,8 +29,13 @@ enum DebugCommands {
             print("helperLoaded=\(snapshot.helperLoaded)")
             print("helperReady=\(snapshot.helperReady)")
             print("helperNeedsUpdate=\(snapshot.helperNeedsUpdate)")
-            print("helperVersionMatch=\(helperVersionMatches())")
+            print("helperVersionMatch=\(PowerInspector.installedHelperVersionMatches())")
             print("legacyResiduePresent=\(snapshot.legacyResiduePresent)")
+            // This short-lived process cannot own the GUI's session. Keep
+            // process ownership separate from the helper's public report.
+            print("helperReportedState=\(snapshot.helperStatus?.state ?? "unknown")")
+            print("helperReportFresh=\(snapshot.helperStatus?.isFresh(at: snapshot.checkedAt) == true)")
+            print("sessionScope=callingProcess")
             print("sessionActive=\(snapshot.sessionActive)")
             print("sessionPending=\(snapshot.sessionPending)")
             print("sleepDisabled=\(snapshot.sleepDisabled)")
@@ -39,13 +44,5 @@ enum DebugCommands {
         default:
             return
         }
-    }
-
-    private static func helperVersionMatches() -> Bool {
-        let result = Shell.run(.rootFileContents(AppPaths.rootHelperVersionPath, maximumOutputBytes: 256))
-        guard result.outcome == .completed, result.exitCode == 0,
-              !result.stdout.contains("[output truncated]") else { return false }
-        let version = result.stdout
-        return version.trimmingCharacters(in: .whitespacesAndNewlines) == AppPaths.helperVersion
     }
 }
