@@ -713,6 +713,23 @@ final class RawXPCBeginRecoveryFixtureTests: XCTestCase {
         XCTAssertEqual(operations.filter { $0 == UInt32(LS_OPERATION_RESTORE.rawValue) }.count, 1)
     }
 
+    func testOnlyIndeterminateEndCanUseLostStartReadback() {
+        let sessionID = UUID()
+        for error in [HelperControlError.indeterminateTransport(60), .malformedReply,
+                      .rejected("timeout"), .transport(60), .unavailable] {
+            var operations: [UInt32] = []
+            let resolution = RawHelperControlClient.terminateGenerationForTesting(
+                sessionID: sessionID, intent: .end
+            ) { operation, id in
+                operations.append(operation)
+                XCTAssertEqual(id, sessionID)
+                throw error
+            }
+            XCTAssertEqual(operations, [UInt32(LS_OPERATION_END.rawValue)])
+            XCTAssertEqual(resolution == .endReplyLost, error == .indeterminateTransport(60))
+        }
+    }
+
     func testIndeterminateTerminalReplyNeverRetriesOrRenews() {
         let sessionID = UUID()
         var operations: [UInt32] = []

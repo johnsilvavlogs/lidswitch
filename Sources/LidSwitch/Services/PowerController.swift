@@ -14,6 +14,10 @@ enum PowerControllerAlert: Equatable {
 
     var message: String {
         switch self {
+        case .rollbackVerificationFailure(reason: "pending-start-cancelled"):
+            return "The start was cancelled. LidSwitch still needs to verify your sleep settings. Keep it open while it checks the helper."
+        case .rollbackVerificationFailure(reason: "start-unconfirmed"):
+            return "LidSwitch lost contact with the helper during startup. Keep LidSwitch open while it checks your sleep settings."
         case let .rollbackVerificationFailure(reason):
             return "The safety monitor ended this session (\(reason)), and LidSwitch could not verify a complete rollback. Use Restore Sleep before starting another session or quitting."
         case let .operationFailure(message), let .installedHelperRestoreFailure(message):
@@ -540,7 +544,8 @@ struct PowerControllerSideEffects: @unchecked Sendable {
     var writePowerPreferences: (@Sendable (PowerPreferences) throws -> Void)? = nil
     var issueLeaseWithPolicy: (@Sendable (UUID, SessionPowerPolicy) async throws -> PowerControllerLeaseIssueResolution)? = nil
     var makeHeartbeatWithPolicy: PolicyHeartbeatFactory? = nil
-    var inspectDetachedIdle: (@Sendable (UUID) -> HelperControlReply?)? = nil
+    typealias IdleInspection = @Sendable (UUID, TimeInterval) throws -> HelperControlReply?
+    var inspectDetachedIdle: IdleInspection? = nil
 
     // Production composition must inject the authenticated raw-XPC client.
     // The nil default exists only so fixture tests can prove the mutation guard;
@@ -625,9 +630,9 @@ struct PowerControllerSideEffects: @unchecked Sendable {
                                      testRuntimeDetector: testRuntimeDetector, sessionID: sessionID,
                                      onAcknowledged: onAcknowledged, onEnded: onEnded, claimCleanup: claimCleanup)
         },
-        inspectDetachedIdle: { challenge in
+        inspectDetachedIdle: { challenge, timeout in
             guard !testRuntimeDetector(), let client else { return nil }
-            return try? client.inspectDetachedIdle(challenge: challenge)
+            return try client.inspectDetachedIdle(challenge: challenge, timeout: timeout)
         }
         )
     }
@@ -1042,6 +1047,7 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
     private var state: State = .beginInFlight
     private var authenticatedTerminalProof: HelperControlReply?
     private var pendingIdleEvidence: HelperControlReply?
+    private var startEndReplyLost = false
 
     init(sessionID: UUID, generation: Int, originalACIdleSleepMinutes: Int?,
          powerPolicy: SessionPowerPolicy = .pluggedInOnly,
@@ -1071,8 +1077,13 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
     /// An exact END can report either verified rollback or no active
     /// generation. Keep both provisional until the independent native check.
     func recordStartTermination(_ resolution: HelperGenerationTerminationResolution?) {
+        lock.lock(); defer { lock.unlock() }
+        guard case .terminalEffectClaimed = state else { return }
         let reply: HelperControlReply
         switch resolution {
+        case .endReplyLost:
+            startEndReplyLost = true
+            return
         case .alreadyIdle(let value):
             guard value.state == .idle, value.reason == "no-active-session" else { return }
             reply = value
@@ -1082,9 +1093,11 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
         case .authorityMayRemain, .none: return
         }
         guard reply.sessionID == sessionID, reply.expiryMonotonic == 0 else { return }
-        lock.lock(); defer { lock.unlock() }
-        guard case .terminalEffectClaimed = state else { return }
         pendingIdleEvidence = reply
+    }
+
+    var needsStartReadback: Bool {
+        lock.withLock { startEndReplyLost && authenticatedTerminalProof == nil }
     }
 
     var idleEvidence: HelperControlReply? {
@@ -1102,7 +1115,7 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
         switch resolution {
         case let .terminated(candidate), let .alreadyIdle(candidate), let .alreadyTerminal(candidate):
             reply = candidate
-        case .authorityMayRemain, .none:
+        case .endReplyLost, .authorityMayRemain, .none:
             reply = nil
         }
         guard let reply,
@@ -1297,6 +1310,7 @@ final class PowerController: ObservableObject {
     private var cleanupOwnership: RemoteAuthorityCleanupOwnership?
     private var pendingStartWork: Task<Void, Never>?
     private var terminalCleanup: Task<Void, Never>?
+    private var startReadbackInFlight = false
     private var sessionWasAcknowledged = false
     private var sessionWasPresentedActive = false
     private var activityToken: NSObjectProtocol?
@@ -1713,6 +1727,7 @@ final class PowerController: ObservableObject {
         snapshot = terminalSnapshot
         if isChecking { isChecking = false }
         reconcileRollbackVerificationFailure(after: terminalSnapshot)
+        recheckUnconfirmedStart()
         reconcileAcknowledgedSessionPresentation()
         let purpose = activeRefreshPurpose
         activeRefreshPurpose = nil
@@ -2206,7 +2221,9 @@ final class PowerController: ObservableObject {
                 self.snapshot = next
                 let restored = confirmedIdle || self.provesCompleteRollback(next, for: expectedOwner)
                 guard restored else {
-                    self.alert = .operationFailure(message: "Session did not start, and LidSwitch could not prove safe idle at the end of its bounded check. \(detail) Use Restore Sleep or Refresh before trying again.")
+                    self.alert = expectedOwner?.needsStartReadback == true
+                        ? .rollbackVerificationFailure(reason: "start-unconfirmed")
+                        : .operationFailure(message: "LidSwitch could not confirm that the session ended. \(detail) Use Restore Sleep or Refresh before trying again.")
                     self.announce(self.errorMessage ?? "Session failed. Restore required before continuing.")
                     self.operationPhase = .recoveryRequired
                     self.isBusy = false
@@ -2336,25 +2353,33 @@ final class PowerController: ObservableObject {
         snapshotProviders.invalidateInventory()
         let restoreVerificationWaiter = restoreVerificationWaiter
         let terminalCleanup = terminalCleanup
+        let providers = snapshotProviders
+        let inspect = sideEffects.inspectDetachedIdle
 
         Task.detached {
             await terminalCleanup?.value
             var recoveryFailureMessage: String?
             var recoveryRequiresRepair = false
-            do {
-                let result = try self.sideEffects.restoreSleep()
-                try Self.requireInstalledHelperSafeIdle(
-                    result,
-                    fallback: "The installed helper did not prove a safe idle state."
-                )
-            } catch {
-                recoveryFailureMessage = HelperRestoreGuidance.failureDetail(error)
-                recoveryRequiresRepair = (error as? HelperControlError)?.requiresInlineRepair == true
+            let next: PowerSnapshot
+            if let checked = Self.confirmLostStartIfPossible(
+                owner: expectedOwner, providers: providers, inspect: inspect
+            ) {
+                next = checked
+            } else {
+                do {
+                    let result = try self.sideEffects.restoreSleep()
+                    try Self.requireInstalledHelperSafeIdle(
+                        result,
+                        fallback: "The installed helper did not prove a safe idle state."
+                    )
+                } catch {
+                    recoveryFailureMessage = HelperRestoreGuidance.failureDetail(error)
+                    recoveryRequiresRepair = (error as? HelperControlError)?.requiresInlineRepair == true
+                }
+                // A definite repair rejection cannot improve by waiting for
+                // a status publication the helper did not promise.
+                next = recoveryRequiresRepair ? providers.detachedSnapshot() : restoreVerificationWaiter()
             }
-
-            // An authenticated, definitive repair rejection cannot improve
-            // by waiting for a status publication the helper did not promise.
-            let next = recoveryRequiresRepair ? self.snapshotProviders.detachedSnapshot() : restoreVerificationWaiter()
             await MainActor.run {
                 guard self.sessionEpoch == operationEpoch, self.activeSessionID == nil else { return }
                 self.snapshot = next
@@ -2374,8 +2399,7 @@ final class PowerController: ObservableObject {
                     self.announce("System sleep has been restored.")
                 } else {
                     self.restoreRequiresHelperRepair = recoveryRequiresRepair
-                    let detail = recoveryFailureMessage
-                        ?? "macOS still reports an active sleep override."
+                    let detail = recoveryFailureMessage ?? HelperRestoreGuidance.verificationDetail(next)
                     let action = HelperRestoreGuidance.nextStep(requiresRepair: self.restoreRequiresHelperRepair)
                     self.alert = .installedHelperRestoreFailure(message: "Normal sleep has not been verified. \(detail) \(action)")
                     self.announce(self.errorMessage ?? "System sleep restoration could not be verified.")
@@ -2602,6 +2626,7 @@ final class PowerController: ObservableObject {
         let safeRollbackWaiter = safeRollbackWaiter
         let terminalCleanup = terminalCleanup
         let snapshotProviders = snapshotProviders
+        let inspect = sideEffects.inspectDetachedIdle
         Task.detached {
             await terminalCleanup?.value
             // A source change belongs after the old generation's terminal
@@ -2626,9 +2651,18 @@ final class PowerController: ObservableObject {
             }
             // Without a local generation there is no pending END to await.
             // Inspect once, then go directly to authenticated RESTORE if needed.
-            var next = alreadyDetached ? snapshotProviders.detachedSnapshot() : await Self.rollbackSnapshot(
-                for: expectedOwner, snapshotProviders: snapshotProviders, waiter: safeRollbackWaiter
-            )
+            var next: PowerSnapshot
+            if let checked = Self.confirmLostStartIfPossible(
+                owner: expectedOwner, providers: snapshotProviders, inspect: inspect
+            ) {
+                next = checked
+            } else if alreadyDetached || expectedOwner?.needsStartReadback == true {
+                next = snapshotProviders.detachedSnapshot()
+            } else {
+                next = await Self.rollbackSnapshot(
+                    for: expectedOwner, snapshotProviders: snapshotProviders, waiter: safeRollbackWaiter
+                )
+            }
             var recoveryFailureMessage: String?
             var recoveryRequiresRepair = false
             if !(expectedOwner?.provesFullRollback(next) == true
@@ -2687,8 +2721,7 @@ final class PowerController: ObservableObject {
                 } else {
                     self.keepAwakeRequested = false
                     self.restoreRequiresHelperRepair = self.restoreRequiresHelperRepair || recoveryRequiresRepair
-                    let detail = recoveryFailureMessage
-                        ?? "macOS still reports an active sleep override."
+                    let detail = recoveryFailureMessage ?? HelperRestoreGuidance.verificationDetail(next)
                     let action = HelperRestoreGuidance.nextStep(requiresRepair: self.restoreRequiresHelperRepair)
                     self.alert = .installedHelperRestoreFailure(message: "Normal sleep has not been verified. \(detail) \(action)")
                     self.announce(self.errorMessage ?? "Restore required before quitting.")
@@ -3076,38 +3109,116 @@ final class PowerController: ObservableObject {
         return Self.isVerifiedSafeIdle(snapshot)
     }
 
-    /// A parked helper can have an old idle record. Require exact authenticated
-    /// evidence and an independent native read. A new challenge may be sent
-    /// only when the BEGIN exchange is already known to exclude authority.
+    /// A delayed BEGIN cannot create authority after its writer has closed
+    /// and the detached worker has returned. A setter may already have run.
+    /// Only a fresh, authenticated SNAPSHOT under the helper's authority lock
+    /// plus a subsequent native read can resolve a lost END without its reply.
     nonisolated private static func checkStartRollback(
         owner: RemoteAuthorityCleanupOwnership?,
         providers: SnapshotProviderBox,
-        inspect: (@Sendable (UUID) -> HelperControlReply?)?,
+        inspect: PowerControllerSideEffects.IdleInspection?,
         waiter: @Sendable () -> PowerSnapshot
     ) -> (snapshot: PowerSnapshot, confirmedIdle: Bool) {
+        if let owner, owner.needsStartReadback, let inspect {
+            // Spend the existing verification window on read-only challenges
+            // instead of polling a parked status file that cannot change.
+            let proof = readBackStart(owner: owner, providers: providers, inspect: inspect,
+                                      budget: helperRollbackVerificationTimeout)
+            return (proof.snapshot, proof.accept(for: owner))
+        }
         let received = owner?.idleEvidence
         guard received != nil || owner == nil || owner?.beginExcludedAuthority == true else {
             return (waiter(), false)
         }
         let challenge = owner?.sessionID ?? UUID()
-        guard let reply = received ?? inspect?(challenge), reply.sessionID == challenge,
-              reply.state == .idle || reply.state == .terminal, reply.expiryMonotonic == 0,
-              reply.power != .unknown, !reply.sleepDisabled, let ac = reply.acSleepMinutes,
-              (0...1_440).contains(ac)
-        else { return (waiter(), false) }
-        let next = providers.detachedSnapshot()
-        guard next.ownedSessionID == nil, next.source.isKnown,
-              next.source.isAC == (reply.power == .ac),
-              next.sleepDisabledVerified, !next.sleepDisabled, next.acIdleSleepMinutes == ac,
-              next.batteryIdleSleepMinutes == reply.batterySleepMinutes,
-              next.helperStatus?.state == "inactive" || next.helperStatus?.state == "terminal",
-              !next.helperRecoveryRequired
-        else { return (waiter(), false) }
-        if let owner {
+        guard let reply = received ?? (try? inspect?(challenge, 1)) else { return (waiter(), false) }
+        let proof = StartReadback(snapshot: providers.detachedSnapshot(), reply: reply)
+        guard reply.sessionID == challenge, proof.accept(for: owner) else { return (waiter(), false) }
+        return (proof.snapshot, true)
+    }
+
+    private struct StartReadback: Sendable {
+        let snapshot: PowerSnapshot
+        let reply: HelperControlReply?
+
+        /// A read alone never releases ownership. Background refresh callers
+        /// must also check the current epoch and owner before accepting it.
+        func accept(for owner: RemoteAuthorityCleanupOwnership?) -> Bool {
+            guard let reply, owner == nil || reply.sessionID == owner?.sessionID,
+                  reply.state == .idle || reply.state == .terminal, reply.expiryMonotonic == 0,
+                  reply.power != .unknown, !reply.sleepDisabled, let ac = reply.acSleepMinutes,
+                  (0...1_440).contains(ac),
+                  snapshot.ownedSessionID == nil, snapshot.source.isKnown,
+                  snapshot.source.isAC == (reply.power == .ac),
+                  snapshot.sleepDisabledVerified, !snapshot.sleepDisabled,
+                  snapshot.acIdleSleepMinutes == ac,
+                  snapshot.batteryIdleSleepMinutes == reply.batterySleepMinutes,
+                  snapshot.helperStatus?.state == "inactive" || snapshot.helperStatus?.state == "terminal",
+                  !snapshot.helperRecoveryRequired
+            else { return false }
+            guard let owner else { return true }
             owner.recordAuthenticatedTerminalProof(.alreadyIdle(reply))
-            guard owner.hasAuthenticatedTerminalProof else { return (waiter(), false) }
+            return owner.hasAuthenticatedTerminalProof
         }
-        return (next, true)
+    }
+
+    nonisolated private static func readBackStart(
+        owner: RemoteAuthorityCleanupOwnership,
+        providers: SnapshotProviderBox,
+        inspect: PowerControllerSideEffects.IdleInspection,
+        budget: TimeInterval
+    ) -> StartReadback {
+        let deadline = MonotonicClock.seconds() + budget
+        // The bridge limits one exchange to ten seconds. Retry only a lost
+        // read. A definite rejection, conflict or invalid reply is final.
+        for _ in 0..<Int(ceil(budget / 10)) {
+            let remaining = deadline - MonotonicClock.seconds()
+            guard remaining > 0 else { break }
+            do {
+                let reply = try inspect(owner.sessionID, min(remaining, 10))
+                return StartReadback(snapshot: providers.detachedSnapshot(), reply: reply)
+            } catch HelperControlError.indeterminateTransport {
+                continue
+            } catch {
+                break
+            }
+        }
+        return StartReadback(snapshot: providers.detachedSnapshot(), reply: nil)
+    }
+
+    nonisolated private static func confirmLostStartIfPossible(
+        owner: RemoteAuthorityCleanupOwnership?,
+        providers: SnapshotProviderBox,
+        inspect: PowerControllerSideEffects.IdleInspection?
+    ) -> PowerSnapshot? {
+        guard let owner, owner.needsStartReadback, let inspect else { return nil }
+        let proof = readBackStart(owner: owner, providers: providers, inspect: inspect, budget: 1)
+        guard proof.accept(for: owner) || owner.provesFullRollback(proof.snapshot) else { return nil }
+        return proof.snapshot
+    }
+
+    /// A helper may come back after the foreground verification deadline.
+    /// A normal refresh can finish that cancelled start without replaying
+    /// BEGIN or END, asking for administrator access, or taking user action.
+    private func recheckUnconfirmedStart() {
+        guard operationPhase == .recoveryRequired, !isBusy, !startReadbackInFlight,
+              activeSessionID == nil, let owner = cleanupOwnership, owner.needsStartReadback,
+              let inspect = sideEffects.inspectDetachedIdle else { return }
+        startReadbackInFlight = true
+        let providers = snapshotProviders
+        let epoch = sessionEpoch
+        Task.detached {
+            let proof = Self.readBackStart(owner: owner, providers: providers, inspect: inspect, budget: 1)
+            await MainActor.run {
+                self.startReadbackInFlight = false
+                guard self.sessionEpoch == epoch, self.cleanupOwnership === owner,
+                      self.operationPhase == .recoveryRequired, !self.isBusy,
+                      self.activeSessionID == nil, proof.accept(for: owner) else { return }
+                self.snapshot = self.applySavedPreferences(from: proof.snapshot)
+                self.reconcileRollbackVerificationFailure(after: self.snapshot)
+                if self.snapshot.installationInventoryPending { self.refresh() }
+            }
+        }
     }
 
     nonisolated private static func rollbackSnapshot(

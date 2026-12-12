@@ -60,4 +60,13 @@ enum HelperRestoreGuidance {
         (error as? HelperControlError)?.errorDescription
             ?? "The helper could not finish restoring sleep."
     }
+
+    static func verificationDetail(_ snapshot: PowerSnapshot) -> String {
+        guard snapshot.sleepDisabledVerified else {
+            return "LidSwitch could not read the current sleep setting."
+        }
+        return snapshot.sleepDisabled
+            ? "macOS still reports an active sleep override."
+            : "The sleep override is off. LidSwitch still needs to verify the previous session and its saved settings."
+    }
 }

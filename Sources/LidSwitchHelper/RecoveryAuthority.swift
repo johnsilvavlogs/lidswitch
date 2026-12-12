@@ -1379,7 +1379,8 @@ final class RecoveryAuthorityStore {
     }
 
     private func classifiedDirectoryInventory(
-        ignoringAbandonedPublicationTemporaries ignored: Set<String> = []
+        ignoringAbandonedPublicationTemporaries ignored: Set<String> = [],
+        allowingPendingContainmentQuarantine: Bool = false
     ) -> DirectoryInventory? {
         guard let names = directory.boundedEntryNames() else { return nil }
         let authorityNames: Set<String> = [
@@ -1399,8 +1400,11 @@ final class RecoveryAuthorityStore {
             Self.recoveryBudgetBasename,
             Self.journalBasename,
         ]
+        let pendingQuarantine = allowingPendingContainmentQuarantine
+            ? VerifiedRootStateDirectory.quarantineBasename(for: Self.containmentReceiptBasename) : nil
         var recognizedHistory = false
         for name in names {
+            if name == pendingQuarantine { continue }
             if ignored.contains(name) {
                 guard case .canonical = publicationTemporaryClassification(name) else { return nil }
                 continue
@@ -2334,7 +2338,7 @@ final class RecoveryAuthorityStore {
         }
     }
 
-    /// Only the final, fully parsed record is eligible to resume a removal.
+    /// Resume published extinction separately from interrupted synchronous removal.
     /// A quarantined receipt remains a fence for every ordinary operation.
     func extinguishedContainmentReceipt() -> ContainedProcessReceipt? {
         guard case let .bound(name) = recoverableLeafName(Self.containmentReceiptBasename),
@@ -2343,6 +2347,31 @@ final class RecoveryAuthorityStore {
               receipt.phase == .extinguished, receipt.leaderReaped, receipt.noSecondMutation,
               receipt.storagePayload == raw else { return nil }
         return receipt
+    }
+
+    /// The synchronous runner moves a pending receipt to the deterministic
+    /// quarantine only when retiring it. Leave this leaf fenced for ordinary
+    /// operations until a caller can prove extinction independently.
+    func pendingContainmentRemovalQuarantine() -> ContainedProcessReceipt? {
+        guard let quarantine = VerifiedRootStateDirectory.quarantineBasename(for: Self.containmentReceiptBasename),
+              case let .bound(name) = recoverableLeafName(Self.containmentReceiptBasename), name == quarantine,
+              case let .privateMode(raw) = classifiedText(name, maximumBytes: 4_096),
+              let receipt = ContainedProcessReceipt.parse(raw), receipt.storagePayload == raw,
+              receipt.phase == .pending, receipt.schema == 5, receipt.deadlineClock == .continuous,
+              receipt.executable == "/usr/bin/pmset", receipt.rootDeadlineNanoseconds > 0,
+              Set(receipt.members.map(\.identity.pid)).count == receipt.members.count,
+              classifiedDirectoryInventory(allowingPendingContainmentQuarantine: true) != nil
+        else { return nil }
+        return receipt
+    }
+
+    func removePendingContainmentRemovalQuarantine(
+        expected receipt: ContainedProcessReceipt,
+        _ transaction: VerifiedRootStateDirectory.Transaction
+    ) -> Bool {
+        transaction.removeOrResume(Self.containmentReceiptBasename, maximumBytes: 4_096) { data in
+            data == Data(receipt.storagePayload.utf8) && self.pendingContainmentRemovalQuarantine() == receipt
+        } == .removed
     }
 
     /// Initial publication is an exact insert/idempotence boundary. A second

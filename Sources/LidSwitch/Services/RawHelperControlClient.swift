@@ -48,6 +48,9 @@ enum HelperGenerationTerminationResolution: Equatable, Sendable {
     case terminated(HelperControlReply)
     case alreadyIdle(HelperControlReply)
     case alreadyTerminal(HelperControlReply)
+    /// END was sent for this UUID, but transport did not deliver its reply.
+    /// This permits readback only. It cannot prove rollback or repeat END.
+    case endReplyLost
     case authorityMayRemain(String)
 }
 
@@ -326,7 +329,7 @@ final class RawHelperControlClient: @unchecked Sendable {
         switch resolution {
         case .terminated, .alreadyIdle, .alreadyTerminal:
             transportBindings.removeValue(forKey: sessionID)
-        case .authorityMayRemain:
+        case .authorityMayRemain, .endReplyLost:
             break
         }
     }
@@ -403,15 +406,13 @@ final class RawHelperControlClient: @unchecked Sendable {
         return resolution
     }
 
-    /// A cancelled preflight can outlive the last idle status publication.
-    /// Use a fresh challenge, never an authority-bearing operation, and only
-    /// when there is no bound session for this client to disturb.
-    func inspectDetachedIdle(challenge: UUID) throws -> HelperControlReply {
-        lock.lock(); defer { lock.unlock() }
-        guard transportBindings.isEmpty else { throw HelperControlError.unavailable }
-        invalidateClientLocked()
-        return try Self.acceptedReply(from: exchangeLocked(
-            UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID: challenge, timeout: 1
+    /// A cancelled start can outlive the last idle status publication. Use a
+    /// private, unbound connection for each challenge so that a late read can
+    /// never invalidate or adopt the transport for a subsequent generation.
+    func inspectDetachedIdle(challenge: UUID, timeout: TimeInterval) throws -> HelperControlReply {
+        let probe = RawHelperControlClient(helperIdentity: helperIdentity)
+        return try Self.acceptedReply(from: probe.exchangeLocked(
+            UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID: challenge, timeout: timeout
         ))
     }
 
@@ -458,7 +459,7 @@ final class RawHelperControlClient: @unchecked Sendable {
                 expectedSessionID: sessionID,
                 acceptedCase: HelperLeaseBeginResolution.issued
             )
-        } catch let HelperControlError.indeterminateTransport(_) {
+        } catch HelperControlError.indeterminateTransport {
             // The original attempt's writer is closed. If Cancel already
             // won, the one exact-session END can resolve a possible commit
             // without first rebinding a session the user no longer wants.
@@ -544,6 +545,8 @@ final class RawHelperControlClient: @unchecked Sendable {
                 try exchange(operation, requestedSessionID, timeoutSeconds(for: operation)),
                 expectedSessionID: sessionID
             )
+        } catch HelperControlError.indeterminateTransport where intent == .end {
+            return .endReplyLost
         } catch {
             return .authorityMayRemain(describe(error))
         }
