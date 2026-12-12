@@ -2262,6 +2262,16 @@ final class SafeEnvelopeRevision4SourceTests: XCTestCase {
             }
         }
         XCTAssertTrue(candidateAccepts("terminal", "user-end", "uuid", 10, projectionSignature))
+        for kept in PreservedSleepTimers.allCases {
+            XCTAssertTrue(candidateAccepts("terminal", kept.rawValue, "uuid", 10, projectionSignature))
+            XCTAssertFalse(candidateAccepts("inactive", kept.rawValue, "none", 10, projectionSignature))
+            XCTAssertFalse(candidateAccepts("terminal", kept.rawValue, "none", 10, projectionSignature))
+        }
+        for issue in SleepRecoveryIssue.allCases {
+            let cause = issue.rawValue
+            XCTAssertTrue(candidateAccepts("recovery-required", cause, "none", 10, projectionSignature))
+            XCTAssertFalse(candidateAccepts("terminal", cause, "uuid", 10, projectionSignature))
+        }
         XCTAssertTrue(candidateAccepts("terminal", "user-end", "uuid", 3_600, projectionSignature))
         XCTAssertTrue(candidateAccepts("terminal", "legacy-migration", "uuid", 10, projectionSignature))
         XCTAssertTrue(candidateAccepts("terminal", "legacy-migration", "uuid", 3_600, projectionSignature))
@@ -2339,7 +2349,7 @@ private final class SecurityBox<Value>: @unchecked Sendable {
     func withValue<R>(_ body: (inout Value) -> R) -> R { lock.lock(); defer { lock.unlock() }; return body(&storage) }
 }
 
-private final class SecurityFixturePower: HelperPowerSystem {
+final class SecurityFixturePower: HelperPowerSystem {
     var source: HelperPowerSource = .ac
     var disabled: Bool? = false
     var ac: Int? = 10
@@ -2349,6 +2359,9 @@ private final class SecurityFixturePower: HelperPowerSystem {
     var readCalls: [String] = []
     var scriptedSources: [HelperPowerSource] = []
     var afterSetter: ((String) -> Void)?
+    var failBeforeApplying: String?
+    var failAfterApplying: String?
+    var afterReadingTimers: (() -> Void)?
     var afterReadingOverride: ((Bool?) -> Void)?
     func powerSource() -> HelperPowerSource {
         readCalls.append("source")
@@ -2362,24 +2375,27 @@ private final class SecurityFixturePower: HelperPowerSystem {
     }
     func acSleepMinutes() -> Int? { readCalls.append("ac"); return ac }
     func batterySleepMinutes() -> Int? { readCalls.append("battery"); return battery }
-    func sleepTimers() -> (ac: Int?, battery: Int?) { readCalls.append("timers"); return (ac, battery) }
-    func setSleepDisabled(_ enabled: Bool) throws {
-        let setter = "sleep=\(enabled ? 1 : 0)"
+    func sleepTimers() -> (ac: Int?, battery: Int?) {
+        readCalls.append("timers")
+        let reading = (ac, battery)
+        afterReadingTimers?()
+        return reading
+    }
+    private func apply(_ setter: String, update: () -> Void) throws {
         setCalls.append(setter)
-        disabled = enabled
+        if failBeforeApplying == setter { throw CocoaError(.fileWriteUnknown) }
+        update()
         afterSetter?(setter)
+        if failAfterApplying == setter { throw CocoaError(.fileWriteUnknown) }
+    }
+    func setSleepDisabled(_ enabled: Bool) throws {
+        try apply("sleep=\(enabled ? 1 : 0)") { disabled = enabled }
     }
     func setACSleepMinutes(_ minutes: Int) throws {
-        let setter = "ac=\(minutes)"
-        setCalls.append(setter)
-        ac = minutes
-        afterSetter?(setter)
+        try apply("ac=\(minutes)") { ac = minutes }
     }
     func setBatterySleepMinutes(_ minutes: Int) throws {
-        let setter = "battery=\(minutes)"
-        setCalls.append(setter)
-        battery = minutes
-        afterSetter?(setter)
+        try apply("battery=\(minutes)") { battery = minutes }
         if failNextBatterySetAfterApplying {
             failNextBatterySetAfterApplying = false
             throw CocoaError(.fileWriteUnknown)
@@ -2387,7 +2403,7 @@ private final class SecurityFixturePower: HelperPowerSystem {
     }
 }
 
-private struct AuthorityFixture {
+struct AuthorityFixture {
     let directory: URL
     let configuration: HelperServiceConfiguration
     let power = SecurityFixturePower()

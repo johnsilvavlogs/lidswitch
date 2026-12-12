@@ -115,6 +115,15 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
         quitAfterVerification: Bool = false
     ) -> Self {
         if (operationPhase == .idle || operationPhase == .recoveryRequired),
+           let detail = HelperRestoreGuidance.recoveryDetail(snapshot, requiresRepair: restoreRequiresRepair) {
+            return Self(
+                title: "Recovery required", detail: detail,
+                accessibilityState: "LidSwitch, recovery required. " + detail,
+                menuBarSymbol: "exclamationmark.triangle.fill", panelSymbol: "exclamationmark.triangle.fill",
+                tone: .warning
+            )
+        }
+        if (operationPhase == .idle || operationPhase == .recoveryRequired),
            authenticatedOwnedSessionID == nil, snapshot.ownedSessionID == nil,
            (snapshot.restoreRequired || operationPhase == .recoveryRequired || restoreRequiresRepair),
            restoreRequiresRepair {
@@ -261,7 +270,7 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
             )
         }
 
-        if snapshot.installationInventoryPending && !snapshot.sessionActive {
+        if snapshot.installationInventoryPending && !snapshot.hasCurrentSessionClaim {
             return progress(
                 title: "Checking installation…",
                 detail: "Checking the installed helper and app bundle. Protection stays off until this exact check finishes.",
@@ -331,7 +340,7 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
     static func isAwaitingOwnedSessionProjection(_ snapshot: PowerSnapshot, sessionID: UUID) -> Bool {
         let exactTerminal = snapshot.helperStatus?.sessionID == sessionID
             && (snapshot.helperStatus?.state == "terminal" || snapshot.helperStatus?.state == "inactive")
-        return !(snapshot.ownedSessionID == sessionID && snapshot.sessionActive)
+        return !(snapshot.ownedSessionID == sessionID && snapshot.hasCurrentSessionClaim)
             && snapshot.source.isKnown && snapshot.preferences.allows(snapshot.source)
             && snapshot.sleepDisabledVerified && !snapshot.helperRecoveryRequired
             && !exactTerminal && !snapshot.legacyResiduePresent
@@ -1142,10 +1151,13 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
         lock.withLock { pendingIdleEvidence }
     }
 
-    /// Retain only an authenticated exact-session response that proves the
-    /// terminal exchange also restored the two power values this generation
-    /// changed. A malformed, active, recovery-required, mismatched, or
-    /// incomplete reply remains non-green.
+    private var evidence: SessionSleepEvidence {
+        .init(sessionID: sessionID, policy: powerPolicy, originalAC: originalACIdleSleepMinutes,
+              originalBattery: originalBatteryIdleSleepMinutes)
+    }
+
+    /// A terminal receipt can avoid a redundant command. Releasing cleanup
+    /// still requires a separate native observation for this generation.
     func recordAuthenticatedTerminalProof(
         _ resolution: HelperGenerationTerminationResolution?
     ) {
@@ -1156,53 +1168,19 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
         case .endReplyLost, .authorityMayRemain, .none:
             reply = nil
         }
-        guard let reply,
-              reply.sessionID == sessionID,
-              reply.expiryMonotonic == 0,
-              reply.state == .idle || reply.state == .terminal,
-              reply.power != .unknown,
-              reply.sleepDisabled == false,
-              selectedBaselinesMatch(ac: reply.acSleepMinutes, battery: reply.batterySleepMinutes)
-        else { return }
-        lock.lock(); defer { lock.unlock() }
-        authenticatedTerminalProof = reply
+        guard let reply, evidence.accepts(reply) else { return }
+        lock.withLock { authenticatedTerminalProof = reply }
     }
 
-    /// A root status is projection-only, but it can prove post-terminal power
-    /// convergence when it names this exact generation. Ordinary inactive or
-    /// terminal observations must be fresh. An exact-session `peer-restore`
-    /// terminal is durable across a long battery interval only when its
-    /// projection tuple proves it was written during the current boot. A nil,
-    /// unrelated, active, prior-boot, malformed-monotonic, or
-    /// recovery-required record is intentionally not a cleanup release signal.
     func provesFullRollback(_ snapshot: PowerSnapshot) -> Bool {
-        guard let status = snapshot.helperStatus else { return false }
-        let currentBootID = BootIdentity.current()
-        let currentMonotonic = MonotonicClock.seconds()
-        let terminalPeerRestore = status.state == "terminal"
-            && status.reason == "peer-restore"
-            && currentBootID != nil
-            && status.bootID == currentBootID
-            && status.updatedMonotonic?.isFinite == true
-            && status.updatedMonotonic.map { $0 >= 0 && $0 <= currentMonotonic } == true
-        let statusIsCurrent = status.isFresh(at: snapshot.checkedAt)
-            || terminalPeerRestore
-        guard snapshot.ownedSessionID == nil,
-              snapshot.source.isKnown,
-              snapshot.sleepDisabledVerified,
-              !snapshot.sleepDisabled,
-              selectedBaselinesMatch(ac: snapshot.acIdleSleepMinutes, battery: snapshot.batteryIdleSleepMinutes),
-              status.sessionID == sessionID,
-              statusIsCurrent,
-              status.state == "inactive" || status.state == "terminal",
-              !snapshot.helperRecoveryRequired
-        else { return false }
-        return true
+        if let reply = lock.withLock({ authenticatedTerminalProof }) {
+            return evidence.confirms(reply, with: snapshot)
+        }
+        return evidence.confirmsTerminalStatus(snapshot)
     }
 
     func selectedBaselinesMatch(ac: Int?, battery: Int?) -> Bool {
-        (!powerPolicy.pluggedIn || (originalACIdleSleepMinutes.map { $0 >= 0 } == true && ac == originalACIdleSleepMinutes))
-            && (!powerPolicy.onBattery || (originalBatteryIdleSleepMinutes.map { $0 >= 0 } == true && battery == originalBatteryIdleSleepMinutes))
+        evidence.matchesBaseline(ac: ac, battery: battery)
     }
 
     var hasAuthenticatedTerminalProof: Bool {
@@ -1756,7 +1734,9 @@ final class PowerController: ObservableObject {
         if next.preferences.invalidPersistenceDetected || next.preferences.keepAwakeEnabled {
             return next
         }
-        return next.withPreferences(powerPreferences)
+        let owner = cleanupOwnership
+        let sameGeneration = owner?.sessionID == next.ownedSessionID && owner?.generation == sessionEpoch
+        return next.withPreferences(powerPreferences, ownedPowerPolicy: sameGeneration ? owner?.powerPolicy : nil)
     }
 
     private func reconcileKeepAwakeIntent(after next: PowerSnapshot) {
@@ -2574,6 +2554,15 @@ final class PowerController: ObservableObject {
                 owner: expectedOwner, providers: providers, inspect: inspect
             ) {
                 next = checked
+            } else if let owner = expectedOwner, owner.hasAuthenticatedTerminalProof, let inspect {
+                // The first reply proved END, but a value may have changed
+                // before the native sample. Ask for this terminal generation
+                // again without sending another power-changing request.
+                let reply = try? inspect(owner.sessionID, 1)
+                next = providers.detachedSnapshot()
+                if let reply, reply.state == .terminal {
+                    owner.recordAuthenticatedTerminalProof(.alreadyTerminal(reply))
+                }
             } else {
                 do {
                     let result = try self.sideEffects.restoreSleep()
@@ -2610,7 +2599,9 @@ final class PowerController: ObservableObject {
                     self.restoreRequiresHelperRepair = recoveryRequiresRepair
                     let detail = recoveryFailureMessage ?? HelperRestoreGuidance.verificationDetail(next)
                     let action = HelperRestoreGuidance.nextStep(requiresRepair: self.restoreRequiresHelperRepair)
-                    self.alert = .installedHelperRestoreFailure(message: "Normal sleep has not been verified. \(detail) \(action)")
+                    let message = HelperRestoreGuidance.recoveryDetail(next, requiresRepair: self.restoreRequiresHelperRepair)
+                        ?? "Normal sleep has not been verified. \(detail) \(action)"
+                    self.alert = .installedHelperRestoreFailure(message: message)
                     self.announce(self.errorMessage ?? "System sleep restoration could not be verified.")
                 }
                 self.operationPhase = restored ? .idle : .recoveryRequired
@@ -2903,7 +2894,10 @@ final class PowerController: ObservableObject {
             }
             var recoveryFailureMessage: String?
             var recoveryRequiresRepair = false
-            if !(expectedOwner?.provesFullRollback(next) == true
+            // A definite unresolved result is not a reason to issue another
+            // command. Explicit recovery can check the retained evidence.
+            let unresolvedEnd = expectedOwner != nil && next.sleepRecoveryIssue != nil
+            if !(unresolvedEnd || expectedOwner?.provesFullRollback(next) == true
                     || expectedOwner?.hasAuthenticatedTerminalProof == true
                     || (expectedOwner == nil && Self.isVerifiedSafeIdle(next))) {
                 do {
@@ -2961,7 +2955,9 @@ final class PowerController: ObservableObject {
                     self.restoreRequiresHelperRepair = self.restoreRequiresHelperRepair || recoveryRequiresRepair
                     let detail = recoveryFailureMessage ?? HelperRestoreGuidance.verificationDetail(next)
                     let action = HelperRestoreGuidance.nextStep(requiresRepair: self.restoreRequiresHelperRepair)
-                    self.alert = .installedHelperRestoreFailure(message: "Normal sleep has not been verified. \(detail) \(action)")
+                    let message = HelperRestoreGuidance.recoveryDetail(next, requiresRepair: self.restoreRequiresHelperRepair)
+                        ?? "Normal sleep has not been verified. \(detail) \(action)"
+                    self.alert = .installedHelperRestoreFailure(message: message)
                     self.announce(self.errorMessage ?? "Restore required before quitting.")
                     if terminationReplyID == nil { self.refresh(forceFresh: true) }
                 }
@@ -3172,6 +3168,8 @@ final class PowerController: ObservableObject {
                 sessionWasPresentedActive = true
                 announce(snapshot.source.isAC ? "Keep Mac awake on while plugged in." : "Keep Mac awake on battery.")
             }
+        } else if snapshot.ownedSessionID == authenticatedOwnedSessionID, snapshot.timerCheckPending {
+            operationPhase = .idle
         } else if PowerControllerDisplayContract.isAwaitingOwnedSessionProjection(
             snapshot, sessionID: authenticatedOwnedSessionID
         ) {
@@ -3345,14 +3343,13 @@ final class PowerController: ObservableObject {
     ) -> Bool {
         if let expectedOwner {
             if expectedOwner.beginExcludedAuthority {
-                return expectedOwner.hasAuthenticatedTerminalProof || (
+                return expectedOwner.provesFullRollback(snapshot) || (
                     Self.isVerifiedSafeIdle(snapshot) && expectedOwner.selectedBaselinesMatch(
                         ac: snapshot.acIdleSleepMinutes, battery: snapshot.batteryIdleSleepMinutes
                     )
                 )
             }
             return expectedOwner.provesFullRollback(snapshot)
-                || expectedOwner.hasAuthenticatedTerminalProof
         }
         return Self.isVerifiedSafeIdle(snapshot)
     }
@@ -3379,7 +3376,15 @@ final class PowerController: ObservableObject {
         }
         let received = owner?.idleEvidence
         guard received != nil || owner == nil || owner?.beginExcludedAuthority == true else {
-            return (waiter(), false, false)
+            let observed = waiter()
+            // A fast cancellation can still see the previous terminal
+            // projection. It cannot release this generation. Take a new
+            // independent sample without repeating the terminal exchange.
+            if let owner, owner.hasAuthenticatedTerminalProof, isVerifiedSafeIdle(observed),
+               let previous = observed.helperStatus?.sessionID, previous != owner.sessionID {
+                return (providers.detachedSnapshot(), false, false)
+            }
+            return (observed, false, false)
         }
         let challenge = owner?.sessionID ?? UUID()
         guard let reply = received ?? (try? inspect?(challenge, 1)) else { return (waiter(), false, false) }
@@ -3410,7 +3415,7 @@ final class PowerController: ObservableObject {
             else { return false }
             guard let owner else { return true }
             owner.recordAuthenticatedTerminalProof(.alreadyIdle(reply))
-            return owner.hasAuthenticatedTerminalProof
+            return owner.hasAuthenticatedTerminalProof && owner.provesFullRollback(snapshot)
         }
     }
 
@@ -3542,9 +3547,8 @@ final class PowerController: ObservableObject {
         snapshotProviders: SnapshotProviderBox,
         waiter: @Sendable () -> PowerSnapshot
     ) async -> PowerSnapshot {
-        // The authenticated exact-generation reply already proves every
-        // selected power baseline. A missing status-file projection cannot
-        // improve that proof by consuming the full rollback polling timeout.
+        // Check the native readings independently after the reply. There is
+        // no need to wait for a matching diagnostic projection as well.
         if expectedOwner?.hasAuthenticatedTerminalProof == true {
             let next = snapshotProviders.detachedSnapshot()
             if hasNoOwnedSession(next) { return next }

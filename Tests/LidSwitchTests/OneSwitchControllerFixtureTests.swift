@@ -1535,8 +1535,10 @@ private struct SwitchFixtureState {
 
     func snapshot(owned: UUID?, inventory: PowerInspector.InstallationInventoryState = .valid) -> PowerSnapshot {
         let now = Date()
+        let active = sleepDisabled && owned != nil ? policies.last : nil
         return PowerSnapshot(source: source, sleepDisabled: sleepDisabled, sleepDisabledVerified: sleepDisabledVerified,
-                             acIdleSleepMinutes: acSleep, batteryIdleSleepMinutes: batterySleep,
+                             acIdleSleepMinutes: active?.pluggedIn == true ? 0 : acSleep,
+                             batteryIdleSleepMinutes: active?.onBattery == true ? 0 : batterySleep,
                              preferences: preferences, helperArtifactsPresent: helperReady, helperLoaded: helperReady,
                              helperNeedsUpdate: false, legacyLoginItemPresent: false, legacyLoginItemLoaded: false,
                              activationLease: nil, ownedSessionID: owned,

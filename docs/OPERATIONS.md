@@ -47,19 +47,28 @@ launchctl print system/com.johnsilva.lidswitch.helper
 
 `helperReportedState` and `helperReportFresh` describe the helper's last published report. The diagnostic command runs in a separate process. Its `sessionActive` and `sessionPending` fields describe only that process. Use the panel to check whether the running app owns a verified session.
 
-`SleepDisabled=1` is valid only with a current lease and fresh matching helper status. If LidSwitch is inactive and it remains `1`, use **Restore Sleep**.
+`SleepDisabled=1` alone cannot tell you who set it. LidSwitch also needs a
+current session, matching helper status and a zero idle timer for each selected
+source before it can say **Awake**. A timer you did not select can stay positive.
 
-## Emergency rollback
+## If a sleep setting changes
 
-Use the UI first. If the UI is unavailable, clear only the active system override and unload LidSwitch; do not run `pmset restoredefaults`:
+Suppose your plugged-in timer was 10 minutes. LidSwitch temporarily sets it to
+0. If you or another app change it to 7 during a verified session, LidSwitch
+ends protection and keeps 7. If you selected both sources, it checks the
+battery timer separately. A timer that was already 0 needs no reset.
 
-```bash
-sudo pmset -a disablesleep 0
-sudo launchctl disable system/com.johnsilva.lidswitch.helper
-sudo launchctl bootout system/com.johnsilva.lidswitch.helper 2>/dev/null || true
-```
+Keep the lid open while LidSwitch checks. If the override is still on, a
+reading is unavailable or a timer changes again during recovery, wait for a
+verified result. Use **Refresh** to check again. Choose **Restore Sleep** or
+**Repair Helper** when the panel offers it. Repeating a request cannot give
+the helper permission to write over a newer setting.
 
-If a positive original AC sleep value exists in a valid LidSwitch applied-state record and the current AC sleep value is still `0`, restore that exact positive value. Never apply stale `original-ac-sleep=0`.
+If recovery remains unresolved, keep the app open and save the reported
+reason and the current readings for both sources. Leave the helper and its
+recovery records in place. Do not unload the helper, reset all power settings
+or copy a timer from an old record. Those actions can lose the evidence needed
+to establish which settings still belong to LidSwitch.
 
 ## Legacy residue
 

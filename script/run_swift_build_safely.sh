@@ -65,6 +65,7 @@ trap 'status=130; exit 130' INT
 trap 'status=143; exit 143' TERM
 if swift_sandbox_run helper-build build release-helper \
   --build-system native \
+  --jobs 2 \
   -c release \
   --scratch-path "$LIDSWITCH_SWIFT_HELPER_SCRATCH_PATH" \
   --cache-path "$LIDSWITCH_SWIFTPM_CACHE_PATH" \
@@ -134,6 +135,7 @@ if [[ "$status" -eq 0 ]]; then
   cd "$LIDSWITCH_SWIFT_APP_SOURCE_ROOT"
   if swift_sandbox_run app-build build release-app \
     --build-system native \
+    --jobs 2 \
     -c release \
     --scratch-path "$LIDSWITCH_SWIFT_APP_SCRATCH_PATH" \
     --cache-path "$LIDSWITCH_SWIFTPM_CACHE_PATH" \

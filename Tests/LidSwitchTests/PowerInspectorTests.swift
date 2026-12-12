@@ -921,7 +921,7 @@ private final class InspectionFixture: @unchecked Sendable {
 }
 
 final class SessionSafetyTests: XCTestCase {
-    func testNativeCleanupProofSourceIsGenerationBoundAndPreservesSelectedSleepValues() throws {
+    func testNativeBeginRequiresSelectedBaselinesAndChecksTheReplyIdentity() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -930,18 +930,6 @@ final class SessionSafetyTests: XCTestCase {
             contentsOf: root.appendingPathComponent("Sources/LidSwitch/Services/PowerController.swift"),
             encoding: .utf8
         )
-        let proofStart = try XCTUnwrap(controller.range(of: "func provesFullRollback"))
-        let proofEnd = try XCTUnwrap(controller.range(of: "var hasAuthenticatedTerminalProof", range: proofStart.upperBound..<controller.endIndex))
-        let proof = String(controller[proofStart.lowerBound..<proofEnd.lowerBound])
-        XCTAssertTrue(proof.contains("selectedBaselinesMatch(ac: snapshot.acIdleSleepMinutes, battery: snapshot.batteryIdleSleepMinutes)"))
-        XCTAssertTrue(proof.contains("ac == originalACIdleSleepMinutes"))
-        XCTAssertTrue(proof.contains("battery == originalBatteryIdleSleepMinutes"))
-        XCTAssertTrue(proof.contains("!powerPolicy.pluggedIn"))
-        XCTAssertTrue(proof.contains("!powerPolicy.onBattery"))
-        XCTAssertTrue(proof.contains("status.sessionID == sessionID"))
-        XCTAssertTrue(proof.contains("status.isFresh(at: snapshot.checkedAt)"))
-        XCTAssertTrue(proof.contains("status.state == \"inactive\" || status.state == \"terminal\""))
-        XCTAssertFalse(proof.contains("helperStatus?.state != \"active\""))
         XCTAssertTrue(controller.contains("freshSnapshot.acIdleSleepMinutes.map { $0 >= 0 } == true"))
         XCTAssertTrue(controller.contains("freshSnapshot.batteryIdleSleepMinutes.map { $0 >= 0 } == true"))
         XCTAssertTrue(controller.contains("reply.sessionID == sessionID"))
@@ -2444,16 +2432,22 @@ final class SessionSafetyTests: XCTestCase {
     @MainActor
     func testFixtureControllerUsesOnlyInjectedSideEffects() async {
         let effects = LockedBox([String]())
+        let started = DispatchSemaphore(value: 0)
         let safe = makeSnapshot(source: .ac, sleepDisabled: false, sleepDisabledVerified: true, lease: nil, status: nil)
         let controller = PowerController(
             bootstrap: false,
             snapshotProvider: { _ in safe },
-            sideEffects: .recordingFixture { event in effects.withValue { $0.append(event) } },
+            sideEffects: .recordingFixture { event in
+                effects.withValue { $0.append(event) }
+                if event == "heartbeat" { started.signal() }
+            },
             safeRollbackWaiter: { safe }
         )
 
         controller.startSession()
-        await waitForRefresh(controller)
+        // Preflight can finish before the detached BEGIN has issued a lease.
+        let reachedHeartbeat = await waitForSemaphore(started, timeout: .seconds(5))
+        XCTAssertEqual(reachedHeartbeat, .success)
         controller.cancelPendingStart()
         for _ in 0..<200 where controller.isBusy {
             try? await Task.sleep(nanoseconds: 5_000_000)
@@ -3525,7 +3519,8 @@ final class SessionSafetyTests: XCTestCase {
             source: .ac,
             sleepDisabled: true,
             sleepDisabledVerified: true,
-            lease: lease,
+            acIdleSleepMinutes: 0,
+            ownedSessionID: lease.sessionID,
             status: status,
             checkedAt: now
         )
@@ -3533,6 +3528,12 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertTrue(snapshot.sessionActive)
         XCTAssertEqual(snapshot.statusTitle, "Awake")
         XCTAssertFalse(snapshot.canStartSession)
+        let legacy = makeSnapshot(
+            source: .ac, sleepDisabled: true, sleepDisabledVerified: true,
+            acIdleSleepMinutes: 0, lease: lease, status: status, checkedAt: now
+        )
+        XCTAssertFalse(legacy.sessionActive)
+        XCTAssertNotEqual(legacy.statusTitle, "Awake")
     }
 
     func testStaleAcknowledgementCannotClaimActive() {
@@ -3548,7 +3549,8 @@ final class SessionSafetyTests: XCTestCase {
             source: .ac,
             sleepDisabled: true,
             sleepDisabledVerified: true,
-            lease: lease,
+            acIdleSleepMinutes: 0,
+            ownedSessionID: lease.sessionID,
             status: status,
             checkedAt: now
         )
@@ -4283,7 +4285,9 @@ final class SessionSafetyTests: XCTestCase {
     func testFreshGenerationIgnoresSpentBudgetForDifferentSessionAndCanRecover() throws {
         let power = FakePowerSystem(source: .ac, sleepDisabled: false, acSleep: 5)
         let harness = try makeRuntimeHarness(
-            lifetime: 5, power: power, reconciliationInterval: 0.2,
+            // This test ends on the source change below. Allow the normal
+            // session lifetime for provisioning and publishing the fixture.
+            lifetime: ActivationLease.maximumLifetime, power: power, reconciliationInterval: 0.2,
             statusPublished: { status in
                 if status.reason == "verified" { power.forceSleepDisabled(false) }
                 if status.reason == "override-recovered" { power.setSource(.battery) }
@@ -4922,6 +4926,8 @@ final class SessionSafetyTests: XCTestCase {
         source: PowerSource,
         sleepDisabled: Bool,
         sleepDisabledVerified: Bool,
+        acIdleSleepMinutes: Int? = 5,
+        ownedSessionID: UUID? = nil,
         helperNeedsUpdate: Bool = false,
         legacyLoginPresent: Bool = false,
         legacyLoginItemLoaded: Bool = false,
@@ -4937,7 +4943,7 @@ final class SessionSafetyTests: XCTestCase {
             source: source,
             sleepDisabled: sleepDisabled,
             sleepDisabledVerified: sleepDisabledVerified,
-            acIdleSleepMinutes: 5,
+            acIdleSleepMinutes: acIdleSleepMinutes,
             preferences: .disabled,
             desiredStateTruth: .valid,
             helperArtifactsPresent: true,
@@ -4948,7 +4954,7 @@ final class SessionSafetyTests: XCTestCase {
             activationLease: lease,
             activationLeaseTruth: activationLeaseTruth ?? (lease == nil ? .missing : .valid),
             staleCanonicalLegacyLeasePresent: staleCanonicalLegacyLeasePresent,
-            ownedSessionID: ownsLease ? lease?.sessionID : nil,
+            ownedSessionID: ownedSessionID ?? (ownsLease ? lease?.sessionID : nil),
             helperStatus: status,
             systemBuild: ReleaseIdentity.qualifiedSystemBuild,
             systemBuildQualified: true,

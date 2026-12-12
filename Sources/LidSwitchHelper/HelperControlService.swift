@@ -168,8 +168,14 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private let peerIsLive: (Peer) -> Bool
     private let peerPIDIsAbsent: (pid_t) -> Bool
     private let bootIdentity: () -> String?
+    // This witness is deliberately not reconstructed from an applied file.
+    // BEGIN writes that file before any setter can run.
+    private var confirmedActivation: ConfirmedActivation?
     private var activeSession: UUID? {
-        didSet { (timerToken as? SessionReconciliationTimer)?.setMonitoring(activeSession != nil) }
+        didSet {
+            if activeSession != oldValue { confirmedActivation = nil }
+            (timerToken as? SessionReconciliationTimer)?.setMonitoring(activeSession != nil)
+        }
     }
     private var activeConnection: UInt64?
     /// Bridge-issued IDs increase for one helper process. Keeping only the
@@ -541,8 +547,19 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 store: store,
                 transaction: transaction
             )
-            if response.result == 0, response.state == 1, self.activeSession == sessionID,
-               self.monotonicNow() >= (beginOperation ? self.expiry : priorDeadline) {
+            guard response.result == 0, response.state == 1, self.activeSession == sessionID else { return response }
+            // The reply is a second native observation. Do not discard a
+            // competing edit seen after verification or during a renewal.
+            let ac = response.acSleepMinutes == -1 ? nil : response.acSleepMinutes
+            let battery = response.batterySleepMinutes == -1 ? nil : response.batterySleepMinutes
+            if response.power != 0 && !response.sleepDisabled { self.confirmedActivation?.sawOverrideOff = true }
+            if self.activePowerPolicy.selectedTimersAreZero(ac: ac, battery: battery) == false {
+                if self.confirmedActivation?.observedDrift == nil {
+                    self.confirmedActivation?.observedDrift = (ac, battery)
+                }
+                return self.restoreActive(reason: "drift", result: 75, store: store, transaction: transaction)
+            }
+            if self.monotonicNow() >= (beginOperation ? self.expiry : priorDeadline) {
                 let reconnect = operation == UInt32(LS_OPERATION_RECONNECT.rawValue)
                 return self.restoreActive(reason: reconnect ? "reconnect-expired" : "expired",
                                           result: 75, store: store, transaction: transaction)
@@ -758,21 +775,29 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
         let publication = appliedStatePublish(state, store, transaction, beginPermitted)
         if case .notPublished(.withdrawn) = publication { return withdrawnBeginReply(sessionID) }
-        guard publication.isVerified, store.appliedRecord() == .privateAuthority(state) else {
-            let outcome = recoveryCoordinatorFactory().recoverWithinTransaction(
-                store: store,
-                transaction: transaction,
-                intent: .userRestore,
-                allowReconnect: false,
-                terminalReason: "activation-publication-failed"
+        func closeWithoutWritingPower(_ reason: String, result: Int32) -> AuthorityReply {
+            let outcome = recoveryCoordinatorFactory().closeActivationWithoutWritingPower(
+                state, store: store, transaction: transaction, reason: reason
             )
-            switch outcome {
-            case .pristineIdle, .migratedIdle, .detachedIdle, .terminalIdle:
-                break
-            case .recoveryRequired, .legacyRestoreOnly, .reconnectCandidate:
+            if case let .terminalIdle(completed, cause) = outcome {
+                return completeActiveRestore(session: completed, reason: cause, result: result)
+            }
+            let cause: String
+            if case let .recoveryRequired(failure) = outcome { cause = failure }
+            else { cause = "active-proof-conflict" }
+            if activeSession != nil {
+                registerRollbackFailure(reason: cause, kind: .mutationUncertain, publishStatus: false)
+            } else {
                 recoveryRequired = true
             }
+            return snapshot(result: 75, reason: cause, requested: sessionID)
+        }
+        guard store.appliedRecord() == .privateAuthority(state) else {
+            recoveryRequired = !verifiedIdleAuthority(store: store)
             return snapshot(result: 70, reason: "activation-publication-failed", requested: sessionID)
+        }
+        guard publication.isVerified else {
+            return closeWithoutWritingPower("activation-publication-failed", result: 70)
         }
         // Once the private applied authority is durable, every failure follows
         // the one coordinator ordering: terminal -> restore -> proof -> remove.
@@ -785,20 +810,43 @@ final class HelperSessionAuthority: @unchecked Sendable {
             restoreActive(reason: Self.beginWithdrawnReason, result: ECANCELED, store: store, transaction: transaction)
         }
         var activationMutationIndeterminate = false
+        var expectedAC = originalAC
+        var expectedBattery = originalBattery
+        var changedBeforeSetter = false
+        func mayApply() -> Bool {
+            // The baseline can change while the intent or the suspended
+            // child's receipt is being persisted. Do not overwrite an edit
+            // or adopt somebody else's transition to zero or override-on.
+            let timers = power.sleepTimers()
+            guard (!powerPolicy.pluggedIn || timers.ac == expectedAC),
+                  (!powerPolicy.onBattery || timers.battery == expectedBattery),
+                  power.sleepDisabled() == false
+            else {
+                changedBeforeSetter = true
+                return false
+            }
+            return policyAllows(power.powerSource(), policy: powerPolicy)
+                && peerIsLive(peer) && monotonicNow() < deadline && beginPermitted()
+        }
         do {
-            try withContainmentReceipt(store: store, transaction: transaction, beforeResume: beginPermitted) {
+            try withContainmentReceipt(store: store, transaction: transaction, beforeResume: mayApply) {
                 if state.changedACSleep {
-                    guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
+                    guard mayApply() else { throw BeginWithdrawal.withdrawn }
                     try power.setACSleepMinutes(0)
+                    expectedAC = 0
                 }
                 if state.changedBatterySleep {
-                    guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
+                    guard mayApply() else { throw BeginWithdrawal.withdrawn }
                     try power.setBatterySleepMinutes(0)
+                    expectedBattery = 0
                 }
-                guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
+                guard mayApply() else { throw BeginWithdrawal.withdrawn }
                 try power.setSleepDisabled(true)
             }
-        } catch BeginWithdrawal.withdrawn {
+        } catch BeginWithdrawal.withdrawn where !changedBeforeSetter {
+            if expectedAC == originalAC && expectedBattery == originalBattery {
+                return closeWithoutWritingPower(Self.beginWithdrawnReason, result: ECANCELED)
+            }
             return rollbackWithdrawnBegin()
         } catch HelperPowerMutationError.containmentPending {
             recoveryRequired = true
@@ -807,6 +855,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
             // A contained runner failure may arrive after pmset has committed.
             // Reconcile once from native truth; do not issue another setter.
             activationMutationIndeterminate = true
+        }
+        if changedBeforeSetter {
+            return closeWithoutWritingPower("activation-verification-failed", result: 70)
         }
         guard beginPermitted() else { return rollbackWithdrawnBegin() }
         let verifiedPower = nativePowerObservation()
@@ -818,6 +869,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 store: store,
                 transaction: transaction
             )
+        }
+        if !activationMutationIndeterminate {
+            confirmedActivation = ConfirmedActivation(state: state)
         }
         projectStatus(state: "active", reason: activationMutationIndeterminate ? "verified-after-indeterminate-runner" : "verified",
                       sessionID: sessionID, store: store, transaction: transaction)
@@ -1106,7 +1160,11 @@ final class HelperSessionAuthority: @unchecked Sendable {
             if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
         case .excludedSource(let source):
             _ = restoreActive(reason: excludedSourceReason(source), store: store, transaction: transaction)
-        case .overrideLost, .timerDrift:
+        case .timerDrift:
+            // A positive timer is an external edit, never a lost override to
+            // re-enable. Preserve that first observation through rollback.
+            _ = restoreActive(reason: "drift", store: store, transaction: transaction)
+        case .overrideLost:
             // A disconnected transport never spends the repair budget.
             guard activeConnection != nil else {
                 _ = restoreActive(reason: "reconnect-power-drift", store: store, transaction: transaction)
@@ -1167,25 +1225,26 @@ final class HelperSessionAuthority: @unchecked Sendable {
         value.map { (0...1_440).contains($0) } == true
     }
 
-    private func selectedTimersAreZero(policy: SessionPowerPolicy? = nil) -> Bool? {
-        let selected = policy ?? activePowerPolicy
-        if selected.pluggedIn && selected.onBattery {
-            let timers = power.sleepTimers()
-            guard let ac = timers.ac, let battery = timers.battery else { return nil }
-            return ac == 0 && battery == 0
-        }
-        let timer = selected.pluggedIn ? power.acSleepMinutes() : power.batterySleepMinutes()
-        return timer.map { $0 == 0 }
-    }
-
     private func nativePowerObservation(policy: SessionPowerPolicy? = nil) -> NativePowerObservation {
         let source = power.powerSource()
         guard source != .unknown else { return .indeterminate }
         guard policyAllows(source, policy: policy) else { return .excludedSource(source) }
-        guard let disabled = power.sleepDisabled(),
-              let timersZero = selectedTimersAreZero(policy: policy)
-        else { return .indeterminate }
-        guard timersZero else { return .timerDrift }
+        guard let disabled = power.sleepDisabled() else { return .indeterminate }
+        let selected = policy ?? activePowerPolicy
+        let timers: (ac: Int?, battery: Int?)
+        switch selected {
+        case .pluggedInOnly: timers = (power.acSleepMinutes(), nil)
+        case .batteryOnly: timers = (nil, power.batterySleepMinutes())
+        default: timers = power.sleepTimers()
+        }
+        if !disabled { confirmedActivation?.sawOverrideOff = true }
+        guard let zero = selected.selectedTimersAreZero(ac: timers.ac, battery: timers.battery) else {
+            return .indeterminate
+        }
+        guard zero else {
+            if confirmedActivation?.observedDrift == nil { confirmedActivation?.observedDrift = timers }
+            return .timerDrift
+        }
         return disabled ? .intact : .overrideLost
     }
 
@@ -1205,9 +1264,12 @@ final class HelperSessionAuthority: @unchecked Sendable {
             self.peerIsLive(peer) && self.monotonicNow() < self.expiry
         }
         guard publication.isVerified,
-              privateAuthorityMatches(expected: renewed, peer: peer, expiry: renewedExpiry, store: store),
-              monotonicNow() < expiry
+              privateAuthorityMatches(expected: renewed, peer: peer, expiry: renewedExpiry, store: store)
         else { return false }
+        // Follow a verified rename even if the old lease expired during it.
+        // The caller must then stop this exact generation without renewing it.
+        if confirmedActivation?.state == current { confirmedActivation?.state = renewed }
+        guard monotonicNow() < expiry else { return false }
         projectStatus(state: "active", reason: "renewed", sessionID: sessionID,
                       store: store, transaction: transaction)
         return true
@@ -1311,6 +1373,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
         // session or apply an override on behalf of a process that exited.
         func mayCorrect() -> Bool {
             peerIsLive(peer) && monotonicNow() < expiry
+                && nativePowerObservation() == .overrideLost
+                && peerIsLive(peer) && monotonicNow() < expiry
         }
         guard mayCorrect() else { return .unverified }
         let reason: String
@@ -1347,6 +1411,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
         else { return .unverified }
         guard monotonicNow() < expiry else { return .unverified }
         successfulOverrideRecoveries = 1
+        confirmedActivation?.sawOverrideOff = false
         projectStatus(state: "active", reason: reason, sessionID: sessionID,
                       store: store, transaction: transaction)
         return .intact
@@ -1389,7 +1454,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
             intent: .userRestore,
             allowReconnect: false,
             terminalReason: reason,
-            permitRecoveryRequiredRetry: priorRetry != nil
+            permitRecoveryRequiredRetry: priorRetry != nil,
+            confirmedActivation: confirmedActivation
         )
 #if DEBUG
         lastRollbackAssessment = outcome
@@ -1406,8 +1472,16 @@ final class HelperSessionAuthority: @unchecked Sendable {
             } else {
                 retryKind = .mutationUncertain
             }
-            registerRollbackFailure(reason: reason, kind: retryKind, publishStatus: true)
-            return snapshot(result: 75, reason: "rollback-unverified", requested: session)
+            // Keep the coordinator's precise recovery projection. Do not
+            // immediately replace it with "user-end-rollback-unverified".
+            let unresolved: String?
+            switch outcome {
+            case .recoveryRequired(let cause) where SleepRecoveryIssue(rawValue: cause) != nil:
+                unresolved = cause
+            default: unresolved = nil
+            }
+            registerRollbackFailure(reason: reason, kind: retryKind, publishStatus: unresolved == nil)
+            return snapshot(result: 75, reason: unresolved ?? "rollback-unverified", requested: session)
         }
         return completeActiveRestore(session: session, reason: terminalReason, result: terminalResult)
     }

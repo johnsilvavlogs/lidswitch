@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.5.0` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.5.1` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -17,7 +17,7 @@ A timer uses a single cancellable sleep on a continuous clock. It belongs to the
 
 ## Session flow
 
-1. The user prepares helper version `26` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `27` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only the source policy survives a relaunch.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
@@ -75,6 +75,35 @@ Only the privileged helper runs bounded `pmset` mutations. It restores the sleep
 A crash may leave a terminal session with a private applied record even when the Mac has already restored every saved setting. For detached cleanup across boots, the helper requires current-format authority, the expected owner, valid boot identities, the latest terminal UUID, a verified extinct command, valid ledgers and exact native timer readback with `SleepDisabled=0`. It can then finish the terminal record and remove the applied state under the same lock. Unpublished claim files can be retired only after independent proof and descriptor checks. A prior boot cannot reconnect or enable protection.
 
 The app accepts an authenticated terminal reply for its own generation only when the power values match. Otherwise it checks the live state and fresh status within a deadline. When no generation is ending, Quit inspects once before requesting a restore. A repair warning clears only after verified recovery. Closing the panel leaves the session running.
+
+### When a timer changes elsewhere
+
+The session's source selection comes from BEGIN. **Awake** requires a current
+claim to that exact session, an allowed source, an active override and a known
+zero for every selected timer. A missing or conflicting timer with a current
+claim keeps Stop available. The panel cannot authorize a repair.
+
+The on-disk plan precedes every setter. It cannot prove that a write happened.
+Only the helper that saw activation succeed and read back the full result can
+preserve a newer positive timer while separately restoring another setting.
+That observation follows verified lease renewals and expires with the session.
+Restart, migration and an ambiguous activation do not acquire it.
+
+The helper records the terminal generation first. It checks the override and
+each selected timer separately. For example, a plugged-in timer that went from
+10 to 0 to 7 stays at 7. A battery timer still at LidSwitch's 0 can return to
+its own saved value. A positive reading relinquishes that timer. Another 0
+cannot authorize a new write. A final check while the command is suspended
+narrows the race with other writers. macOS can still change between this
+check and execution. The helper verifies the resulting values again, without
+retrying an uncertain command.
+
+A terminal receipt identifies which timers were left alone, without recording
+their values in public status. The app verifies the exact session, known power,
+override off and every selected value independently. A missing reply requires
+a matching terminal record. If those checks fail, LidSwitch retains cleanup
+responsibility and the next check can verify completion without rewriting
+settings.
 
 ## Contained command cleanup and status projection
 
@@ -170,6 +199,6 @@ The app groups routine renewals into five-minute summaries. At the entry limit, 
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.5.0`, `CFBundleVersion=26`, and helper version `26` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.5.1`, `CFBundleVersion=27`, and helper version `27` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.
