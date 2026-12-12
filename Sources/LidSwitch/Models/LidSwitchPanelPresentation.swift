@@ -109,7 +109,7 @@ struct LidSwitchPanelPresentation: Equatable {
         } else if masterEnabled {
             masterHint = "Keeps your Mac awake on the selected power sources. Command-K turns it on."
         } else if controller.awaitingStartVerification {
-            masterHint = HelperRestoreGuidance.awaitingStartVerification
+            masterHint = controller.displayedStatus.detail
         } else if let action = inlineAction, action.isEnabled {
             masterHint = "Use \(action.title) before turning on Keep Mac awake."
         } else if noSources {

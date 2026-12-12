@@ -481,6 +481,120 @@ final class RawXPCSecurityTests: XCTestCase {
         }
     }
 
+    func testRestartHonorsOnlyTheRenewalThatPassedTheCommitGuard() throws {
+        for vetoAtDeadline in [true, false] {
+            let original = try AuthorityFixture()
+            let recovery = try AuthorityFixture()
+            defer {
+                try? FileManager.default.removeItem(at: original.directory)
+                try? FileManager.default.removeItem(at: recovery.directory)
+            }
+            let clock = SecurityBox<TimeInterval>(100)
+            let oldExpiry = 130.0
+            let latestExpiry = 138.0
+            let session = UUID()
+            var peer = ls_peer_identity_t()
+            XCTAssertTrue(ls_peer_identity_for_current_process(&peer))
+            var writes = 0
+            var checkpoint: RecoveryAppliedRecord?
+            var renewalPublication: RecoveryPublicationOutcome?
+            let authority = HelperSessionAuthority(
+                configuration: original.configuration,
+                power: original.power,
+                appliedStatePublish: { state, store, transaction, mayCommit in
+                    writes += 1
+                    guard writes == 2 else {
+                        return store.publishApplied(state, transaction, mayCommit: mayCommit)
+                    }
+                    XCTAssertEqual(state.leaseExpiryMonotonic, latestExpiry)
+                    let outcome = store.publishApplied(state, transaction) {
+                        if vetoAtDeadline { clock.withValue { $0 = oldExpiry } }
+                        return mayCommit()
+                    }
+                    // Capture the actual private record at the publication
+                    // boundary, before RENEW can reply or clean up a veto.
+                    checkpoint = store.appliedRecord()
+                    renewalPublication = outcome
+                    return outcome
+                },
+                recoveryStoreFactory: original.recoveryStoreFactory,
+                statusProjectionWriter: original.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let begun = authority.handle(connection: 1, peer: peer, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                         sessionID: session, powerPolicy: .all)
+            XCTAssertEqual(begun.result, 0)
+            XCTAssertEqual(begun.expiryMonotonic, oldExpiry)
+            let previous = try XCTUnwrap(original.privateApplied())
+            XCTAssertEqual(recovery.store.proofRecord(), original.store.proofRecord())
+            for ledger in [RecoveryAuthorityStore.terminalBasename, RecoveryAuthorityStore.reservationBasename] {
+                XCTAssertEqual(recovery.store.privateLedger(ledger), original.store.privateLedger(ledger))
+            }
+            recovery.power.disabled = original.power.disabled
+            recovery.power.ac = original.power.ac
+            recovery.power.battery = original.power.battery
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+
+            clock.withValue { $0 = 108 }
+            // The restarted authority never receives this response.
+            _ = authority.handle(connection: 1, peer: peer, operation: UInt32(LS_OPERATION_RENEW.rawValue),
+                                 sessionID: session)
+            XCTAssertEqual(writes, 2)
+            XCTAssertEqual(renewalPublication, vetoAtDeadline ? .notPublished(.withdrawn) : .published)
+            guard case let .privateAuthority(captured) = try XCTUnwrap(checkpoint) else {
+                return XCTFail("renewal checkpoint must contain private applied authority")
+            }
+            let expectedExpiry = vetoAtDeadline ? oldExpiry : latestExpiry
+            XCTAssertEqual(captured, previous.replacingLeaseExpiry(expectedExpiry))
+            try recovery.installPrivateApplied(captured)
+            XCTAssertEqual(recovery.store.appliedRecord(), .privateAuthority(captured))
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+
+            clock.withValue { $0 = oldExpiry }
+            let restarted = HelperSessionAuthority(
+                configuration: recovery.configuration, power: recovery.power,
+                recoveryStoreFactory: recovery.recoveryStoreFactory,
+                statusProjectionWriter: recovery.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(restarted.prepareBeforeListening(), .ready)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            if !vetoAtDeadline {
+                var differentOwner = peer
+                differentOwner.start_tvusec = (peer.start_tvusec + 1) % 1_000_000
+                let rejected = restarted.handle(connection: 2, peer: differentOwner,
+                                                operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+                XCTAssertNotEqual(rejected.result, 0)
+                XCTAssertEqual(rejected.reason, "reconnect-peer-mismatch")
+                XCTAssertEqual(recovery.store.appliedRecord(), .privateAuthority(captured))
+                XCTAssertEqual(recovery.power.setCalls, [])
+
+                let reconnect = restarted.handle(connection: 3, peer: peer,
+                                                 operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+                XCTAssertEqual(reconnect.result, 0)
+                XCTAssertEqual(reconnect.expiryMonotonic, latestExpiry)
+                XCTAssertEqual(recovery.store.appliedRecord(), .privateAuthority(captured))
+                XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+                clock.withValue { $0 = latestExpiry }
+                restarted.reconcileForTesting()
+                XCTAssertEqual(recovery.store.proof()?.reason, "expired")
+            }
+            let terminal = restarted.handle(connection: 4, peer: peer,
+                                            operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+            XCTAssertNotEqual(terminal.result, 0)
+            XCTAssertEqual(terminal.state, 2)
+            XCTAssertEqual(terminal.sessionID, session)
+            XCTAssertEqual(terminal.expiryMonotonic, 0)
+            XCTAssertEqual(recovery.store.appliedRecord(), .missing)
+            XCTAssertEqual(recovery.store.privateLedger(RecoveryAuthorityStore.terminalBasename), [session])
+            XCTAssertEqual(recovery.power.setCalls, ["sleep=0", "ac=10", "battery=12"])
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        }
+    }
+
     func testRenewalPublishesExactReconnectExpiry() throws {
         let fixture = try AuthorityFixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }

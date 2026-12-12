@@ -1,13 +1,13 @@
 {"mode":420,"path":".github/workflows/ci.yml","schema":"lidswitch-source-manifest-v1","sha256":"4f78d22739942977c8eb6092d3f58a47a1bda6b13f9ff35cfce7cb597f6b5846","size":4208,"type":"file"}
 {"mode":420,"path":"Package.swift","schema":"lidswitch-source-manifest-v1","sha256":"39ae529b5a174dceb987f27e934682b9f111e370efe5385f0465bd3b993a2a9f","size":2000,"type":"file"}
-{"path":"Resources","schema":"lidswitch-source-manifest-v1","sha256":"210addda7b77a631c76f2496cd1518e03d9887d7da00354d831502373c10c8ba","type":"tree"}
-{"path":"Sources","schema":"lidswitch-source-manifest-v1","sha256":"ac0e19c01612875b5b59a24324d7fbf2fbde491d31f65162e1ff487845249c00","type":"tree"}
-{"path":"Tests","schema":"lidswitch-source-manifest-v1","sha256":"e54e6b5611f748c3a32db5624f1a1cf5c7fcff23123be9b68fb0d5af83d0e6e2","type":"tree"}
+{"path":"Resources","schema":"lidswitch-source-manifest-v1","sha256":"b4a6215f668adb8da22e406ec50710068583555a8548bb107ce63ed53a0d6986","type":"tree"}
+{"path":"Sources","schema":"lidswitch-source-manifest-v1","sha256":"e4a5af65d7a7f4976297800e8e340bd91538248bd5410956a39f07715a0aae46","type":"tree"}
+{"path":"Tests","schema":"lidswitch-source-manifest-v1","sha256":"30ed290bdef379179f85e8b911a80eebc513a5f59d574bf32cc8c550d53b820c","type":"tree"}
 {"mode":420,"path":"release/GeneratedReleaseHelperTrustAnchor.template.swift","schema":"lidswitch-source-manifest-v1","sha256":"c8f544c0721c52f0466de64fb1d247a1f360bed0d6e482c64a1211477c2ea812","size":1139,"type":"file"}
 {"mode":420,"path":"release/LidSwitchLaunchDaemon.plist.template","schema":"lidswitch-source-manifest-v1","sha256":"e81599da63c67da4da6b16652b165d0b5c0c9624a07bcde66b65ef34542a2e77","size":1317,"type":"file"}
 {"mode":493,"path":"script/benchmark_baseline.sh","schema":"lidswitch-source-manifest-v1","sha256":"700a32f104aa0e7e849b644f0574e7dab5784173860e64f0660a0619bd6437aa","size":3894,"type":"file"}
 {"mode":420,"path":"script/live_state_envelope.sh","schema":"lidswitch-source-manifest-v1","sha256":"d8c547f17cc0f638e5ba8e2c8630b8c9a5634d1b217e036aa347b8824aa24b1c","size":64320,"type":"file"}
-{"mode":420,"path":"script/release.env","schema":"lidswitch-source-manifest-v1","sha256":"d20707cd09388a1c5e0c0a054ba4fcfa93be6eb34781d495b84142b86f963d50","size":905,"type":"file"}
+{"mode":420,"path":"script/release.env","schema":"lidswitch-source-manifest-v1","sha256":"8aa708b49051ba498534e41d3fc5593405ccbd657d6e14264ba644eee83da206","size":905,"type":"file"}
 {"mode":493,"path":"script/run_swift_build_safely.sh","schema":"lidswitch-source-manifest-v1","sha256":"e3ea1a4b22d18c9fe427c33a704f429f63a8565d712890188d48aef7a69d01bd","size":9673,"type":"file"}
 {"mode":493,"path":"script/run_swift_tests_safely.sh","schema":"lidswitch-source-manifest-v1","sha256":"3ed759e0bec484870885cf69f8cdee54a0cbe5e042cacc66e83ede0a0bd047a4","size":7714,"type":"file"}
 {"mode":420,"path":"script/safe_file_capability.py","schema":"lidswitch-source-manifest-v1","sha256":"1efa793bfd62d718addaa4bf588e3ba11c1e7b2d601f60b877f60801afddb96c","size":118213,"type":"file"}

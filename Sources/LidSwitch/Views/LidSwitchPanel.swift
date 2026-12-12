@@ -341,15 +341,21 @@ struct LidSwitchPanel: View {
                 : "Shows technical status, Refresh, and helper removal.")
 
             Spacer(minLength: 0)
-            Button {
-                controller.quitSafely()
-            } label: {
-                Text("Quit")
+            if controller.quitAfterVerification {
+                Button("Stay Open") { controller.stayOpen() }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Cancels Quit. LidSwitch will still check your sleep settings.")
+            } else {
+                Button {
+                    controller.quitSafely()
+                } label: {
+                    Text("Quit")
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("q", modifiers: [.command])
+                .accessibilityLabel("Restore and quit LidSwitch")
+                .accessibilityHint("Verifies that system sleep is restored before quitting.")
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut("q", modifiers: [.command])
-            .accessibilityLabel("Restore and quit LidSwitch")
-            .accessibilityHint("Verifies that system sleep is restored before quitting.")
         }
         .font(.system(size: 12))
         .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
