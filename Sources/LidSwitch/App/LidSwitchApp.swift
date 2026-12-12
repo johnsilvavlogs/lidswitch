@@ -62,9 +62,6 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.autosaveName = LidSwitchStatusButton.identifier
         statusItem = item
-        guard let button = item.button else { return }
-        LidSwitchStatusButton.configure(button, target: self, action: #selector(openControlPanel))
-        LidSwitchStatusButton.update(button, status: controller.displayedStatus)
         wakeObservation = NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
@@ -74,6 +71,26 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
             .map { warning, phase in warning || phase == .recoveryRequired }
             .removeDuplicates()
             .sink { [weak self] needed in self?.observeRecovery(needed) }
+
+        // A valid status item can be missing from the app's own extras bar
+        // when macOS hides this installation. Give AppKit one turn to publish
+        // it. An explicit launch must still offer a way to reach the controls.
+        // Never change visibility settings, poll, or reopen a dismissed panel.
+        let ordinaryLaunch = (notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool) ?? true
+        if ordinaryLaunch {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450)) { [weak self] in
+                guard let self, let item = self.statusItem,
+                      LidSwitchStatusButton.needsLaunchPanel(
+                        presented: self.controlPanelWindow != nil,
+                        hasButton: item.button != nil,
+                        hasExtrasBar: NSApp.accessibilityExtrasMenuBar() != nil
+                      ) else { return }
+                self.openControlPanel()
+            }
+        }
+        guard let button = item.button else { return }
+        LidSwitchStatusButton.configure(button, target: self, action: #selector(openControlPanel))
+        LidSwitchStatusButton.update(button, status: controller.displayedStatus)
 
         // @Published emits before its value changes. Read the complete display
         // state on the next main-queue turn, just as a SwiftUI view update would.
@@ -190,6 +207,10 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
 @MainActor
 enum LidSwitchStatusButton {
     static let identifier = "com.johnsilva.LidSwitch.status"
+
+    static func needsLaunchPanel(presented: Bool, hasButton: Bool, hasExtrasBar: Bool) -> Bool {
+        !presented && (!hasButton || !hasExtrasBar)
+    }
 
     static func configure(_ button: NSButton, target: AnyObject, action: Selector) {
         button.title = ""

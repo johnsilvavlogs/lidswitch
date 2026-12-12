@@ -31,6 +31,11 @@ enum DebugCommands {
             print("helperNeedsUpdate=\(snapshot.helperNeedsUpdate)")
             print("helperVersionMatch=\(PowerInspector.installedHelperVersionMatches())")
             print("legacyResiduePresent=\(snapshot.legacyResiduePresent)")
+            // This short-lived process cannot own the GUI's session. Keep
+            // process ownership separate from the helper's public report.
+            print("helperReportedState=\(snapshot.helperStatus?.state ?? "unknown")")
+            print("helperReportFresh=\(snapshot.helperStatus?.isFresh(at: snapshot.checkedAt) == true)")
+            print("sessionScope=callingProcess")
             print("sessionActive=\(snapshot.sessionActive)")
             print("sessionPending=\(snapshot.sessionPending)")
             print("sleepDisabled=\(snapshot.sleepDisabled)")

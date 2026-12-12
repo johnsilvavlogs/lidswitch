@@ -1,8 +1,8 @@
 {"mode":420,"path":".github/workflows/ci.yml","schema":"lidswitch-source-manifest-v1","sha256":"4f78d22739942977c8eb6092d3f58a47a1bda6b13f9ff35cfce7cb597f6b5846","size":4208,"type":"file"}
 {"mode":420,"path":"Package.swift","schema":"lidswitch-source-manifest-v1","sha256":"39ae529b5a174dceb987f27e934682b9f111e370efe5385f0465bd3b993a2a9f","size":2000,"type":"file"}
 {"path":"Resources","schema":"lidswitch-source-manifest-v1","sha256":"92f0310190f0265ee7cebfdccfae0fdbb977edd0d914e4baf6376f49b81e8762","type":"tree"}
-{"path":"Sources","schema":"lidswitch-source-manifest-v1","sha256":"c171f9c13ccc9fd72edae2755bb3ec7112f4466c6dc7838fb75c952459010dda","type":"tree"}
-{"path":"Tests","schema":"lidswitch-source-manifest-v1","sha256":"df1c4f4d97f8424df72534349c198a26d4d3b610130d3e4b5fbf089a85acba25","type":"tree"}
+{"path":"Sources","schema":"lidswitch-source-manifest-v1","sha256":"95dcb804d45d189f2029404b533b0d418ac44880fb98e8614523dc3e158ed4fd","type":"tree"}
+{"path":"Tests","schema":"lidswitch-source-manifest-v1","sha256":"92ef7ab01588fe02a5d144c3b293c36141d237070f77c64bd54fde4d0d134813","type":"tree"}
 {"mode":420,"path":"release/GeneratedReleaseHelperTrustAnchor.template.swift","schema":"lidswitch-source-manifest-v1","sha256":"980c26ddeb4711b43c9ddd42f491a7f46e60a6cfba398186293323dbdb98dfdd","size":1139,"type":"file"}
 {"mode":420,"path":"release/LidSwitchLaunchDaemon.plist.template","schema":"lidswitch-source-manifest-v1","sha256":"e81599da63c67da4da6b16652b165d0b5c0c9624a07bcde66b65ef34542a2e77","size":1317,"type":"file"}
 {"mode":493,"path":"script/benchmark_baseline.sh","schema":"lidswitch-source-manifest-v1","sha256":"700a32f104aa0e7e849b644f0574e7dab5784173860e64f0660a0619bd6437aa","size":3894,"type":"file"}

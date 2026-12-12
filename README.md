@@ -6,7 +6,7 @@ Version `0.4.0` build `16` fixes a case where the app kept asking for a repair a
 
 The helper stops its one-second timer when protection is off. Closing the panel also stops its periodic installation checks. Opening it, waking the Mac or changing power sources refreshes the app. Every new session still requires a fresh check.
 
-Click the LidSwitch icon in the menu bar or in Thaw to open the controls. Finder and Spotlight open the same window. The icon keeps its place when the power status changes. Closing that window leaves the menu bar app running.
+Click the LidSwitch icon in the menu bar or in Thaw to open the controls. If macOS hides the icon, launch LidSwitch from Finder or Spotlight to reach the controls. You can show the icon again in **System Settings → Menu Bar → Allow in the Menu Bar**. Closing the window leaves the app running.
 
 ## Safety model
 

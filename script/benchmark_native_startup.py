@@ -39,10 +39,18 @@ AX_READINESS_SCRIPT = r'''function run(argv) {
   let matches = 0;
   processes[0].menuBars().forEach(bar => bar.menuBarItems().forEach(item => {
     try {
-      const name = String(item.name());
-      if (item.role() === "AXMenuBarItem" && item.subrole() === "AXMenuExtra" &&
-          item.enabled() && (name === "LidSwitch" || name.indexOf("LidSwitch,") === 0)) {
-        matches += 1;
+      if (item.role() !== "AXMenuBarItem" || item.subrole() !== "AXMenuExtra" ||
+          !item.enabled()) return;
+      // The icon-only status item deliberately has no title. Match its
+      // accessibility identity, keeping the name path for older builds.
+      let identifier = null;
+      try { identifier = item.attributes.byName("AXIdentifier").value(); } catch (_) {}
+      if (identifier) {
+        if (identifier === "com.johnsilva.LidSwitch.status" &&
+            item.attributes.byName("AXDescription").value() === "LidSwitch") matches += 1;
+      } else {
+        const name = String(item.name());
+        if (name === "LidSwitch" || name.indexOf("LidSwitch,") === 0) matches += 1;
       }
     } catch (_) {}
   }));

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -162,6 +164,36 @@ class FakeClock:
 
 
 class NativeStartupReadinessTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node is required to exercise the JavaScript observer")
+    def test_icon_only_extra_requires_unique_enabled_identity(self):
+        fixture = r'''
+const assert = require("node:assert/strict");
+let items = [];
+function Application() {
+  return {processes: {whose: ({unixId}) => () => unixId === 23 ?
+    [{menuBars: () => [{menuBarItems: () => items}]}] : []}};
+}
+const extra = (id, label = "LidSwitch") => ({
+  role: () => "AXMenuBarItem", subrole: () => "AXMenuExtra", enabled: () => true,
+  name: () => null, attributes: {byName: key => ({
+    value: () => key === "AXIdentifier" ? id : label
+  })}
+});
+const valid = extra("com.johnsilva.LidSwitch.status");
+items = [valid];
+assert.equal(run(["23"]), "ready");
+assert.equal(run(["24"]), "not-ready");
+for (const list of [[], [valid, valid], [{...valid, enabled: () => false}],
+       [{...valid, subrole: () => null}], [extra("com.johnsilva.LidSwitch.status", "Other")],
+       [{...extra("wrong"), name: () => "LidSwitch"}]]) {
+  items = list;
+  assert.equal(run(["23"]), "not-ready");
+}
+items = [{...extra(null), name: () => "LidSwitch, Off"}];
+assert.equal(run(["23"]), "ready");
+'''
+        subprocess.run(["node", "-e", benchmark.AX_READINESS_SCRIPT + fixture], check=True, timeout=10)
+
     def test_pid_discovery_failure_still_stops_launched_child(self):
         child = FakeChild()
         state = {"power": {"sleep_disabled": 0, "source": "AC Power"}}
