@@ -56,6 +56,7 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     private var recoverySource: DispatchSourceFileSystemObject?
     private var recoveryRefresh: Task<Void, Never>?
     private var controlPanelWindow: NSWindowController?
+    private let panelState = LidSwitchPanelState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let controller = Self.controller else { return }
@@ -65,7 +66,7 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         wakeObservation = NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak controller] _ in controller?.refresh() }
+            .sink { [weak controller] _ in controller?.powerEnvironmentChanged() }
         recoveryObservation = controller.$snapshot.map(\.helperRecoveryRequired)
             .combineLatest(controller.$operationPhase)
             .map { warning, phase in warning || phase == .recoveryRequired }
@@ -142,11 +143,13 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
               let confirmationPresenter = Self.confirmationPresenter else {
             return
         }
+        panelState.appear(controller: controller)
         if controlPanelWindow == nil {
             let hostingController = NSHostingController(
                 rootView: LidSwitchPanel(
                     controller: controller,
-                    confirmationPresenter: confirmationPresenter
+                    confirmationPresenter: confirmationPresenter,
+                    panelState: panelState
                 ).frame(width: 320)
             )
             let window = NSWindow(contentViewController: hostingController)
@@ -168,6 +171,7 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === controlPanelWindow?.window else { return }
+        panelState.disappear()
         Self.controller?.setControlPanelVisible(false)
     }
 

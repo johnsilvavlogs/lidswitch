@@ -2,16 +2,33 @@ import AppKit
 import Combine
 import SwiftUI
 
-private final class LidSwitchPanelState: ObservableObject {
+/// AppKit retains the window to preserve its position and disclosure state.
+/// Subscribe only while visible so a hidden hosting view does no layout work
+/// when the session is renewed. The menu item observes the controller directly.
+@MainActor
+final class LidSwitchPanelState: ObservableObject {
     @Published var powerSourcesExpanded = false
     @Published var disclosureInitialized = false
+    private var observation: AnyCancellable?
+
+    func appear(controller: PowerController) {
+        guard observation == nil else { return }
+        observation = controller.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
+        objectWillChange.send()
+    }
+
+    func disappear() {
+        observation = nil
+    }
 }
 
 struct LidSwitchPanel: View {
-    @ObservedObject var controller: PowerController
+    let controller: PowerController
     let confirmationPresenter: NativeConfirmationPresenter
+    @ObservedObject var panelState: LidSwitchPanelState
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
-    @StateObject private var panelState = LidSwitchPanelState()
 
     private var presentation: LidSwitchPanelPresentation {
         LidSwitchPanelPresentation(controller: controller)
@@ -32,7 +49,7 @@ struct LidSwitchPanel: View {
                 panelState.disclosureInitialized = true
             }
         }
-        .onChange(of: noPowerSourceSelected) { empty in
+        .onChange(of: noPowerSourceSelected) { _, empty in
             if empty { panelState.powerSourcesExpanded = true }
         }
     }
@@ -117,7 +134,7 @@ struct LidSwitchPanel: View {
 
     @ViewBuilder
     private var statusIndicator: some View {
-        if controller.isBusy || controller.isChecking {
+        if controller.isBusy || controller.isChecking || controller.awaitingStartVerification {
             ProgressView()
                 .controlSize(.small)
                 .accessibilityLabel(progressAccessibilityLabel)
@@ -277,6 +294,18 @@ struct LidSwitchPanel: View {
                 Text(controller.displayedStatus.detail)
                 Divider()
 
+                // Keep an explicit recovery route without making a delayed
+                // read look like a request to change power settings again.
+                if controller.awaitingStartVerification {
+                    Button {
+                        controller.restoreNow()
+                    } label: {
+                        Label("Restore Sleep", systemImage: "moon.zzz.fill")
+                    }
+                    .keyboardShortcut("k", modifiers: [.command])
+                    .accessibilityHint("Restores and verifies normal sleep.")
+                }
+
                 // The visible inline Refresh owns Command-R when present.
                 if presentation.inlineAction?.kind != .refresh {
                     Button {
@@ -305,20 +334,28 @@ struct LidSwitchPanel: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityHint(presentation.inlineAction?.kind == .refresh
+            .accessibilityHint(controller.awaitingStartVerification
+                ? "Shows technical status, Restore Sleep, and helper removal."
+                : presentation.inlineAction?.kind == .refresh
                 ? "Shows technical status and helper removal."
                 : "Shows technical status, Refresh, and helper removal.")
 
             Spacer(minLength: 0)
-            Button {
-                controller.quitSafely()
-            } label: {
-                Text("Quit")
+            if controller.quitAfterVerification {
+                Button("Stay Open") { controller.stayOpen() }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Cancels Quit. LidSwitch will still check your sleep settings.")
+            } else {
+                Button {
+                    controller.quitSafely()
+                } label: {
+                    Text("Quit")
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("q", modifiers: [.command])
+                .accessibilityLabel("Restore and quit LidSwitch")
+                .accessibilityHint("Verifies that system sleep is restored before quitting.")
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut("q", modifiers: [.command])
-            .accessibilityLabel("Restore and quit LidSwitch")
-            .accessibilityHint("Verifies that system sleep is restored before quitting.")
         }
         .font(.system(size: 12))
         .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)

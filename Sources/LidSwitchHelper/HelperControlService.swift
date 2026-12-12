@@ -155,11 +155,13 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private let activationAllowed: Bool
     private let recoveryStoreFactory: (String) -> RecoveryAuthorityStore?
     private let statusProjectionWriter: StatusProjectionDispatcher.Writer
-    private let appliedStatePublish: (
+    typealias AppliedStatePublisher = (
         AppliedState,
         RecoveryAuthorityStore,
-        VerifiedRootStateDirectory.Transaction
+        VerifiedRootStateDirectory.Transaction,
+        () -> Bool
     ) -> RecoveryPublicationOutcome
+    private let appliedStatePublish: AppliedStatePublisher
     // These seams make the process-bound ownership state machine testable
     // without weakening production's public-kernel peer capture/recheck.
     private let monotonicNow: () -> TimeInterval
@@ -178,12 +180,16 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private var activePowerPolicy: SessionPowerPolicy = .pluggedInOnly
     private var reconnectDeadline: TimeInterval?
     private var expiry: TimeInterval = 0
+    /// An unbound owner can never use the remaining lease to outlive its
+    /// shorter grace period. Missing grace means no reconnect authority.
+    private var sessionDeadline: TimeInterval {
+        activeConnection == nil ? min(expiry, reconnectDeadline ?? 0) : expiry
+    }
     private var successfulOverrideRecoveries = 0
     private var timerToken: AnyObject?
     private let timerStarter: HelperTimerStarter
     private let recoveryCoordinatorFactory: () -> RecoveryCoordinator
     private var recoveryRequired = false
-    private var consecutiveUnknownPowerReads = 0
     private var lastTerminalSession: UUID?
     private var lastTerminalReason = "idle"
     private enum RollbackRetryKind {
@@ -203,7 +209,19 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private var lastPreparationStage = "not-started"
 #endif
     private var tickStoreAttempts = 0
-    private enum NativePowerObservation { case intact, confirmedDrift, indeterminate }
+    private enum NativePowerObservation: Equatable {
+        case intact
+        case overrideLost
+        case timerDrift
+        case excludedSource(HelperPowerSource)
+        case indeterminate
+    }
+    private enum OverrideRecoveryResult {
+        case intact
+        case excludedSource(HelperPowerSource)
+        case indeterminateBeforeMutation
+        case unverified
+    }
     private enum StartupBinding {
         case bind(Peer, TimeInterval, Bool)
         case pristineIdle
@@ -214,7 +232,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
     }
 
     init(configuration: HelperServiceConfiguration, power: HelperPowerSystem,
-         appliedStatePublish: ((AppliedState, RecoveryAuthorityStore, VerifiedRootStateDirectory.Transaction) -> RecoveryPublicationOutcome)? = nil,
+         appliedStatePublish: AppliedStatePublisher? = nil,
          recoveryStoreFactory: ((String) -> RecoveryAuthorityStore?)? = nil,
          statusProjectionWriter: StatusProjectionDispatcher.Writer? = nil,
          monotonicNow: @escaping () -> TimeInterval = MonotonicClock.seconds,
@@ -237,8 +255,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         self.recoveryStoreFactory = resolvedStoreFactory
         self.statusProjectionWriter = resolvedStatusProjectionWriter
-        self.appliedStatePublish = appliedStatePublish ?? { state, store, transaction in
-            store.publishApplied(state, transaction)
+        self.appliedStatePublish = appliedStatePublish ?? { state, store, transaction, mayCommit in
+            store.publishApplied(state, transaction, mayCommit: mayCommit)
         }
         self.monotonicNow = monotonicNow
         self.peerIsLive = { peer in peerIsLive(peer.cValue) }
@@ -332,7 +350,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
                             store: store,
                             expectsRecoveryReservation: spentBudget
                          ),
-                         self.ownedStateIsIntact(policy: state.powerPolicy) {
+                         self.ownedStateIsIntact(policy: state.powerPolicy),
+                         self.monotonicNow() < deadline {
                           return .bind(peer, deadline, spentBudget)
                       }
                       let recovered = coordinator.recoverWithinTransaction(
@@ -466,7 +485,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
     }
 
     func handle(connection: UInt64, peer rawPeer: ls_peer_identity_t?, operation: UInt32, sessionID: UUID,
-                powerPolicy: SessionPowerPolicy = .pluggedInOnly) -> AuthorityReply {
+                powerPolicy: SessionPowerPolicy = .pluggedInOnly,
+                beginPermitted: () -> Bool = { true }) -> AuthorityReply {
         lock.lock(); defer { lock.unlock() }
         // A malformed/unavailable tuple on another authenticated connection is
         // not evidence that the currently bound owner died. Only the helper
@@ -480,6 +500,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             || operation == UInt32(LS_OPERATION_RENEW.rawValue) {
             return snapshot(result: 75, reason: "system-build-unqualified", requested: sessionID)
         }
+        let beginOperation = operation == UInt32(LS_OPERATION_BEGIN.rawValue)
         let snapshotOperation = operation == UInt32(LS_OPERATION_SNAPSHOT.rawValue)
         let detachedRestoreOperation = operation == UInt32(LS_OPERATION_RESTORE.rawValue)
             && sessionID == Self.zeroUUID
@@ -491,7 +512,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         } else if operation != UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID == Self.zeroUUID {
             return snapshot(result: 64, reason: "zero-session-forbidden", requested: sessionID)
         }
+        if beginOperation, !beginPermitted() { return withdrawnBeginReply(sessionID) }
         guard let store = recoveryStoreFactory(configuration.supportDirectory) else {
+            if beginOperation, !beginPermitted() { return withdrawnBeginReply(sessionID) }
             registerAuthorityUnavailableIfActive()
             return snapshot(result: 75, reason: "unsafe-root-state-directory", requested: sessionID)
         }
@@ -504,16 +527,29 @@ final class HelperSessionAuthority: @unchecked Sendable {
             return snapshot(result: 75, reason: "recovery-required", requested: sessionID)
         }
         guard let reply = store.withTransaction({ transaction in
-            self.handleLocked(
+            // Copy the deadline before a RENEW can change the expiry or a
+            // RECONNECT can clear its grace. Even the final native reads for
+            // the reply can cross that deadline while this lock is held.
+            let priorDeadline = self.sessionDeadline
+            let response = self.handleLocked(
                 connection: connection,
                 peer: peer,
                 operation: operation,
                 sessionID: sessionID,
                 powerPolicy: powerPolicy,
+                beginPermitted: beginPermitted,
                 store: store,
                 transaction: transaction
             )
+            if response.result == 0, response.state == 1, self.activeSession == sessionID,
+               self.monotonicNow() >= (beginOperation ? self.expiry : priorDeadline) {
+                let reconnect = operation == UInt32(LS_OPERATION_RECONNECT.rawValue)
+                return self.restoreActive(reason: reconnect ? "reconnect-expired" : "expired",
+                                          result: 75, store: store, transaction: transaction)
+            }
+            return response
         }) else {
+            if beginOperation, !beginPermitted() { return withdrawnBeginReply(sessionID) }
             registerAuthorityUnavailableIfActive()
             return snapshot(result: 75, reason: "root-state-lock-unavailable", requested: sessionID)
         }
@@ -526,9 +562,13 @@ final class HelperSessionAuthority: @unchecked Sendable {
         operation: UInt32,
         sessionID: UUID,
         powerPolicy: SessionPowerPolicy,
+        beginPermitted: () -> Bool,
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> AuthorityReply {
+        if operation == UInt32(LS_OPERATION_BEGIN.rawValue), !beginPermitted() {
+            return withdrawnBeginReply(sessionID)
+        }
         if store.containmentReceiptRecord() != .absent {
             recoveryRequired = true
             let replySession = operation == UInt32(LS_OPERATION_RESTORE.rawValue) ? activeSession ?? sessionID : sessionID
@@ -544,7 +584,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         switch operation {
         case UInt32(LS_OPERATION_BEGIN.rawValue):
-            return begin(connection: connection, peer: peer, sessionID: sessionID, powerPolicy: powerPolicy, store: store, transaction: transaction)
+            return begin(connection: connection, peer: peer, sessionID: sessionID, powerPolicy: powerPolicy,
+                         beginPermitted: beginPermitted, store: store, transaction: transaction)
         case UInt32(LS_OPERATION_RECONNECT.rawValue):
             return reconnect(connection: connection, peer: peer, sessionID: sessionID, store: store, transaction: transaction)
         case UInt32(LS_OPERATION_RENEW.rawValue):
@@ -559,6 +600,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 return snapshot(result: 78, reason: "protocol-session-mismatch", requested: sessionID)
             }
             guard let activeSession, let activePeer else {
+                guard self.activeSession == nil, self.activePeer == nil, verifiedIdleAuthority(store: store) else {
+                    return unverifiedIdleReply(sessionID)
+                }
                 return snapshot(result: 0, reason: "idle", requested: sessionID)
             }
             guard privateAuthorityMatches(
@@ -566,7 +610,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 peer: activePeer,
                 expiry: expiry,
                 store: store
-            ), ownedStateIsIntact() else {
+            ) else {
                 return restoreActive(
                     reason: "snapshot-authority-mismatch",
                     result: 75,
@@ -574,7 +618,16 @@ final class HelperSessionAuthority: @unchecked Sendable {
                     transaction: transaction
                 )
             }
-            return snapshot(result: 0, reason: "verified", requested: sessionID)
+            switch nativePowerObservation() {
+            case .intact:
+                return snapshot(result: 0, reason: "verified", requested: sessionID)
+            case .excludedSource(let source):
+                return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
+            case .indeterminate:
+                return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
+            case .overrideLost, .timerDrift:
+                return restoreActive(reason: "snapshot-authority-mismatch", result: 75, store: store, transaction: transaction)
+            }
         case UInt32(LS_OPERATION_RESTORE.rawValue):
             if activeSession == nil {
                 return restoreDetachedState(store: store, transaction: transaction)
@@ -588,13 +641,15 @@ final class HelperSessionAuthority: @unchecked Sendable {
     /// Fixture-only compatibility entry point. Production reaches the overload
     /// above exclusively through the bridge's authenticated capture path.
     func handle(connection: UInt64, operation: UInt32, sessionID: UUID,
-                powerPolicy: SessionPowerPolicy = .pluggedInOnly) -> AuthorityReply {
+                powerPolicy: SessionPowerPolicy = .pluggedInOnly,
+                beginPermitted: () -> Bool = { true }) -> AuthorityReply {
         var peer = ls_peer_identity_t()
         guard ls_peer_identity_for_current_process(&peer) else {
             return AuthorityReply(result: 75, reason: "peer-process-invalid", sessionID: sessionID,
                                   expiryMonotonic: 0, state: 2, power: 0, sleepDisabled: false, acSleepMinutes: -1)
         }
-        return handle(connection: connection, peer: peer, operation: operation, sessionID: sessionID, powerPolicy: powerPolicy)
+        return handle(connection: connection, peer: peer, operation: operation, sessionID: sessionID,
+                      powerPolicy: powerPolicy, beginPermitted: beginPermitted)
     }
 
     func connectionInvalidated(_ connection: UInt64) {
@@ -618,11 +673,19 @@ final class HelperSessionAuthority: @unchecked Sendable {
         reconnectDeadline = min(expiry, monotonicNow() + Self.reconnectGrace)
     }
 
+    private enum BeginWithdrawal: Error { case withdrawn }
+    private static let beginWithdrawnReason = "begin-withdrawn"
+
+    private func withdrawnBeginReply(_ sessionID: UUID) -> AuthorityReply {
+        snapshot(result: ECANCELED, reason: Self.beginWithdrawnReason, requested: sessionID)
+    }
+
     private func begin(
         connection: UInt64,
         peer: Peer,
         sessionID: UUID,
         powerPolicy: SessionPowerPolicy,
+        beginPermitted: () -> Bool,
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> AuthorityReply {
@@ -632,6 +695,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
         // in depth for recovery-listener-only processes and direct bridge
         // entrypoints that bypass daemon preparation in fixtures.
         guard timerToken != nil else {
+            guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
             recoveryRequired = true
             guard store.markRecoveryRequired("reconciliation-timer-unavailable", transaction).isVerified,
                   projectStatus(
@@ -649,7 +713,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
         // A lower bridge ID belongs to an earlier connection in this helper
         // process and can never start a new generation after being superseded.
         guard connection >= connectionHighWatermark else { return snapshot(result: 77, reason: "connection-replay", requested: sessionID) }
-        guard idleAuthorityAllowsBegin(sessionID: sessionID, store: store) else {
+        guard verifiedIdleAuthority(store: store, excluding: sessionID) else {
+            guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
             lastTerminalSession = sessionID; lastTerminalReason = "replay-or-durability-denial"
             projectStatus(state: "terminal", reason: lastTerminalReason, sessionID: sessionID,
                           store: store, transaction: transaction)
@@ -660,9 +725,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         // Recovery requires a readable AC timer before restoring the global
         // override, even when this generation owns only the battery timer.
-        let observedAC = power.acSleepMinutes()
+        let (observedAC, originalBattery) = powerPolicy.onBattery
+            ? power.sleepTimers() : (power.acSleepMinutes(), nil)
         let originalAC = powerPolicy.pluggedIn ? observedAC : nil
-        let originalBattery = powerPolicy.onBattery ? power.batterySleepMinutes() : nil
         guard validTimerBaseline(observedAC),
               (!powerPolicy.onBattery || validTimerBaseline(originalBattery))
         else { return snapshot(result: 74, reason: "preflight-failed", requested: sessionID) }
@@ -690,7 +755,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard peerIsLive(peer) else {
             return snapshot(result: 77, reason: "peer-process-unavailable", requested: sessionID)
         }
-        let publication = appliedStatePublish(state, store, transaction)
+        guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
+        let publication = appliedStatePublish(state, store, transaction, beginPermitted)
+        if case .notPublished(.withdrawn) = publication { return withdrawnBeginReply(sessionID) }
         guard publication.isVerified, store.appliedRecord() == .privateAuthority(state) else {
             let outcome = recoveryCoordinatorFactory().recoverWithinTransaction(
                 store: store,
@@ -713,13 +780,26 @@ final class HelperSessionAuthority: @unchecked Sendable {
         activePowerPolicy = powerPolicy
         connectionHighWatermark = max(connectionHighWatermark, connection)
         expiry = deadline; reconnectDeadline = nil; successfulOverrideRecoveries = 0
+
+        func rollbackWithdrawnBegin() -> AuthorityReply {
+            restoreActive(reason: Self.beginWithdrawnReason, result: ECANCELED, store: store, transaction: transaction)
+        }
         var activationMutationIndeterminate = false
         do {
-            try withContainmentReceipt(store: store, transaction: transaction) {
-                if state.changedACSleep { try power.setACSleepMinutes(0) }
-                if state.changedBatterySleep { try power.setBatterySleepMinutes(0) }
+            try withContainmentReceipt(store: store, transaction: transaction, beforeResume: beginPermitted) {
+                if state.changedACSleep {
+                    guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
+                    try power.setACSleepMinutes(0)
+                }
+                if state.changedBatterySleep {
+                    guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
+                    try power.setBatterySleepMinutes(0)
+                }
+                guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
                 try power.setSleepDisabled(true)
             }
+        } catch BeginWithdrawal.withdrawn {
+            return rollbackWithdrawnBegin()
         } catch HelperPowerMutationError.containmentPending {
             recoveryRequired = true
             return snapshot(result: 75, reason: "containment-pending", requested: sessionID)
@@ -728,7 +808,10 @@ final class HelperSessionAuthority: @unchecked Sendable {
             // Reconcile once from native truth; do not issue another setter.
             activationMutationIndeterminate = true
         }
-        guard nativePowerObservation() == .intact else {
+        guard beginPermitted() else { return rollbackWithdrawnBegin() }
+        let verifiedPower = nativePowerObservation()
+        guard beginPermitted() else { return rollbackWithdrawnBegin() }
+        guard verifiedPower == .intact else {
             return restoreActive(
                 reason: activationMutationIndeterminate ? "activation-indeterminate" : "activation-verification-failed",
                 result: 70,
@@ -738,7 +821,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         projectStatus(state: "active", reason: activationMutationIndeterminate ? "verified-after-indeterminate-runner" : "verified",
                       sessionID: sessionID, store: store, transaction: transaction)
-        return snapshot(result: 0, reason: "verified", requested: sessionID)
+        let reply = snapshot(result: 0, reason: "verified", requested: sessionID)
+        guard beginPermitted() else { return rollbackWithdrawnBegin() }
+        return reply
     }
 
     private func reconnect(
@@ -758,28 +843,27 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard activeConnection == connection || connection > connectionHighWatermark else {
             return snapshot(result: 77, reason: "reconnect-connection-replay", requested: sessionID)
         }
-        let replacingBoundConnection = activeConnection != nil
-        guard monotonicNow() < expiry else {
-            return restoreActive(reason: "reconnect-expired", result: 75, store: store, transaction: transaction)
-        }
         // XPC invalidation is cross-connection ordered. The exact live owner
         // may prove an authenticated same-process replacement before the old
         // connection's invalidation arrives. That atomic rebind has no grace
         // dependency and keeps the original expiry; all other tuples reject.
-        if !replacingBoundConnection {
-            guard let deadline = reconnectDeadline, monotonicNow() < deadline else {
-                return restoreActive(reason: "reconnect-expired", result: 75, store: store, transaction: transaction)
-            }
+        guard monotonicNow() < sessionDeadline else {
+            return restoreActive(reason: "reconnect-expired", result: 75, store: store, transaction: transaction)
         }
         guard privateAuthorityMatches(expectedSession: sessionID, peer: peer, expiry: expiry, store: store) else {
             return restoreActive(reason: "reconnect-state-mismatch", result: 75, store: store, transaction: transaction)
         }
         switch nativePowerObservation() {
         case .intact: break
-        case .confirmedDrift:
+        case .excludedSource(let source):
+            return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
+        case .overrideLost, .timerDrift:
             return restoreActive(reason: "reconnect-power-unsafe", result: 75, store: store, transaction: transaction)
         case .indeterminate:
             return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
+        }
+        guard monotonicNow() < sessionDeadline else {
+            return restoreActive(reason: "reconnect-expired", result: 75, store: store, transaction: transaction)
         }
         projectStatus(state: "active", reason: "reconnected", sessionID: sessionID,
                       store: store, transaction: transaction)
@@ -800,27 +884,31 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard privateAuthorityMatches(expectedSession: sessionID, peer: peer, expiry: expiry, store: store) else {
             return restoreActive(reason: "renewal-authority-mismatch", result: 75, store: store, transaction: transaction)
         }
-        let source = power.powerSource()
-        if source == .unknown {
-            consecutiveUnknownPowerReads += 1
-            // Never extend authority while power is uncertain; the existing
-            // helper-chosen expiry remains the hard upper bound.
-            return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
-        }
-        guard policyAllows(source) else {
-            return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
-        }
-        consecutiveUnknownPowerReads = 0
         switch nativePowerObservation() {
         case .intact: break
+        case .excludedSource(let source):
+            return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
         case .indeterminate:
-            return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
-        case .confirmedDrift:
+            // The existing helper-chosen expiry remains the hard upper bound.
+            return snapshot(result: 0, reason: NoAdvanceRenewalReason.nativeStateIndeterminate.rawValue, requested: sessionID)
+        case .overrideLost where successfulOverrideRecoveries == 0:
+            // The exact connected owner and its unused budget were verified
+            // above. RENEW can arrive just before the safety timer. Leave
+            // that timer as the sole path that may recheck and correct the
+            // override. No setter, status write, reservation or lease advance.
+            return snapshot(result: 0, reason: NoAdvanceRenewalReason.overrideCheckPending.rawValue,
+                            requested: sessionID)
+        case .overrideLost, .timerDrift:
             return restoreActive(reason: "drift", result: 75, store: store, transaction: transaction)
         }
-        let renewedExpiry = monotonicNow() + Self.leaseLifetime
+        let observedAt = monotonicNow()
+        guard observedAt < expiry else {
+            return restoreActive(reason: "expired", result: 75, store: store, transaction: transaction)
+        }
+        let renewedExpiry = observedAt + Self.leaseLifetime
         guard persistRenewedExpiry(sessionID: sessionID, peer: peer, renewedExpiry: renewedExpiry, store: store, transaction: transaction) else {
-            return restoreActive(reason: "renewal-publication-failed", result: 75, store: store, transaction: transaction)
+            let reason = monotonicNow() >= expiry ? "expired" : "renewal-publication-failed"
+            return restoreActive(reason: reason, result: 75, store: store, transaction: transaction)
         }
         expiry = renewedExpiry
         return snapshot(result: 0, reason: successfulOverrideRecoveries == 0 ? "verified" : "override-recovered", requested: sessionID)
@@ -834,6 +922,13 @@ final class HelperSessionAuthority: @unchecked Sendable {
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> AuthorityReply {
+        // A withdrawn message can be behind this END on another connection.
+        // Its closed pipe prevents a later start. Prove current idle under
+        // the root lock before returning evidence for the requested UUID.
+        if activeSession == nil {
+            guard activePeer == nil, verifiedIdleAuthority(store: store) else { return unverifiedIdleReply(sessionID) }
+            return snapshot(result: 78, reason: "no-active-session", requested: sessionID)
+        }
         guard activeSession == sessionID else { return snapshot(result: 78, reason: "protocol-session-mismatch", requested: sessionID) }
         guard activePeer == peer else { return snapshot(result: 77, reason: "terminal-peer-mismatch", requested: sessionID) }
         guard activeConnection == connection || connection > connectionHighWatermark else {
@@ -999,53 +1094,45 @@ final class HelperSessionAuthority: @unchecked Sendable {
             _ = restoreActive(reason: "peer-process-invalid", store: store, transaction: transaction)
             return
         }
-        if activeConnection == nil, let reconnectDeadline, monotonicNow() >= reconnectDeadline {
-            _ = restoreActive(reason: "reconnect-expired", store: store, transaction: transaction)
+        let observation = nativePowerObservation()
+        let observedAt = monotonicNow()
+        guard observedAt < sessionDeadline else {
+            _ = restoreActive(reason: observedAt >= expiry ? "expired" : "reconnect-expired",
+                              store: store, transaction: transaction)
             return
         }
-        let source = power.powerSource()
-        if source == .unknown {
-            consecutiveUnknownPowerReads += 1
-            return
-        }
-        guard policyAllows(source) else {
-            _ = restoreActive(reason: excludedSourceReason(source), store: store, transaction: transaction)
-            return
-        }
-        consecutiveUnknownPowerReads = 0
-        // A disconnected transport may only retain an exact authority and
-        // exact owned power. It never spends the recovery budget or rearms.
-        if activeConnection == nil {
-            switch nativePowerObservation() {
-            case .intact:
-                if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
-            case .confirmedDrift:
-                _ = restoreActive(reason: "reconnect-power-drift", store: store, transaction: transaction)
-                return
-            case .indeterminate:
-                return
-            }
-            return
-        }
-        switch nativePowerObservation() {
+        switch observation {
         case .intact:
             if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
-            return
-        case .confirmedDrift:
-            // This is the one connected production tick that may spend the
-            // owned one-time repair budget. The helper re-reads all native
-            // values and exact private authority inside
-            // `verifyOrRecoverOwnedState`; every other drift is terminal.
-            if verifyOrRecoverOwnedState(
+        case .excludedSource(let source):
+            _ = restoreActive(reason: excludedSourceReason(source), store: store, transaction: transaction)
+        case .overrideLost, .timerDrift:
+            // A disconnected transport never spends the repair budget.
+            guard activeConnection != nil else {
+                _ = restoreActive(reason: "reconnect-power-drift", store: store, transaction: transaction)
+                return
+            }
+            // Verify fresh native state before consuming the repair budget.
+            let outcome = verifyOrRecoverOwnedState(
                 sessionID: session,
                 peer: activePeer,
                 store: store,
                 transaction: transaction
-            ) {
-                if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
+            )
+            guard monotonicNow() < expiry else {
+                _ = restoreActive(reason: "expired", store: store, transaction: transaction)
                 return
             }
-            _ = restoreActive(reason: "drift", store: store, transaction: transaction)
+            switch outcome {
+            case .intact:
+                if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
+            case .excludedSource(let source):
+                _ = restoreActive(reason: excludedSourceReason(source), store: store, transaction: transaction)
+            case .indeterminateBeforeMutation:
+                return
+            case .unverified:
+                _ = restoreActive(reason: "drift", store: store, transaction: transaction)
+            }
         case .indeterminate:
             return
         }
@@ -1082,20 +1169,24 @@ final class HelperSessionAuthority: @unchecked Sendable {
 
     private func selectedTimersAreZero(policy: SessionPowerPolicy? = nil) -> Bool? {
         let selected = policy ?? activePowerPolicy
-        let ac = selected.pluggedIn ? power.acSleepMinutes() : 0
-        let battery = selected.onBattery ? power.batterySleepMinutes() : 0
-        guard let ac, let battery else { return nil }
-        return ac == 0 && battery == 0
+        if selected.pluggedIn && selected.onBattery {
+            let timers = power.sleepTimers()
+            guard let ac = timers.ac, let battery = timers.battery else { return nil }
+            return ac == 0 && battery == 0
+        }
+        let timer = selected.pluggedIn ? power.acSleepMinutes() : power.batterySleepMinutes()
+        return timer.map { $0 == 0 }
     }
 
     private func nativePowerObservation(policy: SessionPowerPolicy? = nil) -> NativePowerObservation {
         let source = power.powerSource()
         guard source != .unknown else { return .indeterminate }
-        guard policyAllows(source, policy: policy) else { return .confirmedDrift }
+        guard policyAllows(source, policy: policy) else { return .excludedSource(source) }
         guard let disabled = power.sleepDisabled(),
               let timersZero = selectedTimersAreZero(policy: policy)
         else { return .indeterminate }
-        return disabled && timersZero ? .intact : .confirmedDrift
+        guard timersZero else { return .timerDrift }
+        return disabled ? .intact : .overrideLost
     }
 
     private func persistRenewedExpiry(
@@ -1110,8 +1201,12 @@ final class HelperSessionAuthority: @unchecked Sendable {
               current.sessionID == sessionID
         else { return false }
         guard let renewed = current.replacingLeaseExpiry(renewedExpiry) else { return false }
-        guard appliedStatePublish(renewed, store, transaction).isVerified,
-              privateAuthorityMatches(expected: renewed, peer: peer, expiry: renewedExpiry, store: store)
+        let publication = appliedStatePublish(renewed, store, transaction) {
+            self.peerIsLive(peer) && self.monotonicNow() < self.expiry
+        }
+        guard publication.isVerified,
+              privateAuthorityMatches(expected: renewed, peer: peer, expiry: renewedExpiry, store: store),
+              monotonicNow() < expiry
         else { return false }
         projectStatus(state: "active", reason: "renewed", sessionID: sessionID,
                       store: store, transaction: transaction)
@@ -1124,6 +1219,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private func withContainmentReceipt<T>(
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction,
+        beforeResume: () -> Bool = { true },
         _ body: () throws -> T
     ) rethrows -> T {
         try ContainedProcessRunner.withContainmentReceiptSink({ receipt in
@@ -1136,7 +1232,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             transaction.afterUnlock {
                 RecoveryCoordinator.scheduleContainmentCleanup(configuration: self.configuration)
             }
-        }, body)
+        }, beforeResume: beforeResume, body)
     }
 
     /// The public file is a status projection, never authority.  The dirty
@@ -1181,13 +1277,18 @@ final class HelperSessionAuthority: @unchecked Sendable {
         peer: Peer,
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
-    ) -> Bool {
-        guard policyAllows(power.powerSource()), let disabled = power.sleepDisabled(),
-              selectedTimersAreZero() == true else { return false }
-        if disabled { return true }
+    ) -> OverrideRecoveryResult {
+        switch nativePowerObservation() {
+        case .intact: return .intact
+        case .excludedSource(let source): return .excludedSource(source)
+        case .indeterminate: return .indeterminateBeforeMutation
+        case .timerDrift: return .unverified
+        case .overrideLost: break
+        }
         guard successfulOverrideRecoveries == 0,
               privateAuthorityMatches(expectedSession: sessionID, peer: peer, expiry: expiry, store: store),
               store.recoveryBudgetRecord() == .absent,
+              monotonicNow() < expiry,
               store.recordTerminal(
                 sessionID,
                 into: RecoveryAuthorityStore.reservationBasename,
@@ -1204,38 +1305,34 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 store: store,
                 expectsRecoveryReservation: true
               )
-        else { return false }
+        else { return .unverified }
+        // Reserving the single correction and preparing the suspended child
+        // both involve disk I/O. A stalled helper must not wake an expired
+        // session or apply an override on behalf of a process that exited.
+        func mayCorrect() -> Bool {
+            peerIsLive(peer) && monotonicNow() < expiry
+        }
+        guard mayCorrect() else { return .unverified }
+        let reason: String
         do {
-            try withContainmentReceipt(store: store, transaction: transaction) {
+            try withContainmentReceipt(store: store, transaction: transaction, beforeResume: mayCorrect) {
                 try power.setSleepDisabled(true)
             }
+            reason = "override-recovered"
         } catch HelperPowerMutationError.containmentPending {
             recoveryRequired = true
-            return false
+            return .unverified
         } catch {
             // A contained runner timeout, truncation, or containment failure
             // cannot prove that pmset did not commit.  Never issue a second
             // setter: accept this one attempt only when a fresh exact native
             // observation proves the requested owned postcondition.
-            guard nativePowerObservation() == .intact,
-                  privateAuthorityMatches(
-                    expectedSession: sessionID,
-                    peer: peer,
-                    expiry: expiry,
-                    store: store,
-                    expectsRecoveryReservation: true
-                  ),
-                  store.publishRecoveryBudget(
-                    RecoveryBudgetState(sessionID: sessionID, phase: .spent),
-                    transaction
-                  ).isVerified
-            else { return false }
-            successfulOverrideRecoveries = 1
-            projectStatus(state: "active", reason: "override-recovered-after-indeterminate-runner",
-                          sessionID: sessionID, store: store, transaction: transaction)
-            return true
+            reason = "override-recovered-after-indeterminate-runner"
         }
-        guard nativePowerObservation() == .intact,
+        let after = nativePowerObservation()
+        if case .excludedSource(let source) = after { return .excludedSource(source) }
+        guard after == .intact,
+              monotonicNow() < expiry,
               privateAuthorityMatches(
                 expectedSession: sessionID,
                 peer: peer,
@@ -1247,11 +1344,12 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 RecoveryBudgetState(sessionID: sessionID, phase: .spent),
                 transaction
               ).isVerified
-        else { return false }
+        else { return .unverified }
+        guard monotonicNow() < expiry else { return .unverified }
         successfulOverrideRecoveries = 1
-        projectStatus(state: "active", reason: "override-recovered", sessionID: sessionID,
+        projectStatus(state: "active", reason: reason, sessionID: sessionID,
                       store: store, transaction: transaction)
-        return true
+        return .intact
     }
 
     private func restoreActive(
@@ -1609,14 +1707,19 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
     }
 
-    private func idleAuthorityAllowsBegin(sessionID: UUID, store: RecoveryAuthorityStore) -> Bool {
-        guard store.appliedRecord() == .missing,
+    private func unverifiedIdleReply(_ sessionID: UUID) -> AuthorityReply {
+        AuthorityReply(result: 75, reason: "idle-authority-unverified", sessionID: sessionID,
+                       expiryMonotonic: 0, state: 3, power: 0, sleepDisabled: false, acSleepMinutes: -1)
+    }
+
+    private func verifiedIdleAuthority(store: RecoveryAuthorityStore, excluding sessionID: UUID? = nil) -> Bool {
+        guard activeConnection == nil, store.appliedRecord() == .missing,
+              store.recoveryBudgetRecord() == .absent,
               case let .privateAuthority(terminalEntries, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
               case let .privateAuthority(reservationEntries, _) = store.ledger(RecoveryAuthorityStore.reservationBasename),
-              !terminalEntries.contains(sessionID),
-              !reservationEntries.contains(sessionID),
               case let .valid(proof) = store.proofRecord()
         else { return false }
+        if let sessionID, terminalEntries.contains(sessionID) || reservationEntries.contains(sessionID) { return false }
         switch proof.kind {
         case .pristine:
             return terminalEntries.isEmpty && reservationEntries.isEmpty
@@ -1631,7 +1734,13 @@ final class HelperSessionAuthority: @unchecked Sendable {
     }
 
     private func snapshot(result: Int32, reason: String, requested: UUID) -> AuthorityReply {
-        let source = power.powerSource()
+        let observedSource = power.powerSource()
+        let disabled = power.sleepDisabled()
+        let timers = power.sleepTimers()
+        // The established wire format requires a Boolean. Mark the combined
+        // evidence unknown when the live override is unreadable; terminal
+        // consumers require known power before consulting the Boolean.
+        let source: HelperPowerSource = disabled == nil ? .unknown : observedSource
         let isPriorTerminal = activeSession == nil && lastTerminalSession == requested
         // Only active authority carries a lease. A cached session awaiting
         // recovery must not override the request binding or expiry on the wire.
@@ -1642,9 +1751,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
                               expiryMonotonic: state == 1 ? expiry : 0,
                               state: state,
                               power: source == .ac ? 1 : (source == .battery ? 2 : 0),
-                              sleepDisabled: power.sleepDisabled() ?? false,
-                              acSleepMinutes: power.acSleepMinutes() ?? -1,
-                              batterySleepMinutes: power.batterySleepMinutes() ?? -1)
+                              sleepDisabled: disabled ?? false,
+                              acSleepMinutes: timers.ac ?? -1,
+                              batterySleepMinutes: timers.battery ?? -1)
     }
 
     private static let zeroUUID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
@@ -1812,7 +1921,8 @@ enum HelperControlService {
                     powerPolicy = .pluggedInOnly
                 }
                 let reply = authority.handle(connection: connection, peer: peer.pointee, operation: operation,
-                                             sessionID: sessionID, powerPolicy: powerPolicy)
+                                             sessionID: sessionID, powerPolicy: powerPolicy,
+                                             beginPermitted: { ls_xpc_begin_permitted(writer) })
                 ls_reply_writer_set(writer, reply.result, reply.reason, reply.sessionID.uuidString.lowercased(),
                                     reply.expiryMonotonic, reply.state, reply.power, reply.sleepDisabled,
                                     Int32(reply.acSleepMinutes), Int32(reply.batterySleepMinutes))

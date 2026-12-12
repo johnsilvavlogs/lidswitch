@@ -279,6 +279,21 @@ enum PowerInspector {
             return result
         }
 
+        /// An authenticated session needs a new power observation after a
+        /// renewal. It does not need a new installation decision. Never make
+        /// an expired result look current or extend the cache's lifetime.
+        /// Any metadata change, prior failure or invalidation requires the
+        /// regular inspection path, even when the panel is closed.
+        func activePresentationInventory() -> InstallationInventory? {
+            let fingerprint = makeFingerprint()
+            let now = dependencies.now()
+            lock.lock(); defer { lock.unlock() }
+            guard let cached, cached.state.isValid, cached.fingerprint == fingerprint else { return nil }
+            let age = now.timeIntervalSince(cached.checkedAt)
+            guard age >= 0 else { return nil }
+            return age < ttl ? cached : pendingInventory(fingerprint: fingerprint)
+        }
+
         func invalidate() {
             lock.lock()
             generation &+= 1
@@ -627,6 +642,15 @@ enum PowerInspector {
             ownedSessionID: ownedSessionID,
             inventory: .pending
         )
+    }
+
+    static func activePresentationSnapshot(_ sessionID: UUID) -> PowerSnapshot? {
+        guard let inventory = productionInstallationInventoryEngine.activePresentationInventory() else { return nil }
+        let result = dynamicSnapshot(ownedSessionID: sessionID, inventory: inventory)
+        // Never defer an inspection if native evidence, the exact helper
+        // projection or the local preference and lease checks disagree.
+        guard result.sessionActive, !result.hasCriticalSafetyIssue else { return nil }
+        return result
     }
 
     @discardableResult

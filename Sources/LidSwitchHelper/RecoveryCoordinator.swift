@@ -12,6 +12,7 @@ final class RecoveryCoordinator {
     private let storeFactory: (String) -> RecoveryAuthorityStore?
     private let quiescenceProbe: LegacyWriterQuiescenceProbe
     private let statusProjectionWriter: StatusProjectionDispatcher.Writer
+    private let pendingQuarantineIsExtinct: (ContainedProcessReceipt) -> Bool
 
     private enum RecoveryExecution {
         case daemonStartup
@@ -29,7 +30,8 @@ final class RecoveryCoordinator {
         bootIdentity: @escaping () -> String? = BootIdentity.current,
         storeFactory: ((String) -> RecoveryAuthorityStore?)? = nil,
         quiescenceProbe: LegacyWriterQuiescenceProbe? = nil,
-        statusProjectionWriter: StatusProjectionDispatcher.Writer? = nil
+        statusProjectionWriter: StatusProjectionDispatcher.Writer? = nil,
+        pendingQuarantineIsExtinct: ((ContainedProcessReceipt) -> Bool)? = nil
     ) {
         self.configuration = configuration
         self.power = power
@@ -42,6 +44,7 @@ final class RecoveryCoordinator {
         self.statusProjectionWriter = statusProjectionWriter ?? { task, configuration in
             HelperStatusStore.writeOutcome(task: task, path: configuration.statusPath)
         }
+        self.pendingQuarantineIsExtinct = pendingQuarantineIsExtinct ?? Self.observePendingQuarantineExtinction
     }
 
     func provision() -> RecoveryProvisionOutcome {
@@ -70,8 +73,8 @@ final class RecoveryCoordinator {
         // signal or second power mutation is reachable here. An exact exited
         // direct child may be reaped once before a fresh extinction check.
         if intent == .startup && allowReconnect {
-            // launchd may stop this process before any asynchronous cleanup
-            // runs. Verify only already-terminal work before binding XPC.
+            // launchd may stop this process before asynchronous cleanup runs.
+            // Verify interrupted receipt removal and terminal work before XPC.
             verifyTerminalContainment(store: store)
         } else if intent != .startup && !allowReconnect {
             _ = Self.reconcileExtinctExpiredContainment(store: store)
@@ -182,7 +185,7 @@ final class RecoveryCoordinator {
               // independent proof and validate the whole inventory first.
               store.authorityRootInventoryIsSafe || (proof == .containmentExtinguished
                   && store.reconcileAbandonedPublicationTemporaries(
-                    transaction, limitedTo: RecoveryAuthorityStore.containmentReceiptBasename
+                    transaction, limitedTo: [RecoveryAuthorityStore.containmentReceiptBasename]
                   ) && store.authorityRootInventoryIsSafe)
         else { return unverified }
 
@@ -281,13 +284,14 @@ final class RecoveryCoordinator {
             }
         } else {
             legacyWritersStopped = false
-            // Normal daemon startup is observation-only until an administrator
-            // transaction has stopped every historical writer. In particular,
-            // it must not bootstrap ledgers, publish a failure proof, migrate a
-            // legacy record, or rewrite status merely because old authority is
-            // incomplete. A complete current authority shape is the only state
-            // the daemon may inspect further.
-            guard store.authorityRootInventoryIsSafe else {
+            // Recover only publication debris from a provable state. Rejoin
+            // the ordinary startup path so source, expiry and replay checks
+            // also run after a crash during diagnostic publication.
+            guard store.authorityRootInventoryIsSafe || (
+                execution == .daemonStartup
+                && retireAbandonedStatusWritesIfVerified(store, transaction)
+                && store.authorityRootInventoryIsSafe
+            ) else {
                 return .recoveryRequired("unsafe-authority-root-inventory")
             }
             let startupTerminal = store.ledger(RecoveryAuthorityStore.terminalBasename)
@@ -357,10 +361,14 @@ final class RecoveryCoordinator {
         case .missing:
             let idle = assessIdle(
                 store,
-                transaction,
                 permitDetachedContainmentRecovery: permitRecoveryRequiredRetry
-                    && execution == .currentHelperTransaction
+                    && execution == .currentHelperTransaction,
+                onUnverified: { required(store, transaction, $0) }
             )
+            if case let .terminalIdle(session, _) = idle,
+               !retireHistoricalBudgetAtIdle(terminalSession: session, store, transaction) {
+                return terminalCleanupPending("historical-recovery-budget-removal-unverified")
+            }
             // An administrator one-shot is the only path allowed to quiesce
             // and migrate historical writers. Once that transaction has
             // proved exact safe idle, publish the corresponding canonical
@@ -368,8 +376,7 @@ final class RecoveryCoordinator {
             // public projection just as a migrated or terminal install does;
             // otherwise the app and release canary cannot distinguish proven
             // pristine idle from a missing/failed projection. Daemon startup
-            // remains observation-only and merely hydrates a durable task
-            // left by the administrator transaction.
+            // hydrates an existing diagnostic task without publishing one here.
             if legacyWritersStopped {
                 let projection: (state: String, reason: String, session: UUID?)?
                 switch idle {
@@ -532,6 +539,50 @@ final class RecoveryCoordinator {
                 reason: terminalReason ?? "\(intent.rawValue)-recovery"
             )
         }
+    }
+
+    private func retireAbandonedStatusWritesIfVerified(
+        _ store: RecoveryAuthorityStore,
+        _ transaction: VerifiedRootStateDirectory.Transaction
+    ) -> Bool {
+        guard store.journalRecord() == .absent, store.recoveryBudgetRecord() != .invalid,
+              case let .privateAuthority(terminal, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
+              case let .privateAuthority(reservations, _) = store.ledger(RecoveryAuthorityStore.reservationBasename)
+        else { return false }
+
+        let applied = store.appliedRecord()
+        switch applied {
+        case .missing:
+            let idle = assessIdle(store, onUnverified: { .recoveryRequired($0) })
+            switch idle {
+            case .pristineIdle, .migratedIdle, .detachedIdle, .terminalIdle: break
+            case .legacyRestoreOnly, .reconnectCandidate, .recoveryRequired: return false
+            }
+        case let .privateAuthority(state), let .quarantinedApplied(state):
+            guard state.isReconnectable, state.owner?.euid == configuration.expectedOwnerUID,
+                  let snapshot = strictSnapshot(), case let .valid(proof) = store.proofRecord()
+            else { return false }
+            if proof.kind == .terminal, proof.sessionID == state.sessionID {
+                guard terminal.last == state.sessionID, !snapshot.sleepDisabled,
+                      state.originalACSleep == nil || snapshot.acSleepMinutes == state.originalACSleep,
+                      state.originalBatterySleep == nil || snapshot.batterySleepMinutes == state.originalBatterySleep
+                else { return false }
+            } else {
+                // The power source itself may have changed during the crash.
+                // Require intact owned settings. Only the normal recovery path
+                // may then decide whether to restore or consider a reconnect.
+                guard case .privateAuthority = applied, state.owner?.bootID == bootIdentity(),
+                      priorProofAllowsActiveState(.valid(proof), state: state, terminalEntries: terminal),
+                      recoveryBudgetAllowsReconnect(state, reservationEntries: reservations, store: store),
+                      state.changedSleepDisabled, snapshot.sleepDisabled,
+                      !state.powerPolicy.pluggedIn || snapshot.acSleepMinutes == 0,
+                      !state.powerPolicy.onBattery || snapshot.batterySleepMinutes == 0
+                else { return false }
+            }
+        case .legacyRestoreOnly, .invalid:
+            return false
+        }
+        return store.reconcileAbandonedStatusProjectionPublications(transaction)
     }
 
     /// A reservation is normally a one-way reconnect veto. The sole exception
@@ -1022,6 +1073,9 @@ final class RecoveryCoordinator {
 
         switch store.removeApplied(expected: state, transaction) {
         case .removed:
+            // A verified rollback stands even if retiring an older audit leaf
+            // needs to be retried during the next idle recovery.
+            _ = retireHistoricalBudgetAtIdle(terminalSession: state.sessionID, store, transaction)
             // Projection failure cannot change the already-durable authority
             // result. The next reader reconstructs state from proof + ledger.
             projectStatus(state: "terminal", reason: reason, sessionID: state.sessionID,
@@ -1065,6 +1119,7 @@ final class RecoveryCoordinator {
         }
         switch store.removeApplied(expected: state, transaction) {
         case .removed:
+            _ = retireHistoricalBudgetAtIdle(terminalSession: state.sessionID, store, transaction)
             projectStatus(state: "terminal", reason: proof.reason, sessionID: state.sessionID,
                           store: store, transaction: transaction)
             return .terminalIdle(state.sessionID, proof.reason)
@@ -1119,11 +1174,8 @@ final class RecoveryCoordinator {
         case .absent:
             return true
         case let .valid(budget):
-            // A prior generation's spent recovery budget is bounded audit
-            // evidence.  It cannot authorize this state, but it also must
-            // not prevent a later independently verified generation from
-            // reaching terminal idle.  Only the current generation owns a
-            // budget leaf that this cleanup may remove.
+            // An older generation's budget can only retire after the current
+            // applied state has been removed and both histories agree.
             guard budget.sessionID == state.sessionID else { return true }
             switch store.removeRecoveryBudget(expected: budget, transaction) {
             case .removed: return true
@@ -1133,6 +1185,29 @@ final class RecoveryCoordinator {
         case .invalid:
             return false
         }
+    }
+
+    /// The private ledgers retain the prior terminal and reservation receipts.
+    /// Only a fully spent leaf tied to that older history can be retired here.
+    private func retireHistoricalBudgetAtIdle(
+        terminalSession: UUID,
+        _ store: RecoveryAuthorityStore,
+        _ transaction: VerifiedRootStateDirectory.Transaction
+    ) -> Bool {
+        guard case let .valid(budget) = store.recoveryBudgetRecord(), budget.phase == .spent,
+              budget.sessionID != terminalSession,
+              store.appliedRecord() == .missing,
+              store.containmentReceiptRecord() == .absent, store.journalRecord() == .absent,
+              case let .valid(proof) = store.proofRecord(), proof.kind == .terminal,
+              proof.sessionID == terminalSession,
+              case let .privateAuthority(terminal, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
+              terminal.last == terminalSession, terminal.dropLast().contains(budget.sessionID),
+              case let .privateAuthority(reservations, _) = store.ledger(RecoveryAuthorityStore.reservationBasename),
+              reservations.contains(budget.sessionID),
+              strictSnapshot()?.sleepDisabled == false
+        else { return true }
+
+        return store.removeRecoveryBudget(expected: budget, transaction) == .removed
     }
 
     private func requiredAfterCurrentTerminal(
@@ -1150,26 +1225,26 @@ final class RecoveryCoordinator {
 
     private func assessIdle(
         _ store: RecoveryAuthorityStore,
-        _ transaction: VerifiedRootStateDirectory.Transaction,
-        permitDetachedContainmentRecovery: Bool = false
+        permitDetachedContainmentRecovery: Bool = false,
+        onUnverified: (String) -> RecoveryAssessment
     ) -> RecoveryAssessment {
         guard case let .privateAuthority(terminalEntries, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
               case let .privateAuthority(reservationEntries, _) = store.ledger(RecoveryAuthorityStore.reservationBasename)
-        else { return required(store, transaction, "invalid-private-ledger") }
+        else { return onUnverified("invalid-private-ledger") }
         guard store.appliedRecord() == .missing else {
-            return required(store, transaction, "applied-state-ambiguous")
+            return onUnverified("applied-state-ambiguous")
         }
         guard let snapshot = strictSnapshot() else {
-            return required(store, transaction, "idle-power-state-unknown")
+            return onUnverified("idle-power-state-unknown")
         }
         guard snapshot.sleepDisabled == false else {
             // No applied authority means LidSwitch cannot prove ownership of a
             // live global override. Never clear it from an idle assessment,
             // and never call that state pristine or terminal-safe.
-            return required(store, transaction, "idle-sleep-override-active")
+            return onUnverified("idle-sleep-override-active")
         }
         guard let proof = store.proof() else {
-            return required(store, transaction, "missing-recovery-proof")
+            return onUnverified("missing-recovery-proof")
         }
 
         switch proof.kind {
@@ -1177,22 +1252,22 @@ final class RecoveryCoordinator {
             // Bootstrap is safe only while both history ledgers are exactly
             // empty and no applied authority exists.
             guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                return required(store, transaction, "pristine-history-conflict")
+                return onUnverified("pristine-history-conflict")
             }
             return .pristineIdle
         case .terminal:
             guard let session = proof.sessionID, terminalEntries.last == session else {
-                return required(store, transaction, "terminal-proof-ledger-mismatch")
+                return onUnverified("terminal-proof-ledger-mismatch")
             }
             return .terminalIdle(session, proof.reason)
         case .migrated:
             guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                return required(store, transaction, "migrated-history-conflict")
+                return onUnverified("migrated-history-conflict")
             }
             return .migratedIdle(proof.reason)
         case .detachedSafeIdle:
             guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                return required(store, transaction, "detached-history-conflict")
+                return onUnverified("detached-history-conflict")
             }
             return .detachedIdle(proof.reason)
         case .detachedTransitionPending:
@@ -1209,22 +1284,22 @@ final class RecoveryCoordinator {
             switch disposition {
             case .pristine:
                 guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                    return required(store, transaction, "detached-transition-pristine-history-conflict")
+                    return onUnverified("detached-transition-pristine-history-conflict")
                 }
                 assessment = .pristineIdle
             case .migrated:
                 guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                    return required(store, transaction, "detached-transition-migrated-history-conflict")
+                    return onUnverified("detached-transition-migrated-history-conflict")
                 }
                 assessment = .migratedIdle("legacy-transition-retry")
             case .detached:
                 guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                    return required(store, transaction, "detached-transition-detached-history-conflict")
+                    return onUnverified("detached-transition-detached-history-conflict")
                 }
                 assessment = .detachedIdle("containment-extinguished-detached-safe-idle")
             case .terminal:
                 guard let session = proof.sessionID, terminalEntries.last == session else {
-                    return required(store, transaction, "detached-transition-terminal-ledger-mismatch")
+                    return onUnverified("detached-transition-terminal-ledger-mismatch")
                 }
                 assessment = .terminalIdle(session, "detached-transition-retry")
             }
@@ -1284,6 +1359,7 @@ final class RecoveryCoordinator {
     /// the lock after the kernel observations. A same-boot owner keeps its lease.
     func verifyTerminalContainment(store: RecoveryAuthorityStore) {
         guard store.containmentReceiptRecord() != .absent else { return }
+        if verifyPendingContainmentRemoval(store: store) { return }
         func candidate() -> ContainedProcessReceipt? {
             guard case let .privateAuthority(state) = store.appliedRecord(),
                   state.isReconnectable, state.payloadShape == .schemaFifteen,
@@ -1315,6 +1391,83 @@ final class RecoveryCoordinator {
                 receipt, owner: owner, store: store, transaction: transaction
             )
         }
+    }
+
+    private struct PendingContainmentRemoval: Equatable {
+        let receipt: ContainedProcessReceipt
+        let applied: AppliedState
+        let proof: RecoveryProof
+        let terminal: [UUID]
+        let reservations: [UUID]
+        let budget: RecoveryAuthorityStore.BudgetRecord
+        let power: Snapshot
+    }
+
+    private static func observePendingQuarantineExtinction(_ receipt: ContainedProcessReceipt) -> Bool {
+        // Reuse the complete process observation with an expired, in-memory
+        // claim. Only an empty, exact membership proof can return extinction.
+        // Neither the claim nor a signal or reap action is issued.
+        let owner = UUID()
+        guard let observation = receipt.claimed(by: owner, until: 1) else { return false }
+        return ContainedProcessRunner.cleanupStep(receipt: observation, owner: owner, now: .max) == .extinguished
+    }
+
+    private func verifyPendingContainmentRemoval(store: RecoveryAuthorityStore) -> Bool {
+        // A public receipt stays owned by the runner or its normal cleanup.
+        guard store.containmentReceiptRecord() == .invalid else { return false }
+        func candidate() -> PendingContainmentRemoval? {
+            guard let receipt = store.pendingContainmentRemovalQuarantine(),
+                  case let .privateAuthority(state) = store.appliedRecord(),
+                  state.isReconnectable, state.payloadShape == .schemaFifteen, state.changedSleepDisabled,
+                  let owner = state.owner, owner.euid == configuration.expectedOwnerUID,
+                  let boot = bootIdentity(), UUID(uuidString: boot) != nil, UUID(uuidString: owner.bootID) != nil,
+                  case let .valid(proof) = store.proofRecord(),
+                  case let .privateAuthority(terminal, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
+                  case let .privateAuthority(reservations, _) = store.ledger(RecoveryAuthorityStore.reservationBasename),
+                  store.journalRecord() == .absent,
+                  recoveryBudgetAllowsReconnect(state, reservationEntries: reservations, store: store),
+                  let snapshot = strictSnapshot(), !snapshot.sleepDisabled,
+                  state.originalACSleep == nil || snapshot.acSleepMinutes == state.originalACSleep,
+                  state.originalBatterySleep == nil || snapshot.batterySleepMinutes == state.originalBatterySleep
+            else { return nil }
+
+            if terminal.last == state.sessionID {
+                // The terminal ledger is recorded before a rollback setter.
+                // A crash here can leave either its failure proof or the
+                // preceding proof whose ledger prefix is still intact.
+                guard (proof.kind == .terminal && proof.sessionID == state.sessionID)
+                    || proof == .containmentExtinguished
+                    || (proof.kind == .recoveryRequired && proof.reason == "containment-pending")
+                    || priorProofAllowsActiveState(.valid(proof), state: state, terminalEntries: Array(terminal.dropLast()))
+                else { return nil }
+            } else {
+                // A withdrawn BEGIN can leave an applied record before any
+                // terminal entry. Keep its committed proof for ordinary rollback.
+                guard priorProofAllowsActiveState(.valid(proof), state: state, terminalEntries: terminal) else { return nil }
+            }
+            return .init(receipt: receipt, applied: state, proof: proof, terminal: terminal,
+                         reservations: reservations, budget: store.recoveryBudgetRecord(), power: snapshot)
+        }
+
+        guard let observed = store.withTransaction({ _ in candidate() }) ?? nil,
+              pendingQuarantineIsExtinct(observed.receipt) else { return false }
+        return store.withTransaction { transaction in
+            guard candidate() == observed else { return false }
+            if observed.terminal.last == observed.applied.sessionID,
+               observed.proof.kind != .terminal || observed.proof.sessionID != observed.applied.sessionID {
+                // Persist the already verified terminal state before unlink.
+                // An interruption after unlink can replay only bookkeeping.
+                let reason = "interrupted-containment-release"
+                let outcome: RecoveryPublicationOutcome
+                if observed.proof.kind == .migrated {
+                    outcome = store.publishCurrentTerminalProof(state: observed.applied, reason: reason, transaction)
+                } else {
+                    outcome = store.publishProof(.init(kind: .terminal, sessionID: observed.applied.sessionID, reason: reason), transaction)
+                }
+                guard outcome.isVerified else { return false }
+            }
+            return store.removePendingContainmentRemovalQuarantine(expected: observed.receipt, transaction)
+        } ?? false
     }
 
     /// Claim under RootStateLock, run exactly one signal/reap/inventory action
@@ -1605,7 +1758,7 @@ final class RecoveryCoordinator {
         }
     }
 
-    private struct Snapshot {
+    private struct Snapshot: Equatable {
         let source: HelperPowerSource
         let sleepDisabled: Bool
         let acSleepMinutes: Int
@@ -1615,14 +1768,15 @@ final class RecoveryCoordinator {
     private func strictSnapshot() -> Snapshot? {
         let source = power.powerSource()
         guard source == .ac || source == .battery,
-              let disabled = power.sleepDisabled(),
-              let ac = power.acSleepMinutes()
+              let disabled = power.sleepDisabled()
         else { return nil }
+        let timers = power.sleepTimers()
+        guard let ac = timers.ac else { return nil }
         return Snapshot(
             source: source,
             sleepDisabled: disabled,
             acSleepMinutes: ac,
-            batterySleepMinutes: power.batterySleepMinutes()
+            batterySleepMinutes: timers.battery
         )
     }
 
@@ -1630,8 +1784,11 @@ final class RecoveryCoordinator {
         let source = power.powerSource()
         guard source == .ac || source == .battery else { return false }
         let selectedSource = source == .ac ? policy.pluggedIn : policy.onBattery
-        return selectedSource && power.sleepDisabled() == true
-            && (!policy.pluggedIn || power.acSleepMinutes() == 0)
-            && (!policy.onBattery || power.batterySleepMinutes() == 0)
+        guard selectedSource, power.sleepDisabled() == true else { return false }
+        if policy.pluggedIn && policy.onBattery {
+            let timers = power.sleepTimers()
+            return timers.ac == 0 && timers.battery == 0
+        }
+        return policy.pluggedIn ? power.acSleepMinutes() == 0 : power.batterySleepMinutes() == 0
     }
 }

@@ -19,6 +19,7 @@ final class RawXPCSecurityTests: XCTestCase {
             XCTAssertNil(SessionPowerPolicy(rawValue: mask))
         }
         XCTAssertTrue(ls_xpc_request_power_policy_harness())
+        XCTAssertTrue(ls_xpc_begin_lifetime_harness())
         XCTAssertTrue(ls_xpc_reply_battery_harness())
     }
 
@@ -150,11 +151,220 @@ final class RawXPCSecurityTests: XCTestCase {
                 }
                 let terminal = authority.handle(connection: 2, operation: 4, sessionID: session)
                 XCTAssertEqual(terminal.state, 2)
+                XCTAssertEqual(terminal.reason, policy.pluggedIn ? "ac-disconnect" : "power-source-excluded")
                 XCTAssertEqual(terminal.expiryMonotonic, 0)
                 XCTAssertEqual(fixture.power.disabled, false)
                 XCTAssertEqual(fixture.power.ac, 10)
                 XCTAssertEqual(fixture.power.battery, 12)
                 XCTAssertNil(fixture.privateApplied())
+            }
+        }
+    }
+
+    func testBothSourcesReconciliationAndRenewalUseOneNativeReadPerPhase() throws {
+        let fixture = try AuthorityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let authority = HelperSessionAuthority(configuration: fixture.configuration, power: fixture.power,
+                                               recoveryStoreFactory: fixture.recoveryStoreFactory,
+                                               statusProjectionWriter: fixture.statusProjectionWriter,
+                                               timerStarter: { _ in NSObject() })
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        let session = UUID()
+        XCTAssertEqual(authority.handle(connection: 1, operation: 1, sessionID: session, powerPolicy: .all).result, 0)
+        fixture.power.readCalls.removeAll()
+        authority.reconcileForTesting()
+        XCTAssertEqual(fixture.power.readCalls, ["source", "override", "timers"])
+
+        fixture.power.readCalls.removeAll()
+        XCTAssertEqual(authority.handle(connection: 1, operation: 2, sessionID: session).result, 0)
+        // Renewal authorization and the response after publication are distinct.
+        XCTAssertEqual(fixture.power.readCalls, ["source", "override", "timers", "source", "override", "timers"])
+    }
+
+    func testUnreadableLiveOverrideDoesNotProduceKnownOffTerminalPowerEvidence() throws {
+        let fixture = try AuthorityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let authority = HelperSessionAuthority(configuration: fixture.configuration, power: fixture.power,
+                                               recoveryStoreFactory: fixture.recoveryStoreFactory,
+                                               statusProjectionWriter: fixture.statusProjectionWriter,
+                                               timerStarter: { _ in NSObject() })
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        let session = UUID()
+        XCTAssertEqual(authority.handle(connection: 1, operation: 1, sessionID: session).result, 0)
+        let applied = try XCTUnwrap(fixture.privateApplied())
+        fixture.power.disabled = nil
+        fixture.power.setCalls.removeAll()
+        let indeterminate = authority.handle(connection: 1, operation: 4, sessionID: session)
+        XCTAssertEqual(indeterminate.reason, "native-state-indeterminate")
+        XCTAssertEqual(indeterminate.power, 0)
+        XCTAssertEqual(indeterminate.expiryMonotonic, applied.leaseExpiryMonotonic)
+        XCTAssertEqual(fixture.privateApplied(), applied)
+        XCTAssertEqual(fixture.power.setCalls, [])
+
+        fixture.power.disabled = true
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        let terminal = authority.handle(connection: 1, operation: 3, sessionID: session)
+        XCTAssertEqual(terminal.result, 0)
+        XCTAssertEqual(terminal.power, 1)
+        XCTAssertFalse(terminal.sleepDisabled)
+
+        fixture.power.disabled = nil
+        let replay = authority.handle(connection: 2, operation: 3, sessionID: session)
+        XCTAssertEqual(replay.sessionID, session)
+        XCTAssertEqual(replay.state, 2)
+        XCTAssertEqual(replay.acSleepMinutes, 10)
+        XCTAssertEqual(replay.power, 0, "matching terminal lineage and timers do not verify an unreadable override")
+    }
+
+    func testFirstOverrideLossAtRenewalLeavesOneCorrectionToTheSafetyTimer() throws {
+        let fixture = try AuthorityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let clock = SecurityBox<TimeInterval>(100)
+        let authority = HelperSessionAuthority(
+            configuration: fixture.configuration, power: fixture.power,
+            recoveryStoreFactory: fixture.recoveryStoreFactory,
+            statusProjectionWriter: fixture.statusProjectionWriter,
+            monotonicNow: { clock.value }, peerIsLive: { _ in true },
+            bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+        )
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        let session = UUID()
+        let start = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                     sessionID: session, powerPolicy: .all)
+        XCTAssertEqual(start.result, 0)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        let original = try XCTUnwrap(fixture.privateApplied())
+        let statusURL = fixture.directory.appendingPathComponent("helper-status")
+        let previousStatus = try Data(contentsOf: statusURL)
+        fixture.power.setCalls.removeAll()
+        fixture.power.disabled = false
+        func renew() -> AuthorityReply {
+            authority.handle(connection: 1, operation: UInt32(LS_OPERATION_RENEW.rawValue), sessionID: session)
+        }
+
+        // A heartbeat can beat the independent one-second safety timer.
+        // It must neither extend the lease nor race the sole correction.
+        clock.withValue { $0 = 108 }
+        let interrupted = renew()
+        XCTAssertEqual(interrupted.result, 0, interrupted.reason)
+        XCTAssertEqual(interrupted.reason, "override-check-pending")
+        XCTAssertEqual(interrupted.sessionID, session)
+        XCTAssertEqual(interrupted.expiryMonotonic, start.expiryMonotonic)
+        XCTAssertEqual(interrupted.state, 1)
+        XCTAssertFalse(interrupted.sleepDisabled)
+        XCTAssertEqual(fixture.power.setCalls, [])
+        XCTAssertEqual(fixture.store.recoveryBudgetRecord(), .absent)
+        XCTAssertEqual(fixture.privateApplied(), original)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        XCTAssertEqual(try Data(contentsOf: statusURL), previousStatus)
+        guard interrupted.state == 1 else { return }
+
+        clock.withValue { $0 = 108.4 }
+        authority.reconcileForTesting()
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        XCTAssertEqual(fixture.power.setCalls, ["sleep=1"])
+        XCTAssertEqual(fixture.privateApplied(), original)
+        clock.withValue { $0 = 109 }
+        let resumed = renew()
+        XCTAssertEqual(resumed.result, 0)
+        XCTAssertEqual(resumed.sessionID, session)
+        XCTAssertEqual(resumed.expiryMonotonic, 139)
+        XCTAssertTrue(resumed.sleepDisabled)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+
+        fixture.power.disabled = false
+        clock.withValue { $0 = 117 }
+        let second = renew()
+        XCTAssertNotEqual(second.result, 0)
+        XCTAssertEqual(second.state, 2)
+        XCTAssertEqual(second.reason, "drift")
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        authority.reconcileForTesting()
+        XCTAssertEqual(fixture.power.setCalls.filter { $0 == "sleep=1" }.count, 1)
+        XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+        XCTAssertEqual(fixture.power.ac, 10)
+        XCTAssertEqual(fixture.power.battery, 12)
+    }
+
+    func testPendingOverrideCheckCannotOutliveStopExpiryOrAChangeOfSource() throws {
+        enum Boundary: CaseIterable { case end, expiry, excluded, timerChange, disconnected }
+        for boundary in Boundary.allCases {
+            let fixture = try AuthorityFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            let clock = SecurityBox<TimeInterval>(100)
+            let authority = HelperSessionAuthority(
+                configuration: fixture.configuration, power: fixture.power,
+                recoveryStoreFactory: fixture.recoveryStoreFactory,
+                statusProjectionWriter: fixture.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let session = UUID()
+            let start = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue), sessionID: session)
+            XCTAssertEqual(start.result, 0)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            fixture.power.disabled = false
+            fixture.power.setCalls.removeAll()
+            clock.withValue { $0 = 129.9 }
+            let pending = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_RENEW.rawValue), sessionID: session)
+            XCTAssertEqual(pending.reason, "override-check-pending")
+            XCTAssertEqual(pending.expiryMonotonic, 130)
+            switch boundary {
+            case .end:
+                let stop = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_END.rawValue), sessionID: session)
+                XCTAssertEqual(stop.result, 0, stop.reason)
+            case .expiry: clock.withValue { $0 = 130 }
+            case .excluded: fixture.power.source = .battery
+            case .timerChange: fixture.power.ac = 7
+            case .disconnected: authority.connectionInvalidated(1)
+            }
+            authority.reconcileForTesting()
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            XCTAssertFalse(fixture.power.setCalls.contains("sleep=1"), "\(boundary)")
+            XCTAssertFalse(fixture.power.disabled == true, "\(boundary)")
+            XCTAssertEqual(fixture.store.recoveryBudgetRecord(), .absent, "\(boundary)")
+            if boundary == .timerChange {
+                XCTAssertEqual(fixture.power.ac, 7)
+            } else {
+                XCTAssertEqual(fixture.store.appliedRecord(), .missing, "\(boundary)")
+                XCTAssertEqual(fixture.power.ac, 10, "\(boundary)")
+            }
+        }
+    }
+
+    func testOverrideRepairRechecksSourceAndPreservesBudgetWhenPowerBecomesUnknown() throws {
+        for newSource in [HelperPowerSource.unknown, .battery] {
+            let fixture = try AuthorityFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            let authority = HelperSessionAuthority(configuration: fixture.configuration, power: fixture.power,
+                                                   recoveryStoreFactory: fixture.recoveryStoreFactory,
+                                                   statusProjectionWriter: fixture.statusProjectionWriter,
+                                                   timerStarter: { _ in NSObject() })
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let session = UUID()
+            XCTAssertEqual(authority.handle(connection: 1, operation: 1, sessionID: session).result, 0)
+            let applied = try XCTUnwrap(fixture.privateApplied())
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            fixture.power.disabled = false
+            fixture.power.source = newSource
+            fixture.power.scriptedSources = [.ac, newSource]
+            fixture.power.setCalls.removeAll()
+            authority.reconcileForTesting()
+
+            XCTAssertFalse(fixture.power.setCalls.contains("sleep=1"))
+            XCTAssertEqual(fixture.store.recoveryBudgetRecord(), .absent)
+            if newSource == .unknown {
+                XCTAssertEqual(fixture.privateApplied(), applied)
+                XCTAssertEqual(fixture.power.setCalls, [])
+                let noAdvance = authority.handle(connection: 1, operation: 2, sessionID: session)
+                XCTAssertEqual(noAdvance.reason, "native-state-indeterminate")
+                XCTAssertEqual(noAdvance.expiryMonotonic, applied.leaseExpiryMonotonic)
+            } else {
+                let terminal = authority.handle(connection: 2, operation: 4, sessionID: session)
+                XCTAssertEqual(terminal.reason, "ac-disconnect")
+                XCTAssertNil(fixture.privateApplied())
+                XCTAssertEqual(fixture.power.ac, 10)
             }
         }
     }
@@ -276,6 +486,232 @@ final class RawXPCSecurityTests: XCTestCase {
         XCTAssertNotEqual(authority.handle(connection: 1, operation: 1, sessionID: userSession).result, 0)
     }
 
+    func testDeadlineReachedDuringNativeReadCannotRenewReconnectReportActiveOrRearm() throws {
+        enum Action: CaseIterable { case renew, reconnect, snapshot, repair, repairRecheck, finalReply }
+        for action in Action.allCases {
+            let fixture = try AuthorityFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            let clock = SecurityBox<TimeInterval>(100)
+            let authority = HelperSessionAuthority(
+                configuration: fixture.configuration, power: fixture.power,
+                recoveryStoreFactory: fixture.recoveryStoreFactory,
+                statusProjectionWriter: fixture.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let session = UUID()
+            let started = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                           sessionID: session, powerPolicy: .all)
+            XCTAssertEqual(started.result, 0)
+            XCTAssertEqual(started.expiryMonotonic, 130)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            if action == .reconnect { authority.connectionInvalidated(1) }
+            if action == .repair || action == .repairRecheck { fixture.power.disabled = false }
+            fixture.power.setCalls.removeAll()
+            // Advance during the power read, after the first deadline check.
+            // For an unbound owner the shorter reconnect grace wins.
+            let cutoff = action == .reconnect ? 112.0 : started.expiryMonotonic
+            clock.withValue { $0 = cutoff - 0.001 }
+            var reads = 0
+            fixture.power.afterReadingOverride = { _ in
+                reads += 1
+                if reads == (action == .repairRecheck || action == .finalReply ? 2 : 1) {
+                    clock.withValue { $0 = cutoff }
+                }
+            }
+            let reply: AuthorityReply
+            switch action {
+            case .renew, .finalReply:
+                reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_RENEW.rawValue), sessionID: session)
+            case .reconnect:
+                reply = authority.handle(connection: 2, operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+            case .snapshot:
+                reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID: session)
+            case .repair, .repairRecheck:
+                authority.reconcileForTesting()
+                XCTAssertFalse(fixture.power.setCalls.contains("sleep=1"))
+                XCTAssertFalse(fixture.store.privateLedger(RecoveryAuthorityStore.reservationBasename)?.contains(session) == true)
+                reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID: session)
+            }
+            XCTAssertEqual(reply.state, 2, "\(action)")
+            XCTAssertEqual(reply.expiryMonotonic, 0, "\(action)")
+            XCTAssertEqual(reply.reason, action == .reconnect ? "reconnect-expired" : "expired", "\(action)")
+            XCTAssertEqual(fixture.power.disabled, false, "\(action)")
+            XCTAssertEqual(fixture.power.ac, 10, "\(action)")
+            XCTAssertEqual(fixture.power.battery, 12, "\(action)")
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing, "\(action)")
+            XCTAssertEqual(fixture.store.proof()?.sessionID, session, "\(action)")
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        }
+    }
+
+    func testRenewalCrossingExpiryDuringPublicationRestoresTheSameSession() throws {
+        for expireBeforeRename in [true, false] {
+            let fixture = try AuthorityFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            let clock = SecurityBox<TimeInterval>(100)
+            var publications = 0
+            var checkedCommit = false
+            let authority = HelperSessionAuthority(
+                configuration: fixture.configuration, power: fixture.power,
+                appliedStatePublish: { state, store, transaction, mayCommit in
+                    publications += 1
+                    guard publications == 2 else {
+                        return store.publishApplied(state, transaction, mayCommit: mayCommit)
+                    }
+                    let previous = store.appliedRecord()
+                    let outcome = store.publishApplied(state, transaction) {
+                        checkedCommit = true
+                        if expireBeforeRename { clock.withValue { $0 = 130 } }
+                        return mayCommit()
+                    }
+                    if expireBeforeRename {
+                        XCTAssertEqual(outcome, .notPublished(.withdrawn))
+                        XCTAssertEqual(store.appliedRecord(), previous)
+                    } else {
+                        XCTAssertTrue(outcome.isVerified)
+                        clock.withValue { $0 = 130 }
+                    }
+                    return outcome
+                },
+                recoveryStoreFactory: fixture.recoveryStoreFactory,
+                statusProjectionWriter: fixture.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let session = UUID()
+            let started = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue), sessionID: session)
+            XCTAssertEqual(started.expiryMonotonic, 130)
+            clock.withValue { $0 = 108 }
+            let reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_RENEW.rawValue), sessionID: session)
+            XCTAssertTrue(checkedCommit)
+            XCTAssertEqual(reply.reason, "expired")
+            XCTAssertEqual(reply.state, 2)
+            XCTAssertEqual(reply.expiryMonotonic, 0)
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+            XCTAssertEqual(fixture.store.proof()?.sessionID, session)
+            XCTAssertEqual(fixture.power.disabled, false)
+            XCTAssertEqual(fixture.power.ac, 10)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        }
+    }
+
+    func testRestartHonorsOnlyTheRenewalThatPassedTheCommitGuard() throws {
+        for vetoAtDeadline in [true, false] {
+            let original = try AuthorityFixture()
+            let recovery = try AuthorityFixture()
+            defer {
+                try? FileManager.default.removeItem(at: original.directory)
+                try? FileManager.default.removeItem(at: recovery.directory)
+            }
+            let clock = SecurityBox<TimeInterval>(100)
+            let oldExpiry = 130.0
+            let latestExpiry = 138.0
+            let session = UUID()
+            var peer = ls_peer_identity_t()
+            XCTAssertTrue(ls_peer_identity_for_current_process(&peer))
+            var writes = 0
+            var checkpoint: RecoveryAppliedRecord?
+            var renewalPublication: RecoveryPublicationOutcome?
+            let authority = HelperSessionAuthority(
+                configuration: original.configuration,
+                power: original.power,
+                appliedStatePublish: { state, store, transaction, mayCommit in
+                    writes += 1
+                    guard writes == 2 else {
+                        return store.publishApplied(state, transaction, mayCommit: mayCommit)
+                    }
+                    XCTAssertEqual(state.leaseExpiryMonotonic, latestExpiry)
+                    let outcome = store.publishApplied(state, transaction) {
+                        if vetoAtDeadline { clock.withValue { $0 = oldExpiry } }
+                        return mayCommit()
+                    }
+                    // Capture the actual private record at the publication
+                    // boundary, before RENEW can reply or clean up a veto.
+                    checkpoint = store.appliedRecord()
+                    renewalPublication = outcome
+                    return outcome
+                },
+                recoveryStoreFactory: original.recoveryStoreFactory,
+                statusProjectionWriter: original.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let begun = authority.handle(connection: 1, peer: peer, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                         sessionID: session, powerPolicy: .all)
+            XCTAssertEqual(begun.result, 0)
+            XCTAssertEqual(begun.expiryMonotonic, oldExpiry)
+            let previous = try XCTUnwrap(original.privateApplied())
+            XCTAssertEqual(recovery.store.proofRecord(), original.store.proofRecord())
+            for ledger in [RecoveryAuthorityStore.terminalBasename, RecoveryAuthorityStore.reservationBasename] {
+                XCTAssertEqual(recovery.store.privateLedger(ledger), original.store.privateLedger(ledger))
+            }
+            recovery.power.disabled = original.power.disabled
+            recovery.power.ac = original.power.ac
+            recovery.power.battery = original.power.battery
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+
+            clock.withValue { $0 = 108 }
+            // The restarted authority never receives this response.
+            _ = authority.handle(connection: 1, peer: peer, operation: UInt32(LS_OPERATION_RENEW.rawValue),
+                                 sessionID: session)
+            XCTAssertEqual(writes, 2)
+            XCTAssertEqual(renewalPublication, vetoAtDeadline ? .notPublished(.withdrawn) : .published)
+            guard case let .privateAuthority(captured) = try XCTUnwrap(checkpoint) else {
+                return XCTFail("renewal checkpoint must contain private applied authority")
+            }
+            let expectedExpiry = vetoAtDeadline ? oldExpiry : latestExpiry
+            XCTAssertEqual(captured, previous.replacingLeaseExpiry(expectedExpiry))
+            try recovery.installPrivateApplied(captured)
+            XCTAssertEqual(recovery.store.appliedRecord(), .privateAuthority(captured))
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+
+            clock.withValue { $0 = oldExpiry }
+            let restarted = HelperSessionAuthority(
+                configuration: recovery.configuration, power: recovery.power,
+                recoveryStoreFactory: recovery.recoveryStoreFactory,
+                statusProjectionWriter: recovery.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(restarted.prepareBeforeListening(), .ready)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            if !vetoAtDeadline {
+                var differentOwner = peer
+                differentOwner.start_tvusec = (peer.start_tvusec + 1) % 1_000_000
+                let rejected = restarted.handle(connection: 2, peer: differentOwner,
+                                                operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+                XCTAssertNotEqual(rejected.result, 0)
+                XCTAssertEqual(rejected.reason, "reconnect-peer-mismatch")
+                XCTAssertEqual(recovery.store.appliedRecord(), .privateAuthority(captured))
+                XCTAssertEqual(recovery.power.setCalls, [])
+
+                let reconnect = restarted.handle(connection: 3, peer: peer,
+                                                 operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+                XCTAssertEqual(reconnect.result, 0)
+                XCTAssertEqual(reconnect.expiryMonotonic, latestExpiry)
+                XCTAssertEqual(recovery.store.appliedRecord(), .privateAuthority(captured))
+                XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+                clock.withValue { $0 = latestExpiry }
+                restarted.reconcileForTesting()
+                XCTAssertEqual(recovery.store.proof()?.reason, "expired")
+            }
+            let terminal = restarted.handle(connection: 4, peer: peer,
+                                            operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+            XCTAssertNotEqual(terminal.result, 0)
+            XCTAssertEqual(terminal.state, 2)
+            XCTAssertEqual(terminal.sessionID, session)
+            XCTAssertEqual(terminal.expiryMonotonic, 0)
+            XCTAssertEqual(recovery.store.appliedRecord(), .missing)
+            XCTAssertEqual(recovery.store.privateLedger(RecoveryAuthorityStore.terminalBasename), [session])
+            XCTAssertEqual(recovery.power.setCalls, ["sleep=0", "ac=10", "battery=12"])
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        }
+    }
+
     func testRenewalPublishesExactReconnectExpiry() throws {
         let fixture = try AuthorityFixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
@@ -299,9 +735,9 @@ final class RawXPCSecurityTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let writes = SecurityBox(0)
         let authority = HelperSessionAuthority(configuration: fixture.configuration, power: fixture.power,
-                                               appliedStatePublish: { state, store, transaction in
+                                               appliedStatePublish: { state, store, transaction, mayCommit in
             let shouldFail = writes.withValue { count -> Bool in count += 1; return count > 1 }
-            return shouldFail ? .notPublished(.finalMetadata) : store.publishApplied(state, transaction)
+            return shouldFail ? .notPublished(.finalMetadata) : store.publishApplied(state, transaction, mayCommit: mayCommit)
         }, recoveryStoreFactory: fixture.recoveryStoreFactory,
            statusProjectionWriter: fixture.statusProjectionWriter)
         XCTAssertEqual(authority.prepareBeforeListening(), .ready)
@@ -927,8 +1363,8 @@ final class RawXPCSecurityTests: XCTestCase {
         let authority = HelperSessionAuthority(
             configuration: fixture.configuration,
             power: fixture.power,
-            appliedStatePublish: { state, store, transaction in
-                let durable = store.publishApplied(state, transaction)
+            appliedStatePublish: { state, store, transaction, mayCommit in
+                let durable = store.publishApplied(state, transaction, mayCommit: mayCommit)
                 return durable.isVerified ? .publishedButUnverified(.finalMetadata) : durable
             },
             recoveryStoreFactory: fixture.recoveryStoreFactory,
@@ -998,6 +1434,232 @@ final class RawXPCSecurityTests: XCTestCase {
         XCTAssertEqual(fixture.power.disabled, powerBefore.1)
         XCTAssertEqual(fixture.power.ac, powerBefore.2)
         XCTAssertEqual(fixture.power.setCalls, powerBefore.3)
+    }
+
+    func testEndOfWithdrawnRequestRequiresPrivateIdleBeforeBindingItsReply() throws {
+        let fixture = try AuthorityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let authority = HelperSessionAuthority(
+            configuration: fixture.configuration,
+            power: fixture.power,
+            recoveryStoreFactory: fixture.recoveryStoreFactory,
+            statusProjectionWriter: fixture.statusProjectionWriter,
+            timerStarter: { _ in NSObject() }
+        )
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        let requested = UUID()
+        let end = UInt32(LS_OPERATION_END.rawValue)
+        let reply = authority.handle(connection: 1, operation: end, sessionID: requested)
+        XCTAssertEqual(reply.sessionID, requested)
+        XCTAssertEqual(reply.reason, "no-active-session")
+        XCTAssertNotEqual(reply.result, 0)
+        XCTAssertEqual(reply.state, 0)
+        XCTAssertFalse(reply.sleepDisabled)
+        try Data("uncertain".utf8).write(to: fixture.directory.appendingPathComponent("applied-state"))
+        for operation in [end, UInt32(LS_OPERATION_SNAPSHOT.rawValue)] {
+            let ambiguous = authority.handle(connection: 2, operation: operation, sessionID: requested)
+            XCTAssertEqual(ambiguous.sessionID, requested)
+            XCTAssertEqual(ambiguous.state, 3)
+            XCTAssertEqual(ambiguous.reason, "idle-authority-unverified")
+            XCTAssertNotEqual(ambiguous.result, 0)
+        }
+        XCTAssertEqual(fixture.power.setCalls, [])
+    }
+
+    func testWithdrawnBeginAtEntryLeavesAuthorityAndPowerUntouched() throws {
+        let fixture = try AuthorityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        var authorityReads = 0
+        let authority = HelperSessionAuthority(
+            configuration: fixture.configuration,
+            power: fixture.power,
+            recoveryStoreFactory: { _ in authorityReads += 1; return fixture.store },
+            statusProjectionWriter: fixture.statusProjectionWriter,
+            timerStarter: { _ in NSObject() }
+        )
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        authorityReads = 0
+        let session = UUID()
+        let priorProof = fixture.store.proofRecord()
+        let declined = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                        sessionID: session, beginPermitted: { false })
+        XCTAssertEqual(declined.result, ECANCELED)
+        XCTAssertEqual(declined.reason, "begin-withdrawn")
+        XCTAssertEqual(declined.sessionID, session)
+        XCTAssertEqual(declined.state, 0)
+        XCTAssertEqual(declined.expiryMonotonic, 0)
+        XCTAssertEqual(authorityReads, 0)
+        XCTAssertEqual(fixture.store.proofRecord(), priorProof)
+        XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+        XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename), [])
+        XCTAssertEqual(fixture.store.evidenceState(for: "helper-status"), .absent)
+        XCTAssertEqual(fixture.power.setCalls, [])
+
+        let next = UUID()
+        XCTAssertEqual(authority.handle(connection: 2, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                        sessionID: next).result, 0)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        XCTAssertEqual(authority.handle(connection: 2, operation: UInt32(LS_OPERATION_END.rawValue),
+                                        sessionID: next, beginPermitted: { XCTFail("END must not consult BEGIN permission"); return false }).result, 0)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+    }
+
+    func testBeginWithdrawnWhileRootLockIsBusyStopsBeforePublishingAuthority() throws {
+        let fixture = try AuthorityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        var permitted = true
+        var lockPolls = 0
+        var publicationCalls = 0
+        var selectedStore = fixture.store
+        let authority = HelperSessionAuthority(
+            configuration: fixture.configuration,
+            power: fixture.power,
+            appliedStatePublish: { state, store, transaction, mayCommit in
+                publicationCalls += 1
+                return store.publishApplied(state, transaction, mayCommit: mayCommit)
+            },
+            recoveryStoreFactory: { _ in selectedStore },
+            statusProjectionWriter: fixture.statusProjectionWriter,
+            timerStarter: { _ in NSObject() }
+        )
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        let heldLock = Darwin.open(fixture.directory.appendingPathComponent(RootStateLock.authorizationBasename).path,
+                                   O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard heldLock >= 0 else { return XCTFail("could not open fixture lock") }
+        defer { _ = flock(heldLock, LOCK_UN); Darwin.close(heldLock) }
+        XCTAssertEqual(flock(heldLock, LOCK_EX | LOCK_NB), 0)
+        selectedStore = try XCTUnwrap(RecoveryAuthorityStore(
+            supportDirectory: fixture.directory.path,
+            expectations: .init(ownerUID: getuid(), groupID: getgid(), mode: 0o755),
+            ancestorPolicy: .testTemporaryDirectory,
+            lockNow: {
+                lockPolls += 1
+                if lockPolls == 2 {
+                    permitted = false
+                    XCTAssertEqual(flock(heldLock, LOCK_UN), 0)
+                }
+                // The first read starts the deadline. A second read proves
+                // contention; any further contention fails the fixture fast.
+                return lockPolls <= 2 ? 0 : 2
+            }
+        ))
+        let session = UUID()
+        let declined = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                        sessionID: session, beginPermitted: { permitted })
+        XCTAssertEqual(lockPolls, 2)
+        XCTAssertEqual(declined.reason, "begin-withdrawn")
+        XCTAssertEqual(declined.state, 0)
+        XCTAssertEqual(publicationCalls, 0)
+        XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+        XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename), [])
+        XCTAssertEqual(fixture.power.setCalls, [])
+
+        selectedStore = fixture.store
+        let next = UUID()
+        XCTAssertEqual(authority.handle(connection: 2, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                        sessionID: next).result, 0)
+        XCTAssertEqual(publicationCalls, 1)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        XCTAssertEqual(authority.handle(connection: 2, operation: UInt32(LS_OPERATION_END.rawValue), sessionID: next).result, 0)
+        XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+    }
+
+    func testBeginRechecksWithdrawalAfterPreflightBeforePublishing() throws {
+        let fixture = try AuthorityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        var permitted = true
+        var peerChecks = 0
+        let authority = HelperSessionAuthority(
+            configuration: fixture.configuration,
+            power: fixture.power,
+            appliedStatePublish: { _, _, _, _ in
+                XCTFail("withdrawn BEGIN reached publication")
+                return .notPublished(.parser)
+            },
+            recoveryStoreFactory: fixture.recoveryStoreFactory,
+            statusProjectionWriter: fixture.statusProjectionWriter,
+            peerIsLive: { _ in
+                peerChecks += 1
+                if peerChecks == 2 { permitted = false }
+                return true
+            },
+            timerStarter: { _ in NSObject() }
+        )
+        XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+        peerChecks = 0
+        let session = UUID()
+        let declined = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                        sessionID: session, beginPermitted: { permitted })
+        XCTAssertEqual(peerChecks, 2)
+        XCTAssertEqual(declined.reason, "begin-withdrawn")
+        XCTAssertEqual(declined.state, 0)
+        XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+        XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename), [])
+        XCTAssertEqual(fixture.power.setCalls, [])
+    }
+
+    func testWithdrawalStopsLaterSettersAndRollsBackExactlyTheChangesThatReachedPower() throws {
+        let stages: [(withdrawAfter: String, expectedSetters: [String])] = [
+            ("publication", []),
+            ("ac=0", ["ac=0", "ac=10"]),
+            ("battery=0", ["ac=0", "battery=0", "ac=10", "battery=12"]),
+            ("reply-readback", ["ac=0", "battery=0", "sleep=1", "sleep=0", "ac=10", "battery=12"]),
+        ]
+        for stage in stages {
+            let fixture = try AuthorityFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            var permitted = true
+            var overrideReadbacks = 0
+            fixture.power.afterSetter = { setter in
+                if setter == stage.withdrawAfter { permitted = false }
+            }
+            fixture.power.afterReadingOverride = { disabled in
+                guard disabled == true else { return }
+                overrideReadbacks += 1
+                if stage.withdrawAfter == "reply-readback", overrideReadbacks == 2 { permitted = false }
+            }
+            let authority = HelperSessionAuthority(
+                configuration: fixture.configuration,
+                power: fixture.power,
+                appliedStatePublish: { state, store, transaction, mayCommit in
+                    let result = store.publishApplied(state, transaction, mayCommit: mayCommit)
+                    if stage.withdrawAfter == "publication" { permitted = false }
+                    return result
+                },
+                recoveryStoreFactory: fixture.recoveryStoreFactory,
+                statusProjectionWriter: fixture.statusProjectionWriter,
+                timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let session = UUID()
+            let declined = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue), sessionID: session,
+                                            powerPolicy: .all, beginPermitted: { permitted })
+            XCTAssertEqual(declined.result, ECANCELED, stage.withdrawAfter)
+            XCTAssertEqual(declined.reason, "begin-withdrawn", stage.withdrawAfter)
+            XCTAssertEqual(declined.sessionID, session)
+            XCTAssertEqual(declined.state, 2, stage.withdrawAfter)
+            XCTAssertEqual(declined.expiryMonotonic, 0)
+            XCTAssertEqual(fixture.power.setCalls, stage.expectedSetters)
+            XCTAssertEqual(fixture.power.disabled, false)
+            XCTAssertEqual(fixture.power.ac, 10)
+            XCTAssertEqual(fixture.power.battery, 12)
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+            XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename), [session])
+            XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.reservationBasename), [])
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+
+            let reconnect = authority.handle(connection: 2, operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+            XCTAssertEqual(reconnect.state, 2)
+            XCTAssertEqual(reconnect.expiryMonotonic, 0)
+            let next = UUID()
+            XCTAssertEqual(authority.handle(connection: 2, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                            sessionID: next).result, 0)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            XCTAssertEqual(authority.handle(connection: 2, operation: UInt32(LS_OPERATION_END.rawValue), sessionID: next).result, 0)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        }
     }
 
     func testReconnectNearExpiryImmediatelyPerformsNormalRenewalOnlyWhenObservedSafe() throws {
@@ -1684,21 +2346,40 @@ private final class SecurityFixturePower: HelperPowerSystem {
     var battery: Int? = 12
     var failNextBatterySetAfterApplying = false
     var setCalls: [String] = []
-    func powerSource() -> HelperPowerSource { source }
-    func sleepDisabled() -> Bool? { disabled }
-    func acSleepMinutes() -> Int? { ac }
-    func batterySleepMinutes() -> Int? { battery }
+    var readCalls: [String] = []
+    var scriptedSources: [HelperPowerSource] = []
+    var afterSetter: ((String) -> Void)?
+    var afterReadingOverride: ((Bool?) -> Void)?
+    func powerSource() -> HelperPowerSource {
+        readCalls.append("source")
+        return scriptedSources.isEmpty ? source : scriptedSources.removeFirst()
+    }
+    func sleepDisabled() -> Bool? {
+        readCalls.append("override")
+        let current = disabled
+        afterReadingOverride?(current)
+        return current
+    }
+    func acSleepMinutes() -> Int? { readCalls.append("ac"); return ac }
+    func batterySleepMinutes() -> Int? { readCalls.append("battery"); return battery }
+    func sleepTimers() -> (ac: Int?, battery: Int?) { readCalls.append("timers"); return (ac, battery) }
     func setSleepDisabled(_ enabled: Bool) throws {
-        setCalls.append("sleep=\(enabled ? 1 : 0)")
+        let setter = "sleep=\(enabled ? 1 : 0)"
+        setCalls.append(setter)
         disabled = enabled
+        afterSetter?(setter)
     }
     func setACSleepMinutes(_ minutes: Int) throws {
-        setCalls.append("ac=\(minutes)")
+        let setter = "ac=\(minutes)"
+        setCalls.append(setter)
         ac = minutes
+        afterSetter?(setter)
     }
     func setBatterySleepMinutes(_ minutes: Int) throws {
-        setCalls.append("battery=\(minutes)")
+        let setter = "battery=\(minutes)"
+        setCalls.append(setter)
         battery = minutes
+        afterSetter?(setter)
         if failNextBatterySetAfterApplying {
             failNextBatterySetAfterApplying = false
             throw CocoaError(.fileWriteUnknown)

@@ -2,22 +2,22 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-Version `0.4.0` build `16` fixes a case where the app kept asking for a repair after macOS had already restored sleep. When the helper can prove the previous command has stopped and the saved settings match, it finishes cleanup on its own. If the evidence conflicts, it keeps protection off and shows what needs attention.
+Version `0.4.1` build `23` keeps the switch responsive during startup. You can turn it off or quit while the helper is still answering. A delayed request cannot start protection once it expires or the helper sees that you cancelled it. If the reply gets lost, LidSwitch checks with the helper and verifies your Mac’s sleep settings. If you see **Waiting for helper**, LidSwitch checks again automatically. If you chose **Quit**, the app closes once it verifies that sleep is restored. Choose **Stay Open** to cancel the quit while the checks continue. If the helper restarts while writing a status update, it checks the saved session and your Mac’s power settings before reconnecting or restoring sleep.
 
-The helper stops its one-second timer when protection is off. Closing the panel also stops its periodic installation checks. Opening it, waking the Mac or changing power sources refreshes the app. Every new session still requires a fresh check.
+With the panel closed, the app listens for power and status changes. It checks more often if the status becomes uncertain. Opening the panel, waking your Mac or changing power sources refreshes the app. Every new session starts with a fresh check.
 
 Click the LidSwitch icon in the menu bar or in Thaw to open the controls. If macOS hides the icon, launch LidSwitch from Finder or Spotlight to reach the controls. You can show the icon again in **System Settings → Menu Bar → Allow in the Menu Bar**. Closing the window leaves the app running.
 
 ## Safety model
 
 - Protection is off after install, app launch, login, or reboot. LidSwitch remembers your source choices. Battery operation starts disabled until you select it.
-- First setup installs helper version `16` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
+- First setup installs helper version `23` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.
 - The helper applies power changes only on state transitions. It has no `StartInterval` loop.
-- Moving between selected power sources keeps the session active. Moving to an unselected source restores normal sleep and leaves the switch waiting; returning to a selected source resumes only while this app remains open with the switch on.
-- Quitting, restarting, app death, lease expiry, invalid state, lost acknowledgement, or power-setting drift ends the session and restores LidSwitch-owned changes. An unknown power source cannot extend a lease.
+- Moving between selected power sources keeps the session active. Moving to an unselected source restores normal sleep and leaves the switch waiting. Returning to a selected source resumes protection only while this app remains open with the switch on.
+- Quitting, app death or lease expiry ends the session and restores the settings LidSwitch changed. The helper can correct a lost override once for a verified session. A failed verification keeps new sessions off. An unknown power source cannot extend a lease.
 - A bounded owner-only local history records normalized start, acknowledgement, renewal, and end reasons without telemetry or secrets.
 - The helper records the selected source policy and original sleep timers before changing power settings, including timers already set to zero. Turning the switch off restores those original values.
 - A root-owned applied-state record is removed only after restoration is verified. Failed restoration keeps that evidence and reports **Restore required**.

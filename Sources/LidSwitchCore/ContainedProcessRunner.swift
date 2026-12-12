@@ -860,11 +860,13 @@ public enum ContainedProcessRunner {
         let replace: (ContainedProcessReceipt, ContainedProcessReceipt) -> Bool
         let release: (ContainedProcessReceipt) -> Bool
         let accepted: () -> Bool
+        var beforeResume: () -> Bool
         init(_ sink: @escaping (ContainedProcessReceipt) -> Bool,
              replace: @escaping (ContainedProcessReceipt, ContainedProcessReceipt) -> Bool,
              release: @escaping (ContainedProcessReceipt) -> Bool,
-             accepted: @escaping () -> Bool) {
+             accepted: @escaping () -> Bool, beforeResume: @escaping () -> Bool) {
             self.sink = sink; self.replace = replace; self.release = release; self.accepted = accepted
+            self.beforeResume = beforeResume
         }
     }
 
@@ -876,16 +878,27 @@ public enum ContainedProcessRunner {
         replace: @escaping (ContainedProcessReceipt, ContainedProcessReceipt) -> Bool,
         release: @escaping (ContainedProcessReceipt) -> Bool,
         onAccepted: @escaping () -> Bool = { true },
+        beforeResume: () -> Bool = { true },
         _ body: () throws -> T
     ) rethrows -> T {
-        let dictionary = Thread.current.threadDictionary
-        let prior = dictionary[receiptSinkKey]
-        dictionary[receiptSinkKey] = ReceiptSinkBox(sink, replace: replace, release: release, accepted: onAccepted)
-        defer {
-            if let prior { dictionary[receiptSinkKey] = prior }
-            else { dictionary.removeObject(forKey: receiptSinkKey) }
+        // The callback may borrow the current XPC request. Install it only
+        // during this synchronous scope, never in an after-unlock handler.
+        try withoutActuallyEscaping(beforeResume) { check in
+            let dictionary = Thread.current.threadDictionary
+            let prior = dictionary[receiptSinkKey]
+            let scope = ReceiptSinkBox(
+                sink, replace: replace, release: release, accepted: onAccepted, beforeResume: check
+            )
+            dictionary[receiptSinkKey] = scope
+            defer {
+                // Foundation can keep the box alive until its autorelease
+                // pool drains. Drop the borrowed callback synchronously.
+                scope.beforeResume = { false }
+                if let prior { dictionary[receiptSinkKey] = prior }
+                else { dictionary.removeObject(forKey: receiptSinkKey) }
+            }
+            return try body()
         }
-        return try body()
     }
 
     public static func run(
@@ -1043,28 +1056,32 @@ public enum ContainedProcessRunner {
               let sink = Thread.current.threadDictionary[receiptSinkKey] as? ReceiptSinkBox,
               sink.sink(receipt)
         else {
-            return discardSuspendedUnowned(spawned, stderr: "contained-receipt-unavailable")
+            return discardSuspended(spawned, stderr: "contained-receipt-unavailable").result
         }
         // The helper-provided callback is registered against the root
         // transaction's after-unlock list, so cleanup cannot serialize behind
         // this synchronous process loop.
-        guard sink.accepted() else {
-            let result = discardSuspendedUnowned(spawned, stderr: "contained-cleanup-schedule-unverified")
-            guard sink.release(receipt) else {
-                // The child was synchronously reaped, but an unverified
-                // receipt removal is still durable recovery work. Do not
-                // collapse that scheduling/release failure to an ordinary
-                // launch failure or hide the fence from the caller.
+        let scheduled = sink.accepted()
+        let resume = scheduled ? resumeSuspended(spawned.child, permitted: sink.beforeResume) : .withdrawn
+        switch resume {
+        case .withdrawn:
+            let (result, reaped) = discardSuspended(
+                spawned, stderr: scheduled ? "contained-activation-withdrawn" : "contained-cleanup-schedule-unverified"
+            )
+            // A revoked operation cannot release its receipt until the
+            // never-resumed direct child has been positively reaped.
+            guard reaped, sink.release(receipt) else {
                 return .init(stdout: result.stdout,
                              stderr: result.stderr + "\ncontained-receipt-release-pending",
                              exitCode: result.exitCode, outcome: .containmentPending,
                              containmentReceipt: receipt)
             }
             return result
-        }
-        guard resumeSuspended(spawned.child) else {
+        case .failed:
             return transferContainment(receipt: receipt, sink: sink, stdout: "",
                                        stderr: "contained-resume-failed")
+        case .resumed:
+            break
         }
         guard setNonblocking(spawned.stdout), setNonblocking(spawned.stderr) else {
             return transferContainment(receipt: receipt, sink: sink, stdout: "", stderr: "contained-pipe-setup-failed")
@@ -1128,28 +1145,37 @@ public enum ContainedProcessRunner {
 
     private struct Spawned { let child: pid_t; let stdout: Int32; let stderr: Int32 }
 
-    /// This is the only untracked-child path.  `spawn` guarantees the child is
-    /// still stopped. The direct parent/child relationship returned by
+    /// `spawn` leaves the child stopped. The direct parent/child relationship returned by
     /// `posix_spawn` remains exclusive until this parent reaps it, so its PID
     /// cannot be recycled into an unrelated target on this path. We reap
     /// before returning.
-    private static func discardSuspendedUnowned(_ spawned: Spawned, stderr: String) -> ContainedProcessResult {
+    private static func discardSuspended(_ spawned: Spawned, stderr: String) -> (result: ContainedProcessResult, reaped: Bool) {
         var status: Int32 = 0
         while kill(spawned.child, SIGKILL) != 0, errno == EINTR {}
         guard reapSynchronously(spawned.child, status: &status) == .reaped else {
-            return .init(stdout: "", stderr: stderr + "\ncontained-suspended-reap-ambiguous",
-                         exitCode: 125, outcome: .containmentFailed)
+            return (.init(stdout: "", stderr: stderr + "\ncontained-suspended-reap-ambiguous",
+                          exitCode: 125, outcome: .containmentFailed), false)
         }
-        return .init(stdout: "", stderr: stderr + "\ncontained-suspended-reaped",
-                     exitCode: normalizedExit(status), outcome: .containmentFailed)
+        return (.init(stdout: "", stderr: stderr + "\ncontained-suspended-reaped",
+                      exitCode: normalizedExit(status), outcome: .containmentFailed), true)
     }
 
-    private static func resumeSuspended(_ child: pid_t) -> Bool {
-        guard processIdentity(child) != nil else { return false }
-        while kill(child, SIGCONT) != 0 {
-            if errno != EINTR { return false }
+    enum ResumeOutcome: Equatable { case resumed, withdrawn, failed }
+
+    static func resumeIfPermitted(_ permitted: () -> Bool, attempt: () -> Int32) -> ResumeOutcome {
+        while permitted() {
+            let error = attempt()
+            if error == 0 { return .resumed }
+            if error != EINTR { return .failed }
         }
-        return true
+        return .withdrawn
+    }
+
+    private static func resumeSuspended(_ child: pid_t, permitted: () -> Bool) -> ResumeOutcome {
+        guard processIdentity(child) != nil else { return .failed }
+        return resumeIfPermitted(permitted) {
+            kill(child, SIGCONT) == 0 ? 0 : errno
+        }
     }
 
     private static func spawn(_ command: ContainedProcessCommand) -> Spawned? {

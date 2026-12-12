@@ -65,6 +65,8 @@ enum UserStatePersistenceTruth: Equatable, Sendable {
 }
 
 struct HelperStatusRecord: Equatable, Sendable {
+    static let maximumFreshnessAge: TimeInterval = 12
+
     let state: String
     let reason: String
     let sessionID: UUID?
@@ -120,10 +122,10 @@ struct HelperStatusRecord: Equatable, Sendable {
     func isFresh(at date: Date) -> Bool {
         if let bootID, let updatedMonotonic, bootID == BootIdentity.current() {
             let age = MonotonicClock.seconds() - updatedMonotonic
-            return age >= 0 && age <= 12
+            return age >= 0 && age <= Self.maximumFreshnessAge
         }
         let age = date.timeIntervalSince(updatedAt)
-        return age >= -2 && age <= 12
+        return age >= -2 && age <= Self.maximumFreshnessAge
     }
 }
 

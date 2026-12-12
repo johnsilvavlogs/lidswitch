@@ -32,7 +32,7 @@ public final class VerifiedRootStateDirectory {
     public enum PublicationFailure: Equatable, Sendable {
         case unsafeName, temporaryCreate, temporaryMetadata, write, temporaryBarrier, rename
         case directoryBarrier, reopen, finalIdentity, finalMetadata, finalBytes, parser, finalBarrier
-        case recoveryRequired, transactionInactive, reentrant
+        case recoveryRequired, transactionInactive, reentrant, withdrawn
     }
     public enum PublicationResult: Equatable, Sendable {
         /// No rename occurred; retry/cleanup policy remains with the caller.
@@ -208,15 +208,25 @@ public final class VerifiedRootStateDirectory {
             to basename: String,
             parser: (Data) -> Bool = { _ in true }
         ) -> PublicationResult {
+            publish(bytes, to: basename, mayCommit: { true }, parser: parser)
+        }
+
+        public func publish(
+            _ bytes: Data,
+            to basename: String,
+            mayCommit: () -> Bool,
+            parser: (Data) -> Bool
+        ) -> PublicationResult {
             withOperation(
                 inactive: .notPublished(.transactionInactive),
                 reentrant: .notPublished(.reentrant)
-            ) { publishLocked(bytes, to: basename, parser: parser) }
+            ) { publishLocked(bytes, to: basename, mayCommit: mayCommit, parser: parser) }
         }
 
         private func publishLocked(
             _ bytes: Data,
             to basename: String,
+            mayCommit: () -> Bool,
             parser: (Data) -> Bool
         ) -> PublicationResult {
             guard lockDescriptor >= 0,
@@ -243,6 +253,9 @@ public final class VerifiedRootStateDirectory {
             else { return .notPublished(.temporaryMetadata) }
             guard VerifiedRootStateDirectory.writeExactly(bytes, to: fd) else { return .notPublished(.write) }
             guard directory.operations.fileBarrier(fd) else { return .notPublished(.temporaryBarrier) }
+            // Flushing the temporary file can outlast the caller's authority.
+            // A veto here leaves the old, verified record in place.
+            guard mayCommit() else { return .notPublished(.withdrawn) }
             guard directory.operations.rename(directoryFD, temporary, directoryFD, basename) == 0 else { return .notPublished(.rename) }
             renamed = true
             guard directory.operations.directoryEntryBarrier(directoryFD) else { return .publishedButUnverified(.directoryBarrier) }

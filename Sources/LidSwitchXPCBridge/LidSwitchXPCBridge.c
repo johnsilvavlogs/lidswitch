@@ -4,8 +4,10 @@
 #include <Security/Security.h>
 #include <dispatch/dispatch.h>
 #include <ctype.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +18,7 @@
 #include <libproc.h>
 #include <bsm/audit.h>
 #include <sys/proc_info.h>
+#include <sys/stat.h>
 #include <xpc/xpc.h>
 
 static const char *kSchema = "schema";
@@ -23,6 +26,8 @@ static const char *kOperation = "operation";
 static const char *kRequestID = "request_id";
 static const char *kSessionID = "session_id";
 static const char *kPowerPolicy = "power_policy";
+static const char *kBeginReader = "begin_reader";
+static const char *kBeginDeadline = "begin_deadline_ns";
 static const char *kResult = "result";
 static const char *kReason = "reason";
 static const char *kExpiry = "expiry_monotonic";
@@ -32,10 +37,10 @@ static const char *kSleepDisabled = "sleep_disabled";
 static const char *kACSleep = "ac_sleep_minutes";
 static const char *kBatterySleep = "battery_sleep_minutes";
 
-enum { LS_AC_SLEEP_MINUTES_MAX = 1440 };
+enum { LS_AC_SLEEP_MINUTES_MAX = 1440, LS_BEGIN_MAX_SECONDS = 5 };
 
 enum {
-    LS_REQUEST_LOGICAL_MAX = 5 * 32 + 2 * 16 + 8,
+    LS_REQUEST_LOGICAL_MAX = 7 * 32 + 2 * 16 + 3 * 8,
     LS_REPLY_LOGICAL_MAX = 11 * 32 + 96 + 16 + 8,
 };
 _Static_assert(LS_REQUEST_LOGICAL_MAX <= LS_XPC_MAX_LOGICAL_BYTES, "request exceeds protocol bound");
@@ -71,6 +76,8 @@ struct ls_xpc_reply {
 
 struct ls_reply_writer {
     bool set;
+    int begin_reader;
+    uint64_t begin_deadline;
     struct ls_xpc_reply value;
 };
 
@@ -310,7 +317,8 @@ static bool ls_uuid_string(const uint8_t *bytes, char output[37]) {
 
 static bool ls_request_key_allowed(const char *key) {
     return strcmp(key, kSchema) == 0 || strcmp(key, kOperation) == 0 ||
-        strcmp(key, kRequestID) == 0 || strcmp(key, kSessionID) == 0 || strcmp(key, kPowerPolicy) == 0;
+        strcmp(key, kRequestID) == 0 || strcmp(key, kSessionID) == 0 || strcmp(key, kPowerPolicy) == 0 ||
+        strcmp(key, kBeginReader) == 0 || strcmp(key, kBeginDeadline) == 0;
 }
 
 static bool ls_reply_key_allowed(const char *key) {
@@ -334,7 +342,7 @@ static bool ls_dictionary_exact(xpc_object_t dictionary, size_t count, bool repl
 
 static bool ls_decode_request(xpc_object_t message, uint32_t *operation, char request_id[37], char session_id[37],
                               uint64_t *begin_power_policy) {
-    if (!ls_dictionary_exact(message, 4, false) && !ls_dictionary_exact(message, 5, false)) return false;
+    if (!ls_dictionary_exact(message, 4, false) && !ls_dictionary_exact(message, 7, false)) return false;
     xpc_object_t schema = xpc_dictionary_get_value(message, kSchema);
     xpc_object_t op = xpc_dictionary_get_value(message, kOperation);
     xpc_object_t request = xpc_dictionary_get_value(message, kRequestID);
@@ -345,17 +353,16 @@ static bool ls_decode_request(xpc_object_t message, uint32_t *operation, char re
     uint64_t raw_operation = xpc_uint64_get_value(op);
     if (raw_operation < LS_OPERATION_BEGIN || raw_operation > LS_OPERATION_RECONNECT) return false;
     xpc_object_t selected = xpc_dictionary_get_value(message, kPowerPolicy);
+    xpc_object_t reader = xpc_dictionary_get_value(message, kBeginReader);
+    xpc_object_t deadline = xpc_dictionary_get_value(message, kBeginDeadline);
     uint64_t policy = 0;
     if (raw_operation == LS_OPERATION_BEGIN) {
-        /* A historical four-field BEGIN retains only AC authority. Every
-           current client sends the explicit mask; zero/unknown bits reject. */
-        policy = 1;
-        if (selected) {
-            if (xpc_get_type(selected) != XPC_TYPE_UINT64) return false;
-            policy = xpc_uint64_get_value(selected);
-            if (policy < 1 || policy > 3) return false;
-        }
-    } else if (selected) {
+        if (!selected || xpc_get_type(selected) != XPC_TYPE_UINT64 ||
+            !reader || xpc_get_type(reader) != XPC_TYPE_FD ||
+            !deadline || xpc_get_type(deadline) != XPC_TYPE_UINT64) return false;
+        policy = xpc_uint64_get_value(selected);
+        if (policy < 1 || policy > 3) return false;
+    } else if (selected || reader || deadline) {
         return false;
     }
     const uint8_t *request_bytes = xpc_uuid_get_bytes(request);
@@ -366,6 +373,37 @@ static bool ls_decode_request(xpc_object_t message, uint32_t *operation, char re
     *operation = (uint32_t)raw_operation;
     *begin_power_policy = policy;
     return ls_uuid_string(request_bytes, request_id) && ls_uuid_string(session_bytes, session_id);
+}
+
+/* Never read, write, or wait on an app-provided handle. Only an anonymous
+   pipe's read end is accepted. A pending byte, EOF, hangup or error is a veto.
+   Closing the only writer revokes even a message already queued by libxpc. */
+static bool ls_attach_begin_window(xpc_object_t message, struct ls_reply_writer *writer) {
+    int fd = xpc_dictionary_dup_fd(message, kBeginReader);
+    if (fd < 0) return false;
+    struct stat meta;
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY ||
+        fstat(fd, &meta) != 0 || !S_ISFIFO(meta.st_mode) || meta.st_nlink != 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return false;
+    }
+    writer->begin_reader = fd;
+    writer->begin_deadline = xpc_dictionary_get_uint64(message, kBeginDeadline);
+    return true;
+}
+
+static bool ls_begin_permitted_at(const struct ls_reply_writer *writer, uint64_t now) {
+    if (!writer || writer->set || writer->begin_reader < 0 || now == 0 ||
+        writer->begin_deadline <= now ||
+        writer->begin_deadline - now > LS_BEGIN_MAX_SECONDS * (uint64_t)NSEC_PER_SEC) return false;
+    struct pollfd watch = { .fd = writer->begin_reader, .events = POLLIN };
+    return poll(&watch, 1, 0) == 0 && watch.revents == 0;
+}
+
+bool ls_xpc_begin_permitted(const void *opaque) {
+    return ls_begin_permitted_at(opaque, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
 }
 
 bool ls_xpc_request_power_policy_harness(void) {
@@ -379,7 +417,15 @@ bool ls_xpc_request_power_policy_harness(void) {
     xpc_dictionary_set_uint64(message, kOperation, LS_OPERATION_BEGIN);
     xpc_dictionary_set_uuid(message, kRequestID, request);
     xpc_dictionary_set_uuid(message, kSessionID, session);
-    bool valid = ls_decode_request(message, &operation, request_id, session_id, &policy) && policy == 1;
+    bool valid = !ls_decode_request(message, &operation, request_id, session_id, &policy);
+    int pair[2];
+    if (pipe(pair) != 0) { xpc_release(message); return false; }
+    xpc_dictionary_set_uint64(message, kPowerPolicy, 1);
+    valid = valid && !ls_decode_request(message, &operation, request_id, session_id, &policy);
+    xpc_dictionary_set_fd(message, kBeginReader, pair[0]);
+    xpc_dictionary_set_int64(message, kBeginDeadline, 1);
+    valid = valid && !ls_decode_request(message, &operation, request_id, session_id, &policy);
+    xpc_dictionary_set_uint64(message, kBeginDeadline, 1);
     const uint64_t masks[] = { 0, 1, 2, 3, 4, UINT64_MAX };
     for (size_t index = 0; valid && index < sizeof(masks) / sizeof(masks[0]); index++) {
         xpc_dictionary_set_uint64(message, kPowerPolicy, masks[index]);
@@ -393,6 +439,15 @@ bool ls_xpc_request_power_policy_harness(void) {
     xpc_dictionary_set_uint64(message, "unexpected", 1);
     valid = valid && !ls_decode_request(message, &operation, request_id, session_id, &policy);
     xpc_dictionary_set_value(message, "unexpected", NULL);
+    xpc_dictionary_set_bool(message, kBeginReader, true);
+    valid = valid && !ls_decode_request(message, &operation, request_id, session_id, &policy);
+    xpc_dictionary_set_fd(message, kBeginReader, pair[0]);
+    xpc_dictionary_set_uint64(message, kOperation, LS_OPERATION_RENEW);
+    valid = valid && !ls_decode_request(message, &operation, request_id, session_id, &policy);
+    xpc_dictionary_set_value(message, kBeginReader, NULL);
+    xpc_dictionary_set_value(message, kBeginDeadline, NULL);
+    close(pair[0]);
+    close(pair[1]);
     for (uint32_t next = LS_OPERATION_RENEW; valid && next <= LS_OPERATION_RECONNECT; next++) {
         xpc_dictionary_set_uint64(message, kOperation, next);
         if (next == LS_OPERATION_RESTORE) {
@@ -407,6 +462,31 @@ bool ls_xpc_request_power_policy_harness(void) {
         valid = valid && ls_decode_request(message, &operation, request_id, session_id, &policy) && policy == 0;
     }
     xpc_release(message);
+    return valid;
+}
+
+bool ls_xpc_begin_lifetime_harness(void) {
+    int pair[2];
+    if (pipe(pair) != 0) return false;
+    xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
+    if (!message) { close(pair[0]); close(pair[1]); return false; }
+    struct ls_reply_writer writer = { .begin_reader = -1 };
+    const uint64_t now = 100;
+    const uint64_t limit = LS_BEGIN_MAX_SECONDS * (uint64_t)NSEC_PER_SEC;
+    xpc_dictionary_set_uint64(message, kBeginDeadline, now + limit);
+    xpc_dictionary_set_fd(message, kBeginReader, pair[1]);
+    bool valid = !ls_attach_begin_window(message, &writer);
+    xpc_dictionary_set_fd(message, kBeginReader, pair[0]);
+    close(pair[0]);
+    valid = valid && ls_attach_begin_window(message, &writer);
+    xpc_release(message);
+    valid = valid && ls_begin_permitted_at(&writer, now)
+        && !ls_begin_permitted_at(&writer, now - 1)
+        && !ls_begin_permitted_at(&writer, now + limit)
+        && !ls_begin_permitted_at(&writer, now + limit + 1);
+    close(pair[1]);
+    valid = valid && !ls_begin_permitted_at(&writer, now);
+    if (writer.begin_reader >= 0) close(writer.begin_reader);
     return valid;
 }
 
@@ -510,8 +590,14 @@ int ls_xpc_server_run(const char *mach_service, const ls_identity_policy_t *poli
                 xpc_connection_cancel(peer);
                 return;
             }
-            struct ls_reply_writer writer = {0};
+            struct ls_reply_writer writer = { .begin_reader = -1 };
+            if (operation == LS_OPERATION_BEGIN && !ls_attach_begin_window(message, &writer)) {
+                pc->server->event(pc->server->swift_context, pc->identifier, true);
+                xpc_connection_cancel(peer);
+                return;
+            }
             pc->server->handler(pc->server->swift_context, pc->identifier, &peer_identity, operation, request_id, session_id, begin_power_policy, &writer);
+            if (writer.begin_reader >= 0) close(writer.begin_reader);
             if (!writer.set) {
                 pc->server->event(pc->server->swift_context, pc->identifier, true);
                 xpc_connection_cancel(peer);
@@ -652,10 +738,13 @@ void ls_xpc_client_release(ls_xpc_client_t *client) {
 }
 
 int ls_xpc_client_send(ls_xpc_client_t *client, uint32_t operation, const char *request_id,
-                       const char *session_id, uint64_t begin_power_policy, double timeout, ls_xpc_reply_t **output) {
+                       const char *session_id, uint64_t begin_power_policy, int begin_reader,
+                       double timeout, ls_xpc_reply_t **output) {
     if (!client || !request_id || !session_id || !output || !isfinite(timeout) || timeout <= 0 || timeout > 10 ||
         operation < LS_OPERATION_BEGIN || operation > LS_OPERATION_RECONNECT) return LS_XPC_STATUS_INVALID_ARGUMENT;
-    if (operation == LS_OPERATION_BEGIN ? (begin_power_policy < 1 || begin_power_policy > 3) : begin_power_policy != 0)
+    if (operation == LS_OPERATION_BEGIN
+            ? (begin_power_policy < 1 || begin_power_policy > 3 || begin_reader < 0 || timeout > LS_BEGIN_MAX_SECONDS)
+            : (begin_power_policy != 0 || begin_reader != -1))
         return LS_XPC_STATUS_INVALID_ARGUMENT;
     *output = NULL;
     const int64_t timeout_ns = (int64_t)(timeout * (double)NSEC_PER_SEC);
@@ -691,7 +780,17 @@ int ls_xpc_client_send(ls_xpc_client_t *client, uint32_t operation, const char *
     xpc_dictionary_set_uint64(message, kOperation, operation);
     xpc_dictionary_set_uuid(message, kRequestID, request_uuid);
     xpc_dictionary_set_uuid(message, kSessionID, session_uuid);
-    if (operation == LS_OPERATION_BEGIN) xpc_dictionary_set_uint64(message, kPowerPolicy, begin_power_policy);
+    if (operation == LS_OPERATION_BEGIN) {
+        xpc_dictionary_set_uint64(message, kPowerPolicy, begin_power_policy);
+        xpc_dictionary_set_fd(message, kBeginReader, begin_reader);
+        xpc_dictionary_set_uint64(message, kBeginDeadline, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + (uint64_t)timeout_ns);
+        if (!xpc_dictionary_get_value(message, kBeginReader)) {
+            xpc_release(message);
+            ls_xpc_request_release(request_context);
+            dispatch_semaphore_signal(client->serialization);
+            return LS_XPC_STATUS_ALLOCATION_FAILURE;
+        }
+    }
     xpc_connection_send_message_with_reply(client->connection, message, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(xpc_object_t reply) {
         int expected = LS_REQUEST_PENDING;
         if (atomic_load_explicit(&request_context->state, memory_order_acquire) == LS_REQUEST_PENDING) {

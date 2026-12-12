@@ -29,6 +29,52 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
     }
 
     @MainActor
+    func testPanelOpenSupersedesHiddenRenewalAndRechecksInventory() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let reads = SwitchFixtureBox(0)
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let controller = PowerController(
+            bootstrap: false,
+            snapshotProvider: { owned in
+                reads.mutate { $0 += 1 }
+                return state.read { $0.snapshot(owned: owned) }
+            },
+            activePresentationProvider: { owned in
+                let old = state.read { $0.snapshot(owned: owned) }
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5)
+                return old
+            },
+            sideEffects: effects(state),
+            safeRollbackWaiter: { state.read { $0.snapshot(owned: nil) } },
+            announcementHandler: { _ in }
+        )
+        controller.setKeepAwakeEnabled(true)
+        let id = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        XCTAssertTrue(controller.snapshot.sessionActive)
+        let baseline = reads.read { $0 }
+        controller.simulateHeartbeatAcknowledgeForTesting(sessionID: id, epoch: controller.sessionEpochForTesting)
+        assertTrue(await Task.detached { heldStartWasEntered(entered) }.value)
+        XCTAssertFalse(controller.isChecking)
+        XCTAssertEqual(reads.read { $0 }, baseline)
+        state.mutate { $0.projectedStatus = .init(state: "active", reason: "newer", sessionID: id, updatedAt: Date()) }
+        controller.setControlPanelVisible(true)
+        defer { controller.setControlPanelVisible(false) }
+        XCTAssertTrue(controller.isChecking)
+        release.signal()
+        assertTrue(await settles(controller))
+        XCTAssertEqual(controller.snapshot.helperStatus?.reason, "newer")
+        XCTAssertEqual(reads.read { $0 }, baseline + 1)
+        controller.simulateHeartbeatAcknowledgeForTesting(sessionID: id, epoch: controller.sessionEpochForTesting)
+        assertTrue(await settles(controller))
+        XCTAssertEqual(reads.read { $0 }, baseline + 2)
+        controller.setKeepAwakeEnabled(false)
+        assertTrue(await settles(controller))
+    }
+
+    @MainActor
     func testBatteryDefaultsOffAndAnExcludedSourceWaitsWithoutCreatingAuthority() async {
         let state = SwitchFixtureBox(SwitchFixtureState(source: .battery(percent: 70)))
         let controller = makeController(state)
@@ -111,6 +157,110 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
     }
 
     @MainActor
+    func testHelperFirstSourceTerminationPausesAndResumesInBothDirections() async throws {
+        let battery = PowerSource.battery(percent: 80)
+        let changes: [(selected: PowerSource, excluded: PowerSource, policy: SessionPowerPolicy, reason: String)] = [
+            (.ac, battery, .pluggedInOnly, "ac-disconnect"),
+            (battery, .ac, .batteryOnly, "power-source-excluded"),
+        ]
+        for change in changes {
+            let state = SwitchFixtureBox(SwitchFixtureState(
+                source: change.selected,
+                preferences: PowerPreferences(keepAwakeEnabled: false, allowBatteryKeepAwake: change.policy.onBattery,
+                                              allowPluggedInKeepAwake: change.policy.pluggedIn)
+            ))
+            let controller = makeController(state)
+            controller.refresh()
+            assertTrue(await settles(controller))
+            controller.setKeepAwakeEnabled(true)
+            let first = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+            state.mutate {
+                $0.source = change.excluded
+                $0.restore(first)
+                $0.projectedStatus = .init(state: "terminal", reason: change.reason, sessionID: first, updatedAt: Date())
+            }
+            controller.simulateHeartbeatEndForTesting(sessionID: first, epoch: controller.sessionEpochForTesting,
+                                                     reason: "helper-terminal-\(change.reason)")
+            assertTrue(await settles(controller))
+            XCTAssertTrue(controller.isKeepAwakeOn, change.reason)
+            XCTAssertEqual(controller.displayedStatus.title, "Paused", change.reason)
+            XCTAssertNil(controller.activeSessionIDForTesting)
+            XCTAssertNil(controller.cleanupOwnerSessionIDForTesting)
+            XCTAssertEqual(state.read { $0.policies }, [change.policy])
+
+            state.mutate {
+                $0.source = change.selected
+                $0.projectedStatus = nil
+            }
+            controller.refresh()
+            let resumed = try await acknowledgeIssuedSession(controller, state: state, count: 2)
+            XCTAssertNotEqual(resumed, first)
+            XCTAssertEqual(controller.displayedStatus.title, "Awake")
+            XCTAssertEqual(state.read { $0.policies }, [change.policy, change.policy])
+            controller.setKeepAwakeEnabled(false)
+            assertTrue(await settles(controller))
+        }
+    }
+
+    @MainActor
+    func testHelperFirstPowerReturnWaitsForRollbackAndHonorsOff() async throws {
+        for cancel in [false, true] {
+            let state = SwitchFixtureBox(SwitchFixtureState())
+            let waiterEntered = DispatchSemaphore(value: 0)
+            let releaseWaiter = DispatchSemaphore(value: 0)
+            let waitForFirstRollback = SwitchFixtureBox(true)
+            defer { releaseWaiter.signal() }
+            let controller = makeController(state, beforeSafeRollback: {
+                if waitForFirstRollback.read({ $0 }) {
+                    waiterEntered.signal()
+                    _ = releaseWaiter.wait(timeout: .now() + 5)
+                    state.mutate { $0.events.append("rollback-read") }
+                }
+            })
+            controller.setKeepAwakeEnabled(true)
+            let first = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+            state.mutate {
+                $0.source = .battery(percent: 80)
+                $0.restore(first)
+                $0.acSleep = 0
+            }
+            controller.simulateHeartbeatEndForTesting(sessionID: first, epoch: controller.sessionEpochForTesting,
+                                                     reason: "helper-terminal-ac-disconnect")
+            let readIsHeld = await Task.detached { heldStartWasEntered(waiterEntered) }.value
+            XCTAssertTrue(readIsHeld)
+            state.mutate { $0.source = .ac }
+            controller.refresh()
+            assertTrue(await eventually { !controller.isChecking })
+            XCTAssertEqual(controller.operationPhase, .endingRestoring)
+            XCTAssertEqual(controller.cleanupOwnerSessionIDForTesting, first)
+            XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly])
+            if cancel { controller.setKeepAwakeEnabled(false) }
+            state.mutate { $0.acSleep = 5 }
+            waitForFirstRollback.mutate { $0 = false }
+            releaseWaiter.signal()
+
+            if cancel {
+                assertTrue(await settles(controller))
+                controller.refresh()
+                assertTrue(await settles(controller))
+                XCTAssertFalse(controller.isKeepAwakeOn)
+                XCTAssertNil(controller.activeSessionIDForTesting)
+                XCTAssertNil(controller.cleanupOwnerSessionIDForTesting)
+                XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly])
+            } else {
+                let resumed = try await acknowledgeIssuedSession(controller, state: state, count: 2)
+                XCTAssertNotEqual(resumed, first)
+                let events = state.read { $0.events }
+                XCTAssertLessThan(try XCTUnwrap(events.firstIndex(of: "rollback-read")),
+                                  try XCTUnwrap(events.lastIndex(of: "begin")))
+                XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly, .pluggedInOnly])
+                controller.setKeepAwakeEnabled(false)
+                assertTrue(await settles(controller))
+            }
+        }
+    }
+
+    @MainActor
     func testChangingSourcesWhileOnEndsOldPolicyBeforeSavingAndStartingNewGeneration() async throws {
         let state = SwitchFixtureBox(SwitchFixtureState())
         let terminalEntered = DispatchSemaphore(value: 0)
@@ -165,26 +315,27 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
 
     @MainActor
     func testUnknownSourceAndFaultEndCannotRearmOnLaterGoodPower() async throws {
-        for reason in ["power-source-unknown", "renew-failed"] {
+        for reason in [
+            "power-source-unknown", "renew-failed", "helper-terminal-expired", "helper-terminal-reconnect-expired",
+            "helper-terminal-drift", "helper-terminal-ac-disconnect-rollback-unverified",
+        ] {
             let state = SwitchFixtureBox(SwitchFixtureState())
             let controller = makeController(state)
             controller.setKeepAwakeEnabled(true)
-            assertTrue(await issued(controller))
-            try await acknowledge(controller)
-            let sessionID = try XCTUnwrap(controller.activeSessionIDForTesting)
+            let sessionID = try await acknowledgeIssuedSession(controller, state: state, count: 1)
             state.mutate {
                 $0.restore(sessionID)
-                if reason == "power-source-unknown" { $0.source = .unknown("fixture") }
+                $0.source = reason == "power-source-unknown" ? .unknown("fixture") : .battery(percent: 80)
             }
             controller.simulateHeartbeatEndForTesting(sessionID: sessionID,
                                                      epoch: controller.sessionEpochForTesting, reason: reason)
             assertTrue(await settles(controller))
-            XCTAssertFalse(controller.isKeepAwakeOn)
+            XCTAssertFalse(controller.isKeepAwakeOn, reason)
             state.mutate { $0.source = .ac }
             controller.refresh()
             assertTrue(await settles(controller))
-            XCTAssertEqual(state.read { $0.policies.count }, 1)
-            XCTAssertFalse(controller.isKeepAwakeOn)
+            XCTAssertEqual(state.read { $0.policies.count }, 1, reason)
+            XCTAssertFalse(controller.isKeepAwakeOn, reason)
         }
     }
 
@@ -650,7 +801,7 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
         assertTrue(await settles(controller))
     }
 
-    func testPolicySeamsRespectTheProductionMutationGuardInXCTest() throws {
+    func testPolicySeamsRespectTheProductionMutationGuardInXCTest() async throws {
         let effects = PowerControllerSideEffects.production()
         let writer = try XCTUnwrap(effects.writePowerPreferences)
         let issue = try XCTUnwrap(effects.issueLeaseWithPolicy)
@@ -658,8 +809,11 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
         XCTAssertThrowsError(try writer(.disabled)) {
             XCTAssertEqual($0 as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
         }
-        XCTAssertThrowsError(try issue(UUID(), .all)) {
-            XCTAssertEqual($0 as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
+        do {
+            _ = try await issue(UUID(), .all)
+            XCTFail("XCTest must never issue a production lease")
+        } catch {
+            XCTAssertEqual(error as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
         }
         XCTAssertNil(heartbeat(UUID(), .all, { _ in }, { _, _ in }, { true }))
     }
@@ -698,11 +852,15 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
     @MainActor
     private func makeController(
         _ state: SwitchFixtureBox<SwitchFixtureState>,
-        beforeTerminal: @escaping @Sendable () -> Void = {}
+        beforeTerminal: @escaping @Sendable () -> Void = {},
+        beforeSafeRollback: @escaping @Sendable () -> Void = {}
     ) -> PowerController {
         PowerController(bootstrap: false, snapshotProvider: { owned in state.read { $0.snapshot(owned: owned) } },
                         sideEffects: effects(state, beforeTerminal: beforeTerminal),
-                        safeRollbackWaiter: { state.read { $0.snapshot(owned: nil) } },
+                        safeRollbackWaiter: {
+                            beforeSafeRollback()
+                            return state.read { $0.snapshot(owned: nil) }
+                        },
                         restoreVerificationWaiter: { state.read { $0.snapshot(owned: nil) } },
                         announcementHandler: { _ in })
     }
@@ -807,8 +965,20 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
     }
 
     @MainActor
+    private func acknowledgeIssuedSession(
+        _ controller: PowerController, state: SwitchFixtureBox<SwitchFixtureState>, count: Int
+    ) async throws -> UUID {
+        assertTrue(await eventually {
+            controller.activeSessionIDForTesting != nil && state.read { $0.heartbeatPolicies.count == count }
+        })
+        let sessionID = try XCTUnwrap(controller.activeSessionIDForTesting)
+        try await acknowledge(controller)
+        return sessionID
+    }
+
+    @MainActor
     private func issued(_ controller: PowerController) async -> Bool {
-        await eventually { controller.activeSessionIDForTesting != nil }
+        await eventually { controller.activeSessionIDForTesting != nil && !controller.startWorkPendingForTesting }
     }
 
     @MainActor

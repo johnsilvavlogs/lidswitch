@@ -945,7 +945,7 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertTrue(controller.contains("freshSnapshot.acIdleSleepMinutes.map { $0 >= 0 } == true"))
         XCTAssertTrue(controller.contains("freshSnapshot.batteryIdleSleepMinutes.map { $0 >= 0 } == true"))
         XCTAssertTrue(controller.contains("reply.sessionID == sessionID"))
-        XCTAssertTrue(controller.contains("no power rollback was claimed"))
+        XCTAssertTrue(controller.contains("No change to your sleep settings was confirmed"))
     }
     func testSystemPowerSystemReadsLiveOverrideAndNativePowerPreferencesWithoutPMSet() {
         let values: [String: Any] = [
@@ -953,7 +953,7 @@ final class SessionSafetyTests: XCTestCase {
         ]
         let power = SystemPowerSystem(
             liveSleepDisabledValue: { NSNumber(value: true) },
-            preferenceValue: { values[$0] }
+            preferenceValues: { keys in values.filter { keys.contains($0.key) } }
         )
 
         XCTAssertEqual(power.sleepDisabled(), true)
@@ -966,11 +966,32 @@ final class SessionSafetyTests: XCTestCase {
         ]
         let power = SystemPowerSystem(
             liveSleepDisabledValue: { NSNumber(value: 2) },
-            preferenceValue: { values[$0] }
+            preferenceValues: { keys in values.filter { keys.contains($0.key) } }
         )
 
         XCTAssertNil(power.sleepDisabled())
         XCTAssertNil(power.acSleepMinutes())
+    }
+
+    func testHelperTimerPairUsesOnePreferencesReadAndKeepsIndependentValidity() {
+        var reads: [[String]] = []
+        let power = SystemPowerSystem(preferenceValues: { keys in
+            reads.append(keys)
+            return [
+                "AC Power": ["System Sleep Timer": NSNumber(value: 0)],
+                "Battery Power": ["System Sleep Timer": NSNumber(value: true)],
+            ]
+        })
+        let timers = power.sleepTimers()
+        XCTAssertEqual(timers.ac, 0)
+        XCTAssertNil(timers.battery)
+        XCTAssertEqual(reads, [["AC Power", "Battery Power"]])
+
+        XCTAssertEqual(power.acSleepMinutes(), 0)
+        XCTAssertEqual(reads.last, ["AC Power"])
+        let unreadable = SystemPowerSystem(preferenceValues: { _ in nil }).sleepTimers()
+        XCTAssertNil(unreadable.ac)
+        XCTAssertNil(unreadable.battery)
     }
 
     func testRecurringRuntimeProvidersUseNativeReadsAndReservePMSetForMutations() throws {
@@ -1411,6 +1432,25 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertEqual(freshResult.value?.accepted, true)
         XCTAssertNil(freshResult.value?.rejection)
         XCTAssertTrue(freshResult.value?.inventory.state.isValid == true)
+    }
+
+    func testHiddenActiveRenewalNeverExtendsInventoryOrMasksDrift() throws {
+        let fixture = try InspectionFixture()
+        XCTAssertNil(fixture.engine.activePresentationInventory())
+        let inventory = fixture.engine.inspect(policy: .reuseIfFresh)
+        XCTAssertTrue(inventory.state.isValid)
+        fixture.advance(59)
+        XCTAssertEqual(fixture.engine.activePresentationInventory()?.checkedAt, inventory.checkedAt)
+        fixture.advance(1)
+        XCTAssertTrue(try XCTUnwrap(fixture.engine.activePresentationInventory()).state.isPending)
+        XCTAssertEqual(fixture.clock.value.validationCalls, 1)
+        XCTAssertTrue(fixture.engine.inspect(policy: .reuseIfFresh).state.isValid)
+        XCTAssertEqual(fixture.clock.value.validationCalls, 2)
+        try fixture.mutateStaticArtifact()
+        XCTAssertNil(fixture.engine.activePresentationInventory())
+        XCTAssertTrue(fixture.engine.inspect(policy: .reuseIfFresh).state.isValid)
+        fixture.engine.invalidate()
+        XCTAssertNil(fixture.engine.activePresentationInventory())
     }
 
     func testExpiredInventoryCurrentFailsClosedBeforeAsyncRefreshStarts() throws {
@@ -4128,28 +4168,44 @@ final class SessionSafetyTests: XCTestCase {
 
     func testNativeHelperRecoversOwnedSleepDisabledDriftWithSameSessionWithinDeadline() throws {
         let power = FakePowerSystem(source: .ac, sleepDisabled: false, acSleep: 5)
-        let harness = try makeRuntimeHarness(lifetime: 5, power: power, reconciliationInterval: 0.2)
-        let recoveredStatus = LockedBox<String?>(nil)
-        Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in power.forceSleepDisabled(false) }
-        Timer.scheduledTimer(withTimeInterval: 0.23, repeats: false) { _ in
-            recoveredStatus.value = try? String(contentsOfFile: harness.configuration.statusPath, encoding: .utf8)
-        }
-        Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { _ in power.setSource(.battery) }
+        var droppedAt: TimeInterval?
+        var recoveredStatus: HelperStatusTombstone?
+        // Start the clock at the actual loss, after activation and its fsync.
+        // Read the committed status before the next tick can replace it.
+        let harness = try makeRuntimeHarness(
+            lifetime: 5, power: power, reconciliationInterval: 0.2,
+            statusPublished: { status in
+                if status.reason == "verified", droppedAt == nil {
+                    droppedAt = MonotonicClock.seconds()
+                    power.forceSleepDisabled(false)
+                } else if status.reason == "override-recovered", let start = droppedAt {
+                    XCTAssertLessThan(MonotonicClock.seconds() - start, 0.3)
+                    XCTAssertEqual(power.currentSleepDisabled, true)
+                    recoveredStatus = status
+                    power.setSource(.battery)
+                }
+            }
+        )
 
         XCTAssertEqual(harness.runtime.run(), 0)
-        let recovered = try XCTUnwrap(recoveredStatus.value)
+        let recovered = try XCTUnwrap(recoveredStatus)
         XCTAssertEqual(power.enableSleepOverrideCalls, 2)
-        XCTAssertTrue(recovered.contains("state=active"))
-        XCTAssertTrue(recovered.contains("reason=override-recovered"))
-        XCTAssertTrue(recovered.contains("session=\(harness.lease.sessionID.uuidString.lowercased())"))
+        XCTAssertEqual(recovered.state, "active")
+        XCTAssertEqual(recovered.reason, "override-recovered")
+        XCTAssertEqual(recovered.sessionID, harness.lease.sessionID)
         XCTAssertEqual(power.currentSleepDisabled, false)
     }
 
     func testNativeHelperSecondOwnedSleepDisabledDriftTerminalizesWithoutRearm() throws {
         let power = FakePowerSystem(source: .ac, sleepDisabled: false, acSleep: 5)
-        let harness = try makeRuntimeHarness(lifetime: 5, power: power, reconciliationInterval: 0.2)
-        Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in power.forceSleepDisabled(false) }
-        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { _ in power.forceSleepDisabled(false) }
+        let harness = try makeRuntimeHarness(
+            lifetime: 5, power: power, reconciliationInterval: 0.2,
+            statusPublished: { status in
+                if status.reason == "verified" || status.reason == "override-recovered" {
+                    power.forceSleepDisabled(false)
+                }
+            }
+        )
 
         XCTAssertEqual(harness.runtime.run(), 0)
         let status = try String(contentsOfFile: harness.configuration.statusPath, encoding: .utf8)
@@ -4206,7 +4262,13 @@ final class SessionSafetyTests: XCTestCase {
 
     func testFreshGenerationIgnoresSpentBudgetForDifferentSessionAndCanRecover() throws {
         let power = FakePowerSystem(source: .ac, sleepDisabled: false, acSleep: 5)
-        let harness = try makeRuntimeHarness(lifetime: 5, power: power, reconciliationInterval: 0.2)
+        let harness = try makeRuntimeHarness(
+            lifetime: 5, power: power, reconciliationInterval: 0.2,
+            statusPublished: { status in
+                if status.reason == "verified" { power.forceSleepDisabled(false) }
+                if status.reason == "override-recovered" { power.setSource(.battery) }
+            }
+        )
         XCTAssertTrue(publishFixtureRecoveryBudget(.init(sessionID: UUID(), phase: .spent), supportDirectory: harness.configuration.supportDirectory))
         HelperStatusFixture.write(
             state: "active",
@@ -4214,11 +4276,10 @@ final class SessionSafetyTests: XCTestCase {
             sessionID: UUID(),
             path: harness.configuration.statusPath
         )
-        Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in power.forceSleepDisabled(false) }
-        Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { _ in power.setSource(.battery) }
 
         XCTAssertEqual(harness.runtime.run(), 0)
         XCTAssertEqual(power.enableSleepOverrideCalls, 2)
+        XCTAssertEqual(power.powerSource(), .battery)
     }
 
     func testNativeHelperACSleepDriftTerminalizesWithoutOverwritingExternalValue() throws {
@@ -4934,6 +4995,7 @@ final class SessionSafetyTests: XCTestCase {
         power: FakePowerSystem = FakePowerSystem(source: .ac, sleepDisabled: false, acSleep: 5),
         preapplyState: Bool = false,
         reconciliationInterval: TimeInterval = 2,
+        statusPublished: ((HelperStatusTombstone) -> Void)? = nil,
         terminalGenerationAllows: @escaping (UUID, String) -> Bool = { sessionID, path in
             TerminalGenerationStore.allowsActivation(sessionID: sessionID, path: path)
         },
@@ -4986,11 +5048,18 @@ final class SessionSafetyTests: XCTestCase {
                 sessionID: sessionID,
                 deadlineNanoseconds: now &+ 60_000_000_000
             ) else { return false }
-            return HelperStatusStore.write(
+            let written = HelperStatusStore.write(
                 task: task,
                 heldDirectoryDescriptor: heldRootSupport.descriptor,
                 expectations: statusExpectations
             )
+            if written, let statusPublished, let committed = HelperStatusStore.read(
+                heldDirectoryDescriptor: heldRootSupport.descriptor,
+                expectations: statusExpectations
+            ) {
+                statusPublished(committed)
+            }
+            return written
         }
         let statusProjectionRead: (String) -> HelperStatusTombstone? = { _ in
             HelperStatusStore.read(
