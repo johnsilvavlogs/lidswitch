@@ -8,9 +8,17 @@ Local user-owned state is limited to the disabled migration preference, an inert
 
 The helper reads local power state through IOKit and macOS's local power-preference domain. It uses `pmset` only for privileged setting mutations and does not contact a network service.
 
-## Battery
+## Power sources and recovery
 
-Version `0.2.16` has no battery keep-awake mode. Unplugging ends the session and restoring power does not restart it.
+LidSwitch remembers which power sources you selected. Battery protection is
+off by default. Starting a session is a separate choice each time you open
+the app.
+
+The helper saves the original idle timer for each selected source in its
+private recovery record. If a newer timer is kept, the public status reason
+can identify the affected source or both sources. It does not include the old
+or new number of minutes. The app can read the current timers locally to
+check the result.
 
 ## Website and GitHub
 

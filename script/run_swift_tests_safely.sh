@@ -81,6 +81,7 @@ xctest_started=false
 # larger than the supervisor's fixed per-file output limit.
 if swift_sandbox_run test-build build test-build \
   --build-system native \
+  --jobs 2 \
   --build-tests \
   -debug-info-format none \
   --enable-xctest \

@@ -4283,7 +4283,9 @@ final class SessionSafetyTests: XCTestCase {
     func testFreshGenerationIgnoresSpentBudgetForDifferentSessionAndCanRecover() throws {
         let power = FakePowerSystem(source: .ac, sleepDisabled: false, acSleep: 5)
         let harness = try makeRuntimeHarness(
-            lifetime: 5, power: power, reconciliationInterval: 0.2,
+            // This test ends on the source change below. Allow the normal
+            // session lifetime for provisioning and publishing the fixture.
+            lifetime: ActivationLease.maximumLifetime, power: power, reconciliationInterval: 0.2,
             statusPublished: { status in
                 if status.reason == "verified" { power.forceSleepDisabled(false) }
                 if status.reason == "override-recovered" { power.setSource(.battery) }

@@ -904,9 +904,11 @@ public enum ContainedProcessRunner {
     public static func run(
         _ command: ContainedProcessCommand,
         timeout: TimeInterval = 2,
-        maximumOutputBytes: Int = 16 * 1_024
+        maximumOutputBytes: Int = 16 * 1_024,
+        preconditionStillHolds: () -> Bool = { true }
     ) -> ContainedProcessResult {
-        runSpawned(command, timeout: timeout, maximumOutputBytes: maximumOutputBytes)
+        runSpawned(command, timeout: timeout, maximumOutputBytes: maximumOutputBytes,
+                   preconditionStillHolds: preconditionStillHolds)
     }
 
     /// Pure deterministic containment decision seam. Production supplies the
@@ -1035,7 +1037,8 @@ public enum ContainedProcessRunner {
     private static func runSpawned(
         _ command: ContainedProcessCommand,
         timeout: TimeInterval,
-        maximumOutputBytes: Int
+        maximumOutputBytes: Int,
+        preconditionStillHolds: () -> Bool
     ) -> ContainedProcessResult {
         guard command.isValid,
               timeout.isFinite, timeout > 0, timeout <= 30, maximumOutputBytes > 0 else {
@@ -1062,7 +1065,12 @@ public enum ContainedProcessRunner {
         // transaction's after-unlock list, so cleanup cannot serialize behind
         // this synchronous process loop.
         let scheduled = sink.accepted()
-        let resume = scheduled ? resumeSuspended(spawned.child, permitted: sink.beforeResume) : .withdrawn
+        // A system preference can change while the child is being prepared
+        // and its receipt is made durable. Always check the owning transaction
+        // last, including on EINTR, after any additional native reads.
+        let resume = scheduled ? resumeSuspended(spawned.child, permitted: {
+            preconditionStillHolds() && sink.beforeResume()
+        }) : .withdrawn
         switch resume {
         case .withdrawn:
             let (result, reaped) = discardSuspended(

@@ -98,12 +98,16 @@ struct SystemPowerSystem: HelperPowerSystem {
 
     func setACSleepMinutes(_ minutes: Int) throws {
         try requireValidMinutes(minutes)
-        try requireSuccess(ContainedProcessRunner.run(.pmsetACSleep(minutes)))
+        try requireSuccess(ContainedProcessRunner.run(.pmsetACSleep(minutes)) {
+            minutes == 0 || (sleepDisabled() == false && acSleepMinutes() == 0)
+        })
     }
 
     func setBatterySleepMinutes(_ minutes: Int) throws {
         try requireValidMinutes(minutes)
-        try requireSuccess(ContainedProcessRunner.run(.pmsetBatterySleep(minutes)))
+        try requireSuccess(ContainedProcessRunner.run(.pmsetBatterySleep(minutes)) {
+            minutes == 0 || (sleepDisabled() == false && batterySleepMinutes() == 0)
+        })
     }
 
     private func requireSuccess(_ result: ContainedProcessResult) throws {

@@ -138,15 +138,22 @@ final class RecoveryCoordinator {
         activeSession: UUID? = nil,
         matchingActiveState: (AppliedState) -> Bool = { _ in true }
     ) -> RecoveryAssessment? {
-        guard case let .valid(proof) = store.proofRecord(),
-              proof == .containmentExtinguished || (proof.kind == .terminal && proof.sessionID == activeSession)
+        guard case let .valid(proof) = store.proofRecord() else { return nil }
+        // A late native sample may settle the last command. Only the live
+        // owner may verify this way. No lost reply ever authorizes a setter.
+        let verifyLateResult = activeSession != nil && proof.kind == .recoveryRequired
+            && (proof.reason == "owned-restore-indeterminate" || proof.reason == "restore-postcondition-unknown")
+        guard verifyLateResult || proof == .containmentExtinguished
+                || (proof.kind == .terminal && proof.sessionID == activeSession)
         else { return nil }
         let applied = store.appliedRecord()
         // The sessionless, no-applied case uses the existing detached idle
         // assessment, including its empty-ledger requirement.
         if applied == .missing, activeSession == nil { return nil }
 
-        let unverified: RecoveryAssessment = .recoveryRequired(RecoveryProof.containmentExtinguished.reason)
+        let unverified: RecoveryAssessment = .recoveryRequired(
+            verifyLateResult ? proof.reason : RecoveryProof.containmentExtinguished.reason
+        )
         let state: AppliedState
         switch applied {
         case let .privateAuthority(current): state = current
@@ -156,7 +163,8 @@ final class RecoveryCoordinator {
         default: return unverified
         }
 
-        guard store.containmentReceiptRecord() == .absent,
+        guard !verifyLateResult || state.payloadShape == .schemaFifteen,
+              store.containmentReceiptRecord() == .absent,
               store.journalRecord() == .absent,
               state.isReconnectable,
               let owner = state.owner,
@@ -178,8 +186,7 @@ final class RecoveryCoordinator {
               store.recoveryBudgetRecord() != .invalid,
               let snapshot = strictSnapshot(),
               !snapshot.sleepDisabled,
-              (state.originalACSleep == nil || snapshot.acSleepMinutes == state.originalACSleep),
-              (state.originalBatterySleep == nil || snapshot.batterySleepMinutes == state.originalBatterySleep),
+              snapshot.matches(state, reason: proof.kind == .terminal ? proof.reason : nil),
               // Under the same exclusive writer lock, a crash may have left
               // unpublished claims. They cannot prove extinction. Require the
               // independent proof and validate the whole inventory first.
@@ -199,7 +206,8 @@ final class RecoveryCoordinator {
         intent: RecoveryIntent,
         allowReconnect: Bool,
         terminalReason: String? = nil,
-        permitRecoveryRequiredRetry: Bool = false
+        permitRecoveryRequiredRetry: Bool = false,
+        confirmedActivation: ConfirmedActivation? = nil
     ) -> RecoveryAssessment {
         guard !(permitRecoveryRequiredRetry && allowReconnect) else {
             return .recoveryRequired("invalid-recovery-retry-mode")
@@ -212,6 +220,7 @@ final class RecoveryCoordinator {
                 allowReconnect: allowReconnect,
                 terminalReason: terminalReason,
                 permitRecoveryRequiredRetry: permitRecoveryRequiredRetry,
+                confirmedActivation: confirmedActivation,
                 execution: .currentHelperTransaction
             )
         }
@@ -242,6 +251,7 @@ final class RecoveryCoordinator {
         allowReconnect: Bool,
         terminalReason: String?,
         permitRecoveryRequiredRetry: Bool = false,
+        confirmedActivation: ConfirmedActivation? = nil,
         execution: RecoveryExecution
     ) -> RecoveryAssessment {
         switch store.containmentReceiptRecord() {
@@ -520,10 +530,31 @@ final class RecoveryCoordinator {
                       terminalEntries: terminalEntries
                   )
             else { return required(store, transaction, "active-proof-conflict") }
+            // A schema-4 generation already in the terminal ledger may have
+            // attempted ANY setter. An explicit retry can confirm completion,
+            // never reacquire a zero that another writer may now own.
+            if state.payloadShape == .schemaFifteen, terminalEntries.last == state.sessionID {
+                guard retryingRequired, let current = strictSnapshot(), !current.sleepDisabled,
+                      current.matches(state, reason: nil)
+                else { return required(store, transaction, "restore-postcondition-unknown") }
+                return finishTerminalRollback(state, store, transaction,
+                                              reason: terminalReason ?? "\(intent.rawValue)-recovery")
+            }
+            if let confirmedActivation {
+                guard execution == .currentHelperTransaction,
+                      state == confirmedActivation.state, state.payloadShape == .schemaFifteen,
+                      state.isReconnectable, state.changedSleepDisabled,
+                      state.owner?.euid == configuration.expectedOwnerUID,
+                      state.owner?.bootID == bootIdentity()
+                else { return required(store, transaction, "active-proof-conflict") }
+            }
+            let budgetSettled = recoveryBudgetAllowsReconnect(
+                state, reservationEntries: reservationEntries, store: store
+            )
             if allowReconnect,
                intent == .startup,
                !terminalEntries.contains(state.sessionID),
-               recoveryBudgetAllowsReconnect(state, reservationEntries: reservationEntries, store: store),
+               budgetSettled,
                state.isReconnectable,
                state.owner?.bootID == bootIdentity(),
                strictOwnedSnapshot(state.powerPolicy) {
@@ -536,7 +567,9 @@ final class RecoveryCoordinator {
                 state,
                 store,
                 transaction,
-                reason: terminalReason ?? "\(intent.rawValue)-recovery"
+                reason: terminalReason ?? "\(intent.rawValue)-recovery",
+                confirmedActivation: confirmedActivation,
+                budgetSettled: budgetSettled
             )
         }
     }
@@ -957,11 +990,33 @@ final class RecoveryCoordinator {
         }
     }
 
+    /// BEGIN has a durable intent but no verified activation. A changed
+    /// precondition can belong to a second writer, including a new zero.
+    /// Fence this generation before returning, without any rollback setter.
+    func fenceCompetingActivation(
+        _ state: AppliedState, store: RecoveryAuthorityStore,
+        transaction: VerifiedRootStateDirectory.Transaction
+    ) -> String {
+        let reason = "activation-precondition-changed"
+        guard state.payloadShape == .schemaFifteen, store.appliedRecord() == .privateAuthority(state),
+              store.containmentReceiptRecord() == .absent,
+              store.recordTerminal(state.sessionID, into: RecoveryAuthorityStore.terminalBasename,
+                                   transaction: transaction).isVerified
+        else {
+            _ = required(store, transaction, "active-proof-conflict")
+            return "active-proof-conflict"
+        }
+        _ = requiredAfterCurrentTerminal(state, store, transaction, reason)
+        return reason
+    }
+
     private func terminalizeAndRestore(
         _ state: AppliedState,
         _ store: RecoveryAuthorityStore,
         _ transaction: VerifiedRootStateDirectory.Transaction,
-        reason: String
+        reason: String,
+        confirmedActivation: ConfirmedActivation? = nil,
+        budgetSettled: Bool = true
     ) -> RecoveryAssessment {
         // Ordering is an authority invariant: terminal record first, then the
         // exact restore, a fresh postcondition, proof, applied removal, and only
@@ -970,10 +1025,14 @@ final class RecoveryCoordinator {
         // statement about changes this record owned.  In particular a legacy
         // no-op/AC-only record must not erase itself while an unrelated actor
         // still owns the global SleepDisabled override.
-        guard let before = strictSnapshot() else {
+        let sample = strictSnapshot()
+        // An earlier competing edit permanently relinquished this timer.
+        // Fence it even if the next native observation is missing. An
+        // automatic retry must never treat a later zero as ours again.
+        guard sample != nil || confirmedActivation?.observedDrift != nil else {
             return required(store, transaction, "power-precondition-unknown")
         }
-        if !state.changedSleepDisabled && before.sleepDisabled {
+        if !state.changedSleepDisabled && sample?.sleepDisabled == true {
             return required(store, transaction, "unowned-sleep-override-active")
         }
         let terminal = store.recordTerminal(
@@ -983,6 +1042,20 @@ final class RecoveryCoordinator {
         )
         guard terminal.isVerified else {
             return required(store, transaction, publicationReason("terminal-publication", terminal))
+        }
+
+        guard let before = sample else {
+            return requiredAfterCurrentTerminal(state, store, transaction, "restore-precondition-changed")
+        }
+        if let confirmedActivation {
+            // An interrupted correction might own the current override or
+            // might have yielded to an external writer. Dropping the witness
+            // here would also lose an earlier observation of a changed timer.
+            guard budgetSettled else {
+                return requiredAfterCurrentTerminal(state, store, transaction, "restore-precondition-changed")
+            }
+            return restoreConfirmedSession(confirmedActivation, before: before, store: store,
+                                           transaction: transaction, reason: reason)
         }
 
         if state.changedACSleep {
@@ -1047,6 +1120,46 @@ final class RecoveryCoordinator {
         return finishTerminalRollback(state, store, transaction, reason: reason)
     }
 
+    /// Only reached on the first terminal transition of a verified, live
+    /// generation. Startup, migration and operator retries cannot opt in.
+    private func restoreConfirmedSession(
+        _ activation: ConfirmedActivation,
+        before: Snapshot,
+        store: RecoveryAuthorityStore,
+        transaction: VerifiedRootStateDirectory.Transaction,
+        reason: String
+    ) -> RecoveryAssessment {
+        let state = activation.state
+        func unresolved(_ cause: String) -> RecoveryAssessment {
+            requiredAfterCurrentTerminal(state, store, transaction, cause)
+        }
+        guard !(activation.sawOverrideOff && before.sleepDisabled),
+              var timers = SleepTimerRestoration(activation: activation,
+                                                 ac: before.acSleepMinutes, battery: before.batterySleepMinutes)
+        else { return unresolved("restore-precondition-changed") }
+
+        var indeterminate = false
+        do {
+            if before.sleepDisabled {
+                guard let stillDisabled = power.sleepDisabled() else { return unresolved("power-precondition-unknown") }
+                if stillDisabled { try power.setSleepDisabled(false) }
+            }
+            try timers.restore(using: power)
+        } catch HelperPowerMutationError.containmentPending {
+            return unresolved("containment-pending")
+        } catch is SleepTimerRestoration.ChangedReading {
+            return unresolved("timer-change-unverified")
+        } catch {
+            // A command can throw after committing. Only a complete fresh
+            // observation can settle it. Never issue another setter here.
+            indeterminate = true
+        }
+        guard let after = strictSnapshot(), !after.sleepDisabled,
+              timers.matches(ac: after.acSleepMinutes, battery: after.batterySleepMinutes)
+        else { return unresolved(indeterminate ? "owned-restore-indeterminate" : "restore-postcondition-unknown") }
+        return finishTerminalRollback(state, store, transaction, reason: timers.preserved?.rawValue ?? reason)
+    }
+
     private func finishTerminalRollback(
         _ state: AppliedState,
         _ store: RecoveryAuthorityStore,
@@ -1108,8 +1221,7 @@ final class RecoveryCoordinator {
               terminalEntries.last == state.sessionID,
               let snapshot = strictSnapshot(),
               snapshot.sleepDisabled == false,
-              (!state.changedACSleep || snapshot.acSleepMinutes == state.originalACSleep),
-              (!state.changedBatterySleep || snapshot.batterySleepMinutes == state.originalBatterySleep)
+              snapshot.matches(state, reason: proof.reason)
         else { return required(store, transaction, "terminal-replay-proof-or-native-mismatch") }
         guard store.removeLegacyPowerEvidence(transaction) else {
             return terminalCleanupPending("legacy-evidence-removal-unverified")
@@ -1763,6 +1875,19 @@ final class RecoveryCoordinator {
         let sleepDisabled: Bool
         let acSleepMinutes: Int
         let batterySleepMinutes: Int?
+
+        func matches(_ state: AppliedState, reason: String?) -> Bool {
+            if let reason, let kept = PreservedSleepTimers(rawValue: reason) {
+                // A completed proof may precede cleanup. These fields were
+                // relinquished and are never rewritten, even on replay.
+                return state.payloadShape == .schemaFifteen && state.changedSleepDisabled
+                    && kept.matches(policy: state.powerPolicy,
+                                    originalAC: state.originalACSleep, originalBattery: state.originalBatterySleep,
+                                    ac: acSleepMinutes, battery: batterySleepMinutes)
+            }
+            return (state.originalACSleep == nil || acSleepMinutes == state.originalACSleep)
+                && (state.originalBatterySleep == nil || batterySleepMinutes == state.originalBatterySleep)
+        }
     }
 
     private func strictSnapshot() -> Snapshot? {

@@ -82,13 +82,13 @@ DEPENDENCY_FREEZE = {
     "safe_process_supervisor": ("b098e1c6b49f65ab28b33e629381c4e6bf3443358d032d3f2c13a444ceb1a291", 63684),
 }
 STATIC_DATA_FREEZE = {
-    "script/live_state_envelope.sh": ("d8c547f17cc0f638e5ba8e2c8630b8c9a5634d1b217e036aa347b8824aa24b1c", 64320),
+    "script/live_state_envelope.sh": ("fab6ca0d9483bfb2a6d350530de71933574b3e3ec0681d8290e1e6aae7965c53", 64498),
     "script/swift_sandbox_common.sh": ("30b96d1e3b7ff73173d792fd9dfff801d6974ad21a8df982ccf78c20bdb33985", 68188),
     "script/swift_test_sandbox.sb.in": ("851794f1b655898dd2618ee880c8f9e393687b5362a3a9e81f79ef99f69e23c7", 10822),
-    "script/run_swift_tests_safely.sh": ("3ed759e0bec484870885cf69f8cdee54a0cbe5e042cacc66e83ede0a0bd047a4", 7714),
-    "script/run_swift_build_safely.sh": ("e3ea1a4b22d18c9fe427c33a704f429f63a8565d712890188d48aef7a69d01bd", 9673),
+    "script/run_swift_tests_safely.sh": ("3a455943a7bad5604f7ef493f53b67d84a2329089c4fb33a70ca9c3c0998aad1", 7727),
+    "script/run_swift_build_safely.sh": ("b5313f4bb752c56873fed8081f18dc7808b64a1954310d43b80527a0a3b816af", 9701),
     "script/benchmark_baseline.sh": ("700a32f104aa0e7e849b644f0574e7dab5784173860e64f0660a0619bd6437aa", 3894),
-    "script/source_snapshot_manifest.jsonl": ("2fd1fea4a1abfb808bce2f6a3bb7ce7177f1ea14e204fc5b208d1285a8b8d58f", 3578),
+    "script/source_snapshot_manifest.jsonl": ("1397f7e99f1d30255b51fb45277a380be6b7edafe4a9ad8667c955724a8e00c4", 3578),
     # This document embeds the external self-test digest, so embedding its own
     # digest here would create a circular freeze. It is descriptor-read as data;
     # the canonical bootstrap-provided self digest and the manager's manifest
@@ -1429,6 +1429,8 @@ class SafeEnvelopeProductionFixtures(unittest.TestCase):
         profile = verified_static_text("script/swift_test_sandbox.sb.in")
         test_wrapper = verified_static_text("script/run_swift_tests_safely.sh")
         build_wrapper = verified_static_text("script/run_swift_build_safely.sh")
+        self.assertEqual(test_wrapper.count("--jobs 2 "), 1)
+        self.assertEqual(build_wrapper.count("--jobs 2 "), 2)
         self.assertIn('swift_sandbox_reject_inherited_paths', common)
         self.assertIn('swift_sandbox_capture_developer_toolchain', common)
         self.assertIn('swift_sandbox_assert_developer_toolchain', common)
