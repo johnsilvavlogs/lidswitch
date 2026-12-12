@@ -19,3 +19,11 @@ public struct SessionPowerPolicy: RawRepresentable, Equatable, Sendable {
     public static let batteryOnly = SessionPowerPolicy(rawValue: 2)!
     public static let all = SessionPowerPolicy(rawValue: 3)!
 }
+
+/// The helper accepted the exact session but did not commit a new expiry.
+/// The wire values must mean the same thing on both sides of the connection.
+public enum NoAdvanceRenewalReason: String, Sendable {
+    case powerSourceUnconfirmed = "power-source-unconfirmed"
+    case nativeStateIndeterminate = "native-state-indeterminate"
+    case overrideCheckPending = "override-check-pending"
+}

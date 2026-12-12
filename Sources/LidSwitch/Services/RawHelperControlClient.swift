@@ -133,14 +133,6 @@ final class RawHelperControlClient: @unchecked Sendable {
         case reconnectRequired
     }
 
-    /// This is deliberately a closed protocol set. Each member means the
-    /// authenticated helper accepted the exact generation but retained its
-    /// existing durable expiry, so it cannot be surfaced as `.renewed`.
-    private enum NoAdvanceRenewalReason: String {
-        case powerSourceUnconfirmed = "power-source-unconfirmed"
-        case nativeStateIndeterminate = "native-state-indeterminate"
-    }
-
     /// Must remain aligned with the helper's authority lifetime. A reply may
     /// spend a small amount of transport time in flight, but cannot confer an
     /// arbitrarily distant lease.

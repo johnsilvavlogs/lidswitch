@@ -135,6 +135,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private var renewalAttempt: UInt64 = 0
     private var pendingRenewalAttempt: UInt64?
     private var renewalRetryPending = false
+    private var awaitingOverrideCheck = false
     private var lastRestartHint: TimeInterval?
     private var lastRecoveryAcknowledgement: Date?
     private var projectionUnavailableIsRecorded = false
@@ -268,6 +269,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             projectionUnavailableIsRecorded = false
             hadStableProjection = false
             renewalRetryPending = false
+            awaitingOverrideCheck = false
             lastRestartHint = nil
             self.eventDrivenObservation = eventDrivenObservation && eventDrivenStatusPath != nil
             phase = initiallyAcknowledged ? .active : .starting(deadlineMonotonic: startedMonotonic + acknowledgementTimeout)
@@ -505,7 +507,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         case .indeterminateNoAdvance, .reconnectedButUnbound:
             // Preserve the existing helper deadline and defer recovery to the
             // next logical cycle. Neither reply authorizes a direct RENEW.
-            scheduleRenewalRetry(attemptedAt: attemptedAt)
+            deferRenewal(advance, sessionID: sessionID, attemptedAt: attemptedAt)
         case let .reconnected(originalExpiryMonotonic):
             // Never replace the in-memory hard deadline with a reconnect
             // baseline until it is proved non-regressing. A greater baseline
@@ -542,9 +544,22 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             case .indeterminateNoAdvance, .reconnectedButUnbound, .reconnected:
                 // Keep the authenticated reconnect baseline even if direct
                 // RENEW failed to extend it. Direct-only never rebinds again.
-                scheduleRenewalRetry(attemptedAt: reobservedMonotonic)
+                deferRenewal(immediate, sessionID: sessionID, attemptedAt: reobservedMonotonic)
             }
         }
+    }
+
+    private func deferRenewal(_ response: SessionHeartbeatAdvance, sessionID: UUID, attemptedAt: TimeInterval) {
+        scheduleRenewalRetry(attemptedAt: attemptedAt)
+        guard case let .indeterminateNoAdvance(reason) = response,
+              reason == NoAdvanceRenewalReason.overrideCheckPending.rawValue,
+              !awaitingOverrideCheck else { return }
+        // The exact helper just saw a missing override. Request a fresh
+        // native presentation instead of retaining a cached Awake. Repeated
+        // no-advance replies must not turn into repeated inventory refreshes.
+        awaitingOverrideCheck = true
+        hadStableProjection = false
+        onProjectionUnavailable(sessionID)
     }
 
     private func scheduleRenewalRetry(attemptedAt: TimeInterval) {
@@ -563,6 +578,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         // Keep the normal renewal cadence anchored to the attempt. Time
         // spent authenticating a reply cannot eat into the next lease window.
         renewalRetryPending = false
+        awaitingOverrideCheck = false
         nextRenewalMonotonic = attemptedAt + renewalInterval
         leaseExpiresMonotonic = expiryMonotonic
         diagnostics.recordRenewal(reason: "safety-probes-valid", sessionID: sessionID)

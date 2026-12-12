@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "appVersion": "0.4.1",
-  "appBuild": 22,
-  "helperVersion": 22,
+  "appBuild": 23,
+  "helperVersion": 23,
   "xpcProtocolVersion": 12,
   "enrollmentPolicyProtocolVersion": 1,
   "releaseTag": "v0.4.1",

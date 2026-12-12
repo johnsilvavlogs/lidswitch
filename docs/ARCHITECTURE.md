@@ -9,7 +9,7 @@ LidSwitch `0.4.1` is a SwiftPM menu bar app with four targets:
 
 ## Session flow
 
-1. The user prepares helper version `22` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `23` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. The master switch starts a session for the selected **Plugged in** or **On battery** sources. The selection persists across launches. Activation requires a new request.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
@@ -58,7 +58,7 @@ and successful recovery additionally require a fresh global
 
 ## End and recovery
 
-A disallowed source, Quit, app death, lease expiry, lost acknowledgement or an invalid session ends protection. A single owned loss of `SleepDisabled` can be repaired while the live peer, allowed power source, private applied state and unexpired generation agree. The helper reserves the recovery budget before changing power and marks it spent after success. A restart cannot replenish that budget.
+A disallowed source, Quit, app death, lease expiry, lost acknowledgement or an invalid session ends protection. A single owned loss of `SleepDisabled` can be repaired while the live peer, allowed power source, private applied state and unexpired generation agree. The helper reserves the recovery budget before changing power and marks it spent after success. A restart cannot replenish that budget. If a bound RENEW sees the first isolated override loss before the safety timer, it returns `override-check-pending` with the existing expiry. This response writes no status, spends no budget and advances no lease. The app refreshes its native display and retries after one second. Only the connected safety timer can recheck ownership, power and expiry and perform the correction. A second loss, changed timer, excluded source or expired lease still ends protection.
 
 An older session’s spent budget can survive a completed rollback. The helper may retire that file only at verified idle, with the latest terminal proof intact, the older session in both private histories, and no applied state, command receipt or migration journal. The two histories remain intact. A reservation, an unknown session or conflicting evidence still blocks a new start.
 
@@ -150,6 +150,6 @@ claim is made.
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.1`, `CFBundleVersion=22`, and helper version `22` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.1`, `CFBundleVersion=23`, and helper version `23` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.

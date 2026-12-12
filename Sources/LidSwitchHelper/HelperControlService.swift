@@ -890,7 +890,14 @@ final class HelperSessionAuthority: @unchecked Sendable {
             return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
         case .indeterminate:
             // The existing helper-chosen expiry remains the hard upper bound.
-            return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
+            return snapshot(result: 0, reason: NoAdvanceRenewalReason.nativeStateIndeterminate.rawValue, requested: sessionID)
+        case .overrideLost where successfulOverrideRecoveries == 0:
+            // The exact connected owner and its unused budget were verified
+            // above. RENEW can arrive just before the safety timer. Leave
+            // that timer as the sole path that may recheck and correct the
+            // override. No setter, status write, reservation or lease advance.
+            return snapshot(result: 0, reason: NoAdvanceRenewalReason.overrideCheckPending.rawValue,
+                            requested: sessionID)
         case .overrideLost, .timerDrift:
             return restoreActive(reason: "drift", result: 75, store: store, transaction: transaction)
         }

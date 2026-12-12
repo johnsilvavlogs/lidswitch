@@ -743,6 +743,53 @@ final class HeartbeatLivenessFixtureTests: XCTestCase {
         }
     }
 
+    func testPendingOverrideKeepsTransportBoundRefreshesOnceAndRetainsTheOldDeadline() throws {
+        let id = UUID()
+        let root = try TestSandbox.makeDirectory(label: "override-pending").url
+        let client = heartbeatRawClient()
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let operations = HeartbeatLivenessBox([UInt32]())
+        let refreshes = HeartbeatLivenessBox([UUID]())
+        let ended = HeartbeatLivenessBox([String]())
+        let diagnostics = SessionDiagnosticStore(file: root.appendingPathComponent("history.json"))
+        let coordinator = SessionHeartbeatCoordinator(
+            monotonicNow: { clock.read { $0 } },
+            observe: { _ in SessionHeartbeatObservation(power: .ac, authority: .verified, helperStatus: nil) },
+            renew: { requested, mode, commit in
+                XCTAssertTrue(commit())
+                XCTAssertEqual(mode, .recoverTransportOnce)
+                XCTAssertEqual(requested, id)
+                let advance = try client.renewForTesting(sessionID: requested) { operation, session in
+                    XCTAssertEqual(session, id)
+                    operations.mutate { $0.append(operation) }
+                    return .accepted(HelperControlReply(reason: "override-check-pending", sessionID: id,
+                                                         expiryMonotonic: 30, state: .active, power: .ac,
+                                                         sleepDisabled: false, acSleepMinutes: 0))
+                }
+                guard case let .indeterminateNoAdvance(reason) = advance else {
+                    XCTFail("The helper held its original deadline")
+                    return .renewed(expiryMonotonic: 38)
+                }
+                return .indeterminateNoAdvance(reason: reason)
+            },
+            revoke: { XCTFail("An unadvanced lease must expire locally") },
+            diagnostics: diagnostics,
+            onProjectionUnavailable: { session in refreshes.mutate { $0.append(session) } },
+            onAcknowledged: { _ in },
+            onEnded: { _, reason in ended.mutate { $0.append(reason) } }
+        )
+        coordinator.start(sessionID: id, initialLeaseExpiresMonotonic: 30, initiallyAcknowledged: true)
+        for now in [8.0, 8.5, 9, 30] {
+            clock.mutate { $0 = now }
+            coordinator.evaluateForTesting()
+        }
+        XCTAssertEqual(operations.read { $0 }, Array(repeating: UInt32(LS_OPERATION_RENEW.rawValue), count: 2))
+        XCTAssertEqual(refreshes.read { $0 }, [id])
+        XCTAssertEqual(ended.read { $0 }, ["lease-expired-before-renewal"])
+        XCTAssertTrue(diagnostics.flushForTesting())
+        XCTAssertFalse(diagnostics.entries().contains { $0.event == "renew-summary" })
+    }
+
     func testAcceptedNoAdvanceRetainsOldDeadlineAndNeverRecordsRenewal() throws {
         let root = try TestSandbox.makeDirectory(label: "heartbeat-no-advance").url
         let clock = HeartbeatLivenessBox<TimeInterval>(0)
