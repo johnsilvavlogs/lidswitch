@@ -4,6 +4,28 @@ import XCTest
 @testable import LidSwitch
 
 final class AppInstanceLockTests: XCTestCase {
+    func testObserverLocksAreScopedPrivateAndSeparateFromTheGUI() throws {
+        try withDirectory { parent in
+            let gui = try XCTUnwrap(AppInstanceLock.acquire(in: parent))
+            try withExtendedLifetime(gui) {
+                XCTAssertNil(try AppInstanceLock.observerPID(.all, in: parent))
+                let observer = try XCTUnwrap(AppInstanceLock.markObserverReady(.all, in: parent))
+                try withExtendedLifetime(observer) {
+                    XCTAssertNil(try AppInstanceLock.acquire(in: parent))
+                    XCTAssertNil(try AppInstanceLock.observerPID(.batteryOnly, in: parent))
+                    let prefix = AppInstanceLock.directoryName + "/observer-"
+                    var status = stat()
+                    XCTAssertEqual(fstatat(parent, prefix + "3.lock", &status, AT_SYMLINK_NOFOLLOW), 0)
+                    XCTAssertTrue(AppInstanceLock.isPrivateLockFile(status))
+                    XCTAssertEqual(status.st_size, 0)
+                    XCTAssertEqual(symlinkat("3.lock", parent, prefix + "1.lock"), 0)
+                    XCTAssertThrowsError(try AppInstanceLock.observerPID(.pluggedInOnly, in: parent))
+                    XCTAssertThrowsError(try AppInstanceLock.markObserverReady(.pluggedInOnly, in: parent))
+                }
+            }
+        }
+    }
+
     func testSecondIndependentOpenContendsAndReleaseKeepsTheSameInode() throws {
         try withDirectory { parent in
             var owner: AppInstanceLock? = try XCTUnwrap(AppInstanceLock.acquire(in: parent))

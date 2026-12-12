@@ -17,6 +17,7 @@ struct LidPanelContent: Equatable {
     let deadline: Date?
     let canSchedule: Bool
     let automatic: AutomaticResumePhase
+    let checkingObserver: Bool
     let canEnableAutomatic: Bool
     let maintenanceDisabled: Bool
     let showsRemoval: Bool
@@ -36,6 +37,7 @@ struct LidPanelContent: Equatable {
         deadline = controller.autoStopDate
         canSchedule = controller.canSetAutoStop
         automatic = controller.automaticPhase
+        checkingObserver = controller.checkingAutomaticObserver
         canEnableAutomatic = controller.canEnableAutomaticResume
         maintenanceDisabled = controller.isBusy || controller.isChecking
         showsRemoval = controller.snapshot.helperArtifactsPresent || controller.snapshot.helperLoaded
@@ -165,7 +167,8 @@ struct LidSwitchPanel: View {
 
     private func automaticControl(_ content: LidPanelContent) -> some View {
         let phase = content.automatic
-        let explanation = content.deadline == nil ? phase.explanation : "Off for timed sessions."
+        let explanation = content.deadline != nil ? "Off for timed sessions."
+            : content.checkingObserver ? "Checking the login item…" : phase.explanation
         let hint = phase.selected
             ? "Turn off to keep just this session. Turning off Keep Mac awake or quitting also stops automatic resume."
             : "Keeps your Mac awake on the selected sources now, at login and after interruptions. A timer turns this off."
@@ -173,7 +176,7 @@ struct LidSwitchPanel: View {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 14, weight: .medium))
                 .frame(width: 17)
-                .foregroundStyle(phase == .enabled ? Color.lidAccent : .secondary)
+                .foregroundStyle(phase == .enabled && !content.checkingObserver ? Color.lidAccent : .secondary)
                 .accessibilityHidden(true)
             if phase == .incomplete {
                 Text("Automatic resume unavailable")

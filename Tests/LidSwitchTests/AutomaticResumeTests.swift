@@ -6,6 +6,192 @@ import XCTest
 @testable import LidSwitch
 
 final class AutomaticResumeTests: XCTestCase {
+    @MainActor
+    func testEnabledButUnlaunchedAgentIsRefreshedOnceWithoutEndingAwake() async throws {
+        let fixture = try AutomaticFixture()
+        fixture.enableObserverProbe()
+        let controller = try await enrollWithMissingObserver(fixture)
+        let session = try await acknowledge(controller, fixture, index: 1)
+        try await wait {
+            fixture.read { $0.events.contains("retire") && $0.observerReads >= 5 }
+                && !controller.checkingAutomaticObserver
+        }
+        XCTAssertEqual(fixture.read { $0.events.filter { ["retire", "register"].contains($0) } },
+                       ["register", "retire", "register"])
+        XCTAssertEqual(fixture.read { $0.record?.sessionID }, session)
+        XCTAssertEqual(fixture.read { $0.begins }, [session])
+        XCTAssertEqual(fixture.read { $0.registration }, .enabled(.all))
+        XCTAssertEqual(controller.automaticPhase, .enabled)
+        XCTAssertEqual(controller.displayedStatus.title, "Awake")
+        controller.setAutomaticResume(false)
+        try await wait { controller.automaticPhase == .off }
+    }
+
+    @MainActor
+    func testMissingObserverCannotReinstateARevokedRegistration() async throws {
+        for revoke in [true, false] {
+            let fixture = try AutomaticFixture()
+            fixture.enableObserverProbe(grace: .milliseconds(150))
+            let controller = try await enrollWithMissingObserver(fixture)
+            let session = try await acknowledge(controller, fixture, index: 1)
+            try await wait { controller.checkingAutomaticObserver && fixture.read { $0.observerReads > 0 } }
+            if revoke { fixture.edit { $0.registration = .approval(.all) } }
+            else { controller.setAutomaticResume(false) }
+            try await wait { controller.automaticPhase == (revoke ? .approval : .off) }
+            XCTAssertFalse(controller.checkingAutomaticObserver)
+            XCTAssertEqual(controller.activeSessionIDForTesting, session)
+            XCTAssertTrue(fixture.read { $0.disabled })
+            XCTAssertFalse(fixture.read { $0.events.contains("retire") })
+            XCTAssertEqual(fixture.read { $0.events.filter { $0 == "register" }.count }, 1)
+        }
+    }
+
+    @MainActor
+    func testObserverRepairHonorsOffDuringUnregister() async throws {
+        let fixture = try AutomaticFixture()
+        let hold = DispatchSemaphore(value: 0)
+        defer { hold.signal() }
+        fixture.edit { $0.holdRetire = hold }
+        fixture.enableObserverProbe()
+        let controller = try await enrollWithMissingObserver(fixture)
+        let session = try await acknowledge(controller, fixture, index: 1)
+        try await wait { fixture.read { $0.events.contains("retire") } }
+        controller.setKeepAwakeEnabled(false)
+        hold.signal()
+        try await wait { controller.automaticPhase == .off && !controller.isBusy && !fixture.read { $0.disabled } }
+        XCTAssertEqual(fixture.read { $0.begins }, [session])
+        XCTAssertEqual(fixture.read { $0.registration }, .off)
+        XCTAssertNil(fixture.read { $0.record })
+        XCTAssertEqual(fixture.read { $0.events.filter { $0 == "register" }.count }, 1)
+    }
+
+    @MainActor
+    func testSourceEditDuringRepairInstallsOnlyTheNewScope() async throws {
+        let fixture = try AutomaticFixture()
+        let hold = DispatchSemaphore(value: 0)
+        defer { hold.signal() }
+        fixture.edit { $0.holdRetire = hold }
+        fixture.enableObserverProbe()
+        let controller = try await enrollWithMissingObserver(fixture)
+        let session = try await acknowledge(controller, fixture, index: 1)
+        try await wait { fixture.read { $0.events.contains("retire") } }
+        controller.setPowerPolicy(.batteryOnly)
+        hold.signal()
+        try await wait {
+            controller.displayedStatus.title == "Paused" && !controller.checkingAutomaticObserver
+                && fixture.read { $0.registration == .enabled(.batteryOnly) }
+        }
+        XCTAssertEqual(fixture.read { $0.events.filter { $0 == "register" }.count }, 2)
+        XCTAssertEqual(fixture.read { $0.record?.policy }, .batteryOnly)
+        XCTAssertEqual(fixture.read { $0.begins }, [session])
+        XCTAssertFalse(fixture.read { $0.disabled })
+        controller.setAutomaticResume(false)
+        try await wait { controller.automaticPhase == .off }
+    }
+
+    @MainActor
+    func testPersistentOrUncertainObserverFailureLeavesTheCurrentLeaseAlone() async throws {
+        for uncertain in [false, true] {
+            let fixture = try AutomaticFixture()
+            fixture.enableObserverProbe()
+            fixture.edit { $0.observerFails = true; $0.observerUncertain = uncertain }
+            let controller = try await enrollWithMissingObserver(fixture)
+            let session = try await acknowledge(controller, fixture, index: 1)
+            try await wait {
+                if case .stopped = controller.automaticPhase { return true }
+                return false
+            }
+            XCTAssertEqual(fixture.read { $0.events.filter { $0 == "retire" }.count }, uncertain ? 0 : 1)
+            XCTAssertEqual(fixture.read { $0.registration }, .off)
+            XCTAssertNil(fixture.read { $0.record })
+            XCTAssertEqual(controller.activeSessionIDForTesting, session)
+            XCTAssertEqual(controller.displayedStatus.title, "Awake")
+        }
+    }
+
+    @MainActor
+    func testObserverRepairCompletesAcrossLogoutOrAnEligibleExpiry() async throws {
+        for logout in [false, true] {
+            let fixture = try AutomaticFixture()
+            let hold = DispatchSemaphore(value: 0)
+            defer { hold.signal() }
+            fixture.edit { $0.holdRetire = hold }
+            fixture.enableObserverProbe()
+            let controller = try await enrollWithMissingObserver(fixture)
+            let session = try await acknowledge(controller, fixture, index: 1)
+            try await wait { fixture.read { $0.events.contains("retire") } }
+            if logout {
+                let restored = await withCheckedContinuation { continuation in
+                    controller.prepareForSystemTermination(preservingAutomaticResume: true) {
+                        continuation.resume(returning: $0)
+                    }
+                    hold.signal()
+                }
+                XCTAssertTrue(restored)
+                XCTAssertEqual(fixture.read { $0.record?.orderlyEndID }, session)
+            } else {
+                fixture.edit { $0.close(session, reason: "expired") }
+                controller.simulateHeartbeatEndForTesting(sessionID: session, reason: "lease-expired-before-renewal")
+                hold.signal()
+                let next = try await acknowledge(controller, fixture, index: 2)
+                XCTAssertNotEqual(session, next)
+            }
+            XCTAssertEqual(fixture.read { $0.registration }, .enabled(.all))
+            XCTAssertEqual(fixture.read { $0.events.filter { $0 == "retire" }.count }, 1)
+        }
+    }
+
+    @MainActor
+    func testPassiveReadNeverReinstallsAndFinalReadAcceptsALateObserver() async throws {
+        for appears in [false, true] {
+            let fixture = try AutomaticFixture()
+            fixture.enableObserverProbe()
+            fixture.edit {
+                $0.firstReadFails = true
+                $0.appearAfter = appears ? 3 : nil
+            }
+            let controller = fixture.controller()
+            let session = try await acknowledge(controller, fixture, index: 1)
+            try await wait {
+                !controller.checkingAutomaticObserver && !controller.automaticPhase.changing
+                    && fixture.read { $0.observerReads >= (appears ? 5 : 3) }
+            }
+            XCTAssertEqual(fixture.read { $0.registration }, appears ? .enabled(.all) : .off)
+            XCTAssertEqual(controller.activeSessionIDForTesting, session)
+            XCTAssertFalse(fixture.read { $0.events.contains("register") || $0.events.contains("retire") })
+        }
+    }
+
+    @MainActor
+    private func enrollWithMissingObserver(_ fixture: AutomaticFixture) async throws -> PowerController {
+        fixture.edit { $0.registration = .off; $0.record = nil; $0.missNextLaunch = true }
+        let controller = fixture.controller()
+        controller.refresh()
+        try await wait { controller.automaticPhase == .off && controller.canEnableAutomaticResume }
+        controller.setAutomaticResume(true)
+        return controller
+    }
+
+    func testRepairRequiresTheSamePolicyRecordAndAnAbsentObserver() throws {
+        for issue in ["other-scope", "changed-record", "missing", "cancelled", "running", "ambiguous"] {
+            let fixture = try AutomaticFixture()
+            fixture.enableObserverProbe()
+            let record = try XCTUnwrap(fixture.read { $0.record })
+            let ticket = ObserverRepairTicket()
+            switch issue {
+            case "other-scope": fixture.edit { $0.registration = .enabled(.batteryOnly) }
+            case "changed-record": fixture.edit { $0.record = nil }
+            case "missing": fixture.edit { $0.registration = .off }
+            case "cancelled": ticket.cancel()
+            case "running": fixture.edit { $0.observerStarted = true }
+            default: fixture.edit { $0.unregisterFails = true }
+            }
+            _ = fixture.service.refreshObserver(for: record, ticket: ticket)
+            XCTAssertFalse(fixture.read { $0.events.contains("register") }, issue)
+            XCTAssertEqual(fixture.read { $0.events.contains("retire") }, issue == "ambiguous", issue)
+        }
+    }
+
     func testOnlyOneOSApprovedPolicyCanAuthorizeAnExactRecord() throws {
         XCTAssertEqual(AutomaticLaunchRegistration.resolve { _ in .notRegistered }, .off)
         XCTAssertEqual(AutomaticLaunchRegistration.resolve { _ in .notFound }, .off)
@@ -596,6 +782,14 @@ private final class AutomaticFixture: @unchecked Sendable {
         var writeFails = false
         var registerFails = false
         var unregisterFails = false
+        var observerStarted = false
+        var observerUncertain = false
+        var observerFails = false
+        var firstReadFails = false
+        var missNextLaunch = false
+        var appearAfter: Int?
+        var observerReads = 0
+        var holdRetire: DispatchSemaphore?
         var holdChallenge: DispatchSemaphore?
         var holdDisarm: DispatchSemaphore?
         var events: [String] = []
@@ -613,6 +807,28 @@ private final class AutomaticFixture: @unchecked Sendable {
 
     private let lock = NSLock()
     private var state: State
+    private var observer: AutomaticResumeService.Observer?
+
+    func enableObserverProbe(grace: Duration = .milliseconds(60)) {
+        observer = .init(readPID: { [weak self] policy in
+            guard let self else { throw Failure.refused }
+            self.edit {
+                $0.observerReads += 1
+                if $0.appearAfter == $0.observerReads { $0.observerStarted = true }
+            }
+            if self.read({ $0.observerUncertain || ($0.firstReadFails && $0.observerReads == 1) }) {
+                throw Failure.refused
+            }
+            return self.read { $0.observerStarted && $0.registration == .enabled(policy) } ? getpid() : nil
+        }, retire: { [weak self] policy in
+            guard let self else { return false }
+            self.edit { $0.events.append("retire") }
+            if let hold = self.read({ $0.holdRetire }) { _ = hold.wait(timeout: .now() + 4) }
+            guard self.read({ !$0.unregisterFails && $0.registration == .enabled(policy) }) else { return false }
+            self.edit { $0.registration = .off }
+            return true
+        }, grace: grace)
+    }
 
     init(policy: SessionPowerPolicy = .all) throws {
         let session = UUID()
@@ -630,6 +846,8 @@ private final class AutomaticFixture: @unchecked Sendable {
             register: { policy in
                 self.edit {
                     $0.events.append("register")
+                    $0.observerStarted = !$0.observerFails && !$0.missNextLaunch
+                    $0.missNextLaunch = false
                     if !$0.registerFails { $0.registration = .enabled(policy) }
                 }
             }, unregister: {
@@ -648,7 +866,7 @@ private final class AutomaticFixture: @unchecked Sendable {
                     throw Failure.refused
                 }
                 self.edit { $0.record = record; $0.events.append(record == nil ? "disarm" : "arm") }
-            })
+            }, observer: observer)
     }
 
     func snapshot(_ owner: UUID?) -> PowerSnapshot {

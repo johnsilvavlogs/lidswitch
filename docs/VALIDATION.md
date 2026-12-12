@@ -62,7 +62,7 @@ try: sys.argv=[p]+sys.argv[3:]; exec(code,{"__name__":"__main__","__file__":p,"_
 except BaseException:
  if isinstance(sys.exc_info()[1],SystemExit) and sys.exc_info()[1].code==74: raise
  raise SystemExit(74)
-' script/test_safe_envelope.py a6a5c4a85fbef75e8f82cb03002676b796c3f8dfc7b04dd848af9f0037e4d017
+' script/test_safe_envelope.py f09d953182f906c10f5a145bde520c2545d9bee29e4d6006d39848fb89986741
 ```
 
 Do not substitute bare `python3`, `/usr/bin/env python`, an Anaconda/interpreter
@@ -322,6 +322,14 @@ normal renewals and unchanged selected baselines. Check that an excluded
 source pauses, a matching source resumes, and explicit Off, Quit or a timer
 remove the registration. Recheck normal sleep and both original timers
 before returning to the intended state.
+
+Test an upgrade with an earlier signed build that registered and then
+removed the same login item. After enabling automatic resume on the new
+build, compare macOS registration with the actual observer PID and
+executable. Require a running observer and unchanged current session. In a
+disposable fixture, end the observer alone and verify that the GUI detects
+the replacement without registering the item again. Check that cancellation
+during the refresh leaves neither a running job nor an armed request.
 
 The isolated Swift tests exercise registration conflicts, lost consent while
 paused, an interrupted BEGIN, approval, delayed timer cancellation, orderly

@@ -11,6 +11,8 @@
 
 Switching between selected power sources keeps protection active. On an excluded source, LidSwitch restores normal sleep and shows **Paused** until you return to a selected source. Changing the selection ends the existing session before applying the new choice.
 
+After an update, **Checking the login item…** may appear while LidSwitch verifies that automatic resume can run. You can close the panel. The current **Awake** session continues during this check. LidSwitch retries setup once if macOS still has an older copy registered. If the login item cannot start, the panel tells you that automatic resume is off.
+
 An app crash or missed deadline ends the old session. With automatic resume on, LidSwitch can open quietly and start again once it verifies restoration. With it off, relaunching retains only the source choice. Setup, repair, updates and removal may require macOS authorization.
 
 ## Panel controls

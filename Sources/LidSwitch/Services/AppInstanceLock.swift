@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import LidSwitchCore
 
 /// One GUI owner per user, including launches from different app copies.
 /// Keep the descriptor open for the app's lifetime. Never unlink the lock:
@@ -27,6 +28,10 @@ final class AppInstanceLock {
 
     /// nil means another GUI already owns the lock. Other failures fail closed.
     static func acquireForCurrentUser() throws -> AppInstanceLock? {
+        try withHome { try acquire(in: $0) }
+    }
+
+    private static func withHome<T>(_ body: (Int32) throws -> T) throws -> T {
         guard getuid() == geteuid(),
               let account = getpwuid(getuid()), let rawHome = account.pointee.pw_dir
         else { throw Failure.unsafeLocation }
@@ -37,11 +42,77 @@ final class AppInstanceLock {
         let homeDescriptor = open(home, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard homeDescriptor >= 0 else { throw Failure.systemCall("open home", errno) }
         defer { close(homeDescriptor) }
-        return try acquire(in: homeDescriptor)
+        return try body(homeDescriptor)
     }
 
     /// Descriptor-based entry point also lets fixtures stay inside TestSandbox.
     static func acquire(in parentDirectory: Int32) throws -> AppInstanceLock? {
+        try openVerified(in: parentDirectory, name: fileName) { file in
+            guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
+                let code = errno
+                if code == EWOULDBLOCK || code == EAGAIN { return false }
+                throw Failure.systemCall("lock instance", code)
+            }
+            return true
+        }
+    }
+
+    /// SMAppService can report enabled before launchd accepts a replacement
+    /// executable. Only the observer holds this byte-range lock. The build
+    /// selects one byte in the same empty file, even across many upgrades.
+    /// The kernel drops it when the observer exits. No PID is written to disk.
+    static func markObserverReady(_ policy: SessionPowerPolicy) throws -> AppInstanceLock? {
+        try withHome { try markObserverReady(policy, in: $0) }
+    }
+
+    static func markObserverReady(_ policy: SessionPowerPolicy, in parent: Int32) throws -> AppInstanceLock? {
+        try openVerified(in: parent, name: observerName(policy)) { file in
+            var range = try observerRange()
+            guard fcntl(file, F_SETLK, &range) == 0 else {
+                let code = errno
+                if code == EACCES || code == EAGAIN { return false }
+                throw Failure.systemCall("mark observer ready", code)
+            }
+            return true
+        }
+    }
+
+    /// Called by the GUI only. POSIX record locks belong to a process, so
+    /// querying from the observer itself would drop its lock on close.
+    static func observerPID(_ policy: SessionPowerPolicy) throws -> pid_t? {
+        try withHome { try observerPID(policy, in: $0) }
+    }
+
+    static func observerPID(_ policy: SessionPowerPolicy, in parent: Int32) throws -> pid_t? {
+        var range = try observerRange()
+        let descriptor = try openVerified(in: parent, name: observerName(policy)) { file in
+            guard fcntl(file, F_GETLK, &range) == 0 else {
+                throw Failure.systemCall("check observer", errno)
+            }
+            return true
+        }
+        guard descriptor != nil, range.l_type != F_UNLCK else { return nil }
+        guard range.l_type == F_WRLCK, range.l_pid > 1, range.l_len == 1,
+              range.l_start == (try observerRange()).l_start else { throw Failure.unsafeLocation }
+        return range.l_pid
+    }
+
+    private static func observerName(_ policy: SessionPowerPolicy) -> String {
+        "observer-\(policy.rawValue).lock"
+    }
+
+    private static func observerRange() throws -> Darwin.flock {
+        guard let build = off_t(ReleaseIdentity.appBuild), build > 0 else { throw Failure.unsafeLocation }
+        var range = Darwin.flock()
+        range.l_type = Int16(F_WRLCK)
+        range.l_whence = Int16(SEEK_SET)
+        range.l_start = build
+        range.l_len = 1
+        return range
+    }
+
+    private static func openVerified(in parentDirectory: Int32, name fileName: String,
+                                     perform: (Int32) throws -> Bool) throws -> AppInstanceLock? {
         var parent = stat()
         guard fstat(parentDirectory, &parent) == 0,
               parent.st_mode & S_IFMT == S_IFDIR,
@@ -73,11 +144,7 @@ final class AppInstanceLock {
         guard fstat(file, &status) == 0, isPrivateLockFile(status)
         else { throw Failure.unsafeLocation }
 
-        guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
-            let code = errno
-            if code == EWOULDBLOCK || code == EAGAIN { return nil }
-            throw Failure.systemCall("lock instance", code)
-        }
+        guard try perform(file) else { return nil }
         var boundFile = stat()
         var boundDirectory = stat()
         guard fstatat(directory, fileName, &boundFile, AT_SYMLINK_NOFOLLOW) == 0,

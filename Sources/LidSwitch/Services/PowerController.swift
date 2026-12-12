@@ -1258,6 +1258,7 @@ final class PowerController: ObservableObject {
     }
     @Published private(set) var autoStopDate: Date?
     @Published private(set) var automaticPhase: AutomaticResumePhase = .unavailable
+    @Published var checkingAutomaticObserver = false
     /// Set only by a typed ordinary-RESTORE failure; a fresh safe-idle proof
     /// clears it. Merely refreshing a ready installation must not hide it.
     @Published private(set) var restoreRequiresHelperRepair = false

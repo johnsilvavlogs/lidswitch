@@ -10,7 +10,12 @@ final class AutomaticResumeCoordinator {
     let service: AutomaticResumeService
     weak var controller: PowerController?
     private(set) var phase: AutomaticResumePhase = .loading {
-        didSet { if phase != oldValue { controller?.publishAutomaticPhase(phase) } }
+        didSet {
+            guard phase != oldValue else { return }
+            controller?.publishAutomaticPhase(phase)
+            if phase == .enabled { checkObserver() }
+            else { stopCheckingObserver(cancelRepair: phase != .verifying) }
+        }
     }
     private(set) var record: AutomaticResumeRecord?
     private var nextPolicy: SessionPowerPolicy?
@@ -21,6 +26,13 @@ final class AutomaticResumeCoordinator {
     private var retryIndex = 0
     private let clock: SessionAutoStopClock
     private var terminating = false
+    private let monitor = AutomaticObserverMonitor()
+    private var repair: ObserverRepairTicket?
+    private var interruptedRepair: ObserverRepairTicket?
+    // Only the user's current enrollment or explicit source change may
+    // finish replacing an obsolete job. Reading settings, logging in and
+    // losing a healthy observer cannot grant a new registration.
+    private var enrolling: SessionPowerPolicy?
 
     init(service: AutomaticResumeService, clock: SessionAutoStopClock) {
         self.service = service
@@ -56,9 +68,11 @@ final class AutomaticResumeCoordinator {
 
     private func adopt(_ state: State) {
         cancelRetry()
+        if state.armed == nil { enrolling = nil }
         if record != nil && state.armed == nil { controller?.withdrawAutomaticIntent() }
         record = nil
         nextPolicy = nil
+        interruptedRepair = nil
         observedExclusion = nil
         switch state {
         case .unavailable: phase = .unavailable
@@ -77,6 +91,7 @@ final class AutomaticResumeCoordinator {
         phase = .enabling
         submit({ $0.enable(requested) }) { coordinator, observed in
             if observed == .armed(requested) {
+                coordinator.enrolling = requested.policy
                 coordinator.record = requested
                 coordinator.phase = .verifying
                 coordinator.controller?.automaticSettingsReady()
@@ -91,6 +106,10 @@ final class AutomaticResumeCoordinator {
     func changingPolicy(to policy: SessionPowerPolicy?) {
         guard record != nil else { return }
         guard let policy else { disable(); return }
+        enrolling = nil
+        interruptedRepair = repair
+        repair?.cancel()
+        repair = nil
         nextPolicy = policy
         cancelRetry()
         phase = .verifying
@@ -107,9 +126,14 @@ final class AutomaticResumeCoordinator {
                 return .stop
             }
             self.nextPolicy = nil
+            let interrupted = interruptedRepair
+            interruptedRepair = nil
             phase = .enabling
-            submit({ $0.enable(next, replacing: record) }) { coordinator, result in
-                if result == .armed(next) { coordinator.adopt(result) }
+            submit({ $0.enable(next, replacing: record, interruptedRepair: interrupted) }) { coordinator, result in
+                if result == .armed(next) {
+                    coordinator.enrolling = next.policy
+                    coordinator.adopt(result)
+                }
                 else { coordinator.adopt(result.armed == nil ? result : .incomplete) }
             }
             return .wait
@@ -259,11 +283,13 @@ final class AutomaticResumeCoordinator {
         if record != nil { controller?.withdrawAutomaticIntent() }
         observedExclusion = nil
         nextPolicy = nil
+        interruptedRepair = nil
+        enrolling = nil
         record = nil
         let wasLoading = phase == .loading
         phase = .disabling
         return submit({ service in
-            if wasLoading, service.inspect() == .off { return .off }
+            if wasLoading, service.inspect() == .off { return State.off }
             return service.disable()
         }) { coordinator, result in
             if result == .off {
@@ -276,6 +302,7 @@ final class AutomaticResumeCoordinator {
 
     func beginTermination(preserve: Bool, ending session: UUID?) -> Task<Void, Never>? {
         terminating = true
+        stopCheckingObserver(cancelRepair: !preserve)
         cancelRetry()
         guard preserve else { return disable() }
         guard let session, let previous = record,
@@ -288,11 +315,78 @@ final class AutomaticResumeCoordinator {
 
     func terminationCancelled() {
         terminating = false
+        checkObserver()
+    }
+
+    private func stopCheckingObserver(cancelRepair: Bool) {
+        // An ordinary interruption or logout preserves intent. Let an
+        // approved refresh finish before the next serialized record write.
+        if cancelRepair {
+            repair?.cancel()
+            repair = nil
+        }
+        monitor.cancel()
+        if controller?.checkingAutomaticObserver == true { controller?.checkingAutomaticObserver = false }
+    }
+
+    private func checkObserver() {
+        guard !terminating, phase == .enabled, let policy = record?.policy, let observer = service.observer else { return }
+        monitor.start(observer, for: policy, clock: clock) { [weak self] result in
+            guard let self, !self.terminating, self.phase == .enabled, self.record?.policy == policy else { return }
+            switch result {
+            case .checking: self.controller?.checkingAutomaticObserver = true
+            case .running:
+                self.enrolling = nil
+                self.controller?.checkingAutomaticObserver = false
+            case .missing, .indeterminate:
+                self.resolveMissingObserver(canRefresh: result == .missing)
+            }
+        }
+    }
+
+    private func resolveMissingObserver(canRefresh: Bool) {
+        guard !terminating, phase == .enabled, let current = record else { return }
+        // A late health read must never supersede a record commit, a user
+        // action or a recheck of the user's Login Items settings.
+        if let pending {
+            Task { [weak self] in
+                await pending.value
+                guard let self, self.record == current, self.repair == nil else { return }
+                self.checkObserver()
+            }
+            return
+        }
+        let shouldRefresh = canRefresh && enrolling == current.policy
+        enrolling = nil
+        let ticket = ObserverRepairTicket()
+        repair = ticket
+        submit({ service in
+            if shouldRefresh { return (service.refreshObserver(for: current, ticket: ticket), true) }
+            let state = service.inspect()
+            // The OS could have launched a replacement since our last read.
+            let appeared = state == .armed(current) && (try? service.observer?.readPID(current.policy)) != nil
+            return (state, appeared)
+        }) { coordinator, result in
+            let (observed, recheck) = result
+            guard coordinator.repair === ticket, ticket.isValid else { return }
+            coordinator.repair = nil
+            guard !coordinator.terminating, coordinator.phase == .enabled,
+                  coordinator.record == current else { return }
+            guard observed == .armed(current) else {
+                coordinator.adopt(observed.armed == nil ? observed : .incomplete)
+                if observed == .off && ticket.removed {
+                    coordinator.phase = .stopped("Login item didn’t start. Automatic resume is off.")
+                }
+                return
+            }
+            if recheck { coordinator.checkObserver() }
+            else { coordinator.disable(message: "Login item didn’t start. Automatic resume is off.") }
+        }
     }
 
     @discardableResult
-    private func submit(_ work: @escaping @Sendable (AutomaticResumeService) -> State,
-                        finish: @escaping @MainActor (AutomaticResumeCoordinator, State) -> Void) -> Task<Void, Never> {
+    private func submit<Reply: Sendable>(_ work: @escaping @Sendable (AutomaticResumeService) -> Reply,
+                        finish: @escaping @MainActor (AutomaticResumeCoordinator, Reply) -> Void) -> Task<Void, Never> {
         revision &+= 1
         let ticket = revision
         let previous = pending

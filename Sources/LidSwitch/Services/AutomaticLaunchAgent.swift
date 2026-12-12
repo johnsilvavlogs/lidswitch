@@ -92,6 +92,7 @@ final class AutomaticLaunchAgent {
     private var sessionObservations: [NSObjectProtocol] = []
     private var schedule = LaunchSchedule()
     private var pendingLaunch: Task<Void, Never>?
+    private var readiness: AppInstanceLock?
 
     private init(scope: SessionPowerPolicy) { self.scope = scope }
 
@@ -152,6 +153,9 @@ final class AutomaticLaunchAgent {
             },
         ]
         updateOwner()
+        // Publish liveness only after the event handlers are installed.
+        // A failed marker must not stop this observer from doing its job.
+        readiness = try? AppInstanceLock.markObserverReady(scope)
         // System Settings can approve a waiting login item while the app
         // is hidden. This hint only asks that app to re-read its own consent.
         DistributedNotificationCenter.default().postNotificationName(

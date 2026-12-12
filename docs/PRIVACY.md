@@ -4,7 +4,7 @@
 
 LidSwitch has no app telemetry and sends no passwords, API keys, tokens, account identifiers, power state, or session data.
 
-Local user-owned state is limited to the disabled migration preference, an inert migration/diagnostic activation-lease record, and a bounded owner-only session decision history. Root-owned state records helper version, current acknowledgement, only the settings needed to restore a LidSwitch-owned change, and private `0600` terminal/recovery ledgers bounded to the newest 64 random session UUIDs so ended sessions cannot be replayed. The menu-bar app treats private recovery authority as opaque and uses only metadata plus the public bounded status projection. Root-owned `0644` administrator receipts contain only a random transaction UUID, operation, state, bounded outcome/reason, and an optional random session UUID. These records contain no account, device, command, or power-history data.
+Alongside the preferences and automatic resume data below, LidSwitch keeps an inert migration record and a bounded, owner-only session history. Root-owned state records the helper version, current acknowledgement, settings needed for restoration and private `0600` ledgers limited to the newest 64 session UUIDs to prevent replay. The menu bar app reads only metadata and the public status. Root-owned `0644` administrator receipts contain a random transaction UUID, operation, state, outcome, reason and an optional session UUID. These receipts contain no account, device, command or power history.
 
 The helper reads local power state through IOKit and macOS's local power-preference domain. It uses `pmset` only for privileged setting mutations and does not contact a network service.
 
@@ -15,6 +15,8 @@ automatic resume start off. If you enable **Resume automatically**, macOS
 registers a login item for your account. It watches for the installed app to
 exit and can reopen it quietly. The app keeps the chosen sources, boot and
 session identifiers and selected sleep timer values in a private local file.
+The app and login item use empty, private lock files to identify running
+instances. No process IDs are saved in those files.
 Turning off **Keep Mac awake**, choosing **Quit** or setting a timer cancels
 automatic resume and removes the login item.
 
