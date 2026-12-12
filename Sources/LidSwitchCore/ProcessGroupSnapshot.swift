@@ -51,14 +51,10 @@ package enum ProcessGroupSnapshot {
 
     package static func stableMembers(
         _ group: pid_t,
-        adapter: Adapter = .system
+        adapter: Adapter = .system,
+        expectedMemberCount: Int32? = nil
     ) -> [pid_t]? {
-        for _ in 0..<3 {
-            guard case let .capacity(hint) = adapter.probe(group),
-                  hint >= 0, hint < maximumPIDCapacity
-            else { return nil }
-            let capacity = max(1, hint + 1)
-
+        func stableRead(capacity: Int32) -> [pid_t]? {
             func exact(_ read: Read) -> [pid_t]? {
                 guard case let .members(storage, count) = read,
                       count >= 0, count < capacity, count <= Int32(storage.count)
@@ -71,9 +67,24 @@ package enum ProcessGroupSnapshot {
             }
 
             guard let first = exact(adapter.read(group, capacity)),
-                  let second = exact(adapter.read(group, capacity))
-            else { continue }
-            if first == second { return first }
+                  let second = exact(adapter.read(group, capacity)),
+                  first == second
+            else { return nil }
+            return first
+        }
+
+        // On Darwin the zero-buffer probe can return a system-wide count.
+        // Start with one spare slot for known small groups. A filled or
+        // changing buffer never proves completeness and uses the full probe.
+        if let expectedMemberCount, (0..<maximumPIDCapacity).contains(expectedMemberCount),
+           let members = stableRead(capacity: expectedMemberCount + 1) {
+            return members
+        }
+        for _ in 0..<3 {
+            guard case let .capacity(hint) = adapter.probe(group),
+                  hint >= 0, hint < maximumPIDCapacity
+            else { return nil }
+            if let members = stableRead(capacity: hint + 1) { return members }
         }
         return nil
     }

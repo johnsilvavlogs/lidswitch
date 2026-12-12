@@ -433,7 +433,11 @@ final class ShellRunnerTests: XCTestCase {
             release: { _ in calls.append("release"); return true }, transfer: { _, _ in calls.append("transfer"); return true },
             prepareSpawn: { _ in calls.append("spawn"); return .success(.init(child: 71, stdout: 8, stderr: 9)) },
             close: { calls.append("close:\($0)") }, makeNonblocking: { calls.append("nonblock:\($0)"); return true },
-            observe: { _, _ in calls.append("waitid"); return .exited }, group: { _, _ in calls.append("group"); return .goneESRCH },
+            observe: { _, _ in
+                let exited = calls.contains("drain:8")
+                calls.append("waitid")
+                return exited ? .exited : .running
+            }, group: { _, exited in calls.append("group"); return exited ? .goneESRCH : .live },
             signal: { _, signal, _ in calls.append("signal:\(signal)"); return true }, poll: { _, _, _ in calls.append("poll"); return 0 }, errno: { 0 },
             drain: { descriptor, _ in calls.append("drain:\(descriptor)"); return .eof },
             reapAttempt: { _, _ in calls.append("reap"); return .reaped },
@@ -442,6 +446,7 @@ final class ShellRunnerTests: XCTestCase {
         let result = Shell.run(.fixture(executable: "/bin/cat", arguments: ["/fixture"]), system: adapter)
         XCTAssertEqual(result.outcome, .completed)
         XCTAssertEqual(calls.filter { $0 == "bind:71" }.count, 1)
+        XCTAssertEqual(calls.filter { $0 == "poll" }.count, 1, "do not poll closed pipes after observing exit")
         XCTAssertEqual(calls.filter { $0 == "reap" }.count, 1)
         XCTAssertFalse(calls.contains { $0.hasPrefix("signal:") })
         XCTAssertEqual(calls.filter { $0.hasPrefix("close:") }.count, 2)

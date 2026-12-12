@@ -61,11 +61,11 @@
           <h1 id="hero-title">Close the lid. Let the job finish.</h1>
           <p class="hero-lede">
             Keep long builds, downloads, backups, and remote jobs running after
-            the lid closes. Each session is manual, AC-only, and tied to the
-            running app. Unplugging, quitting, restarting, or missing the safety
-            heartbeat ends the session, attempts a verified rollback, and never
-            rearms automatically. If rollback cannot be verified, LidSwitch shows
-            Recovery required instead of claiming success.
+            the lid closes. Turn on <strong>Keep Mac awake</strong> and choose
+            <strong>Plugged in</strong>, <strong>On battery</strong>, or both.
+            Quitting, restarting, or a safety timeout ends the session. If
+            LidSwitch cannot verify that sleep was restored, it shows
+            <strong>Restore required</strong>.
           </p>
           <div class="hero-actions" aria-label="Primary actions">
             <a class="button button-primary" href="/download/">
@@ -104,40 +104,41 @@
           <div
             class="app-panel-preview"
             role="img"
-            aria-label="LidSwitch menu panel showing Protection off, Prepare Safe Helper, Start Plugged-In Session, Protection active plugged in, Stop and Restore, and Remove Helper controls."
+            aria-label="LidSwitch menu panel showing Keep Mac awake switched on and Awake while plugged in. Power sources is expanded with Plugged in on and On battery off."
           >
             <div class="panel-header">
               <span class="panel-bolt" aria-hidden="true">↯</span>
-              <span>
-                <strong>LidSwitch</strong>
-                <small>Plugged in</small>
-              </span>
+              <strong>LidSwitch</strong>
             </div>
             <div class="panel-setting panel-setting-main">
-              <span>
-                <strong>Protection off</strong>
-                <small>Nothing starts until you choose a session.</small>
-              </span>
-            </div>
-            <div class="panel-actions" aria-hidden="true">
-              <span>Prepare Safe Helper</span>
-              <span>Start Plugged-In Session</span>
+              <strong>Keep Mac awake</strong>
+              <span class="panel-toggle panel-toggle-on" aria-hidden="true"></span>
             </div>
             <div class="panel-status">
               <span class="panel-dot" aria-hidden="true"></span>
               <span>
-                <strong>Protection active — plugged in</strong>
-                <small>Quit, unplug, restart, or a missed safety check ends this session.</small>
+                <strong>Awake</strong>
+                <small>Plugged in</small>
               </span>
             </div>
-            <div class="panel-metrics" aria-hidden="true">
-              <span>☾ System override verified</span>
-              <span>⌁ 30-second session lease</span>
+            <div class="panel-sources" aria-hidden="true">
+              <div class="panel-setting panel-setting-main">
+                <strong><span aria-hidden="true">⌄</span> Power sources</strong>
+                <span>Plugged in only</span>
+              </div>
+              <div class="panel-setting panel-source">
+                <span>Plugged in</span>
+                <span class="panel-toggle panel-toggle-on"></span>
+              </div>
+              <div class="panel-setting panel-source">
+                <span>On battery</span>
+                <span class="panel-toggle"></span>
+              </div>
+              <small>Choices are saved. Keep Mac awake starts off after launch.</small>
             </div>
             <div class="panel-actions" aria-hidden="true">
-              <span>↻</span>
-              <span>■ Stop and Restore</span>
-              <span>⌫ Remove Helper</span>
+              <span>Options</span>
+              <span>Quit</span>
             </div>
           </div>
         </div>
@@ -205,13 +206,13 @@
           </li>
           <li>
             <span class="step-number">3</span>
-            <h3>Prepare the safe helper</h3>
-            <p>Admin permission installs the compiled helper and removes old startup behavior. Protection remains off.</p>
+            <h3>Choose your power sources</h3>
+            <p>Open LidSwitch from the menu bar. If offered, choose <strong>Install Helper</strong>, <strong>Update Helper</strong>, or <strong>Repair Helper</strong> and approve the macOS prompt. Under <strong>Power sources</strong>, select plugged in, battery, or both.</p>
           </li>
           <li>
             <span class="step-number">4</span>
-            <h3>Start one plugged-in session</h3>
-            <p>Confirm Start Plugged-In Session, wait for Protection active — plugged in, then close the lid. Use Stop and Restore when the job finishes.</p>
+            <h3>Turn on Keep Mac awake</h3>
+            <p>First use may ask for administrator approval to install the helper. Wait for <strong>Awake</strong> before closing the lid. Turn the switch off to restore normal sleep.</p>
           </li>
         </ol>
       </section>
@@ -221,9 +222,9 @@
           <p class="eyebrow">Trust through control</p>
           <h2 id="safety-title">Know what changes. Undo it fast.</h2>
           <p>
-            LidSwitch has one job: prevent lid-close sleep during a session you
-            explicitly start while plugged in. It has no battery mode and no
-            login launch. Restore and removal controls stay in the menu.
+            LidSwitch keeps your Mac awake with the lid closed on the power
+            sources you select. It saves those choices and starts each new app
+            launch with protection off. There is no login launch.
           </p>
         </div>
         <div class="trust-grid">
@@ -236,12 +237,12 @@
             <p>Review the app, helper, docs, and packaging scripts before you run the DMG.</p>
           </article>
           <article>
-            <h3>Battery stays unchanged</h3>
-            <p>Unplugging ends the session. Reconnecting power never restarts it automatically.</p>
+            <h3>Battery is opt-in</h3>
+            <p>Protection continues between selected power sources. An unselected source pauses protection and restores normal sleep. Protection resumes when you return to a selected source while LidSwitch remains open with Keep Mac awake on.</p>
           </article>
           <article>
-            <h3>Restore is not hidden</h3>
-            <p>Stop and Restore and Remove Helper sit in the menu bar panel, not buried in a script.</p>
+            <h3>Restore normal sleep</h3>
+            <p>Turn off Keep Mac awake or choose Quit to restore normal sleep. To uninstall the helper, choose Remove Helper under Options.</p>
           </article>
         </div>
       </section>

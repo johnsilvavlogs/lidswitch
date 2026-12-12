@@ -115,6 +115,32 @@ final class HeartbeatComparatorBarrierTests: XCTestCase {
         ))
     }
 
+    func testComparatorChecksEveryChunkAndTheShortTail() throws {
+        let root = try TestSandbox.makeDirectory(label: "compare-chunks").url
+        let installed = root.appendingPathComponent("installed")
+        let bundled = root.appendingPathComponent("bundled")
+        let chunk = 64 * 1_024
+        let content = Data(repeating: 0x4a, count: 2 * chunk + 17)
+        try content.write(to: installed)
+        try content.write(to: bundled)
+        XCTAssertEqual(chmod(installed.path, 0o600), 0)
+        XCTAssertEqual(chmod(bundled.path, 0o600), 0)
+
+        func matches() -> Bool {
+            BoundedHelperComparator.matches(
+                installed: installed.path, bundled: bundled.path,
+                maximumBytes: content.count, expectedInstalledOwner: getuid()
+            )
+        }
+        XCTAssertTrue(matches())
+        for offset in [chunk - 1, chunk, content.count - 1] {
+            var mismatch = content
+            mismatch[offset] ^= 0xff
+            try mismatch.write(to: bundled)
+            XCTAssertFalse(matches(), "comparison accepted mismatch at byte \(offset)")
+        }
+    }
+
     func testComparatorRejectsSameSizeLeafReplacementAfterExactRead() throws {
         let root = try TestSandbox.makeDirectory(label: "compare-replace").url
         let installed = root.appendingPathComponent("installed")

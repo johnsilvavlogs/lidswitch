@@ -2,14 +2,16 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-Version `0.3.3` build `15` fixes a recovery error that could leave **Keep Mac awake** disabled after a session expired. **Restore Sleep** now checks the saved sleep settings before clearing the warning. It saves both power-source choices. Battery operation starts disabled until you select it. Approve helper installation once; ordinary switching and quitting use the installed authenticated helper without confirmation dialogs. Updating, repairing, or removing that privileged installation can still require macOS authorization.
+Version `0.4.0` build `16` fixes a case where the app kept asking for a repair after macOS had already restored sleep. When the helper can prove the previous command has stopped and the saved settings match, it finishes cleanup on its own. If the evidence conflicts, it keeps protection off and shows what needs attention.
+
+The helper stops its one-second timer when protection is off. Closing the panel also stops its periodic installation checks. Opening it, waking the Mac or changing power sources refreshes the app. Every new session still requires a fresh check.
 
 Click the LidSwitch icon in the menu bar or in Thaw to open the controls. Finder and Spotlight open the same window. The icon keeps its place when the power status changes. Closing that window leaves the menu bar app running.
 
 ## Safety model
 
-- Protection is off after install, app launch, login, or reboot. Source choices persist; the master switch does not automatically turn on at launch.
-- First setup installs helper version `15` into the root-owned `Current` release directory and removes old startup artifacts. An unavailable installation offers **Repair Helper**.
+- Protection is off after install, app launch, login, or reboot. LidSwitch remembers your source choices. Battery operation starts disabled until you select it.
+- First setup installs helper version `16` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.
@@ -115,7 +117,7 @@ See `docs/VALIDATION.md` and `docs/OPERATIONS.md` before running it.
 ~/Library/Application Support/LidSwitch/session-history.json
 ```
 
-The root authority files are private `0600`; the ordinary-user app reads only their metadata and the public bounded helper-status projection. The user activation-lease file is migration/diagnostic residue and cannot authorize the helper. The old `~/Library/LaunchAgents/com.johnsilva.LidSwitch.login.plist` and root `lidswitch-helper` shell script are legacy residue and must be disabled, unloaded, and removed before activation.
+Recovery records are private `0600` files. The app checks their metadata and reads the public status and enrollment policy. Only the helper interprets private recovery records. The user activation-lease file is migration/diagnostic residue and cannot authorize the helper. The old `~/Library/LaunchAgents/com.johnsilva.LidSwitch.login.plist` and root `lidswitch-helper` shell script are legacy residue and must be disabled, unloaded, and removed before activation.
 
 ## Privacy
 

@@ -174,6 +174,75 @@ final class HeartbeatLivenessFixtureTests: XCTestCase {
         XCTAssertFalse((firstCycle + unboundReconnectCycle + nextCycle).contains(UInt32(LS_OPERATION_BEGIN.rawValue)))
     }
 
+    func testKnownExactActiveConnectionMismatchDefersRebindUntilNextNormalCycle() throws {
+        let client = heartbeatRawClient()
+        let sessionID = UUID()
+        let begin = heartbeatRawReply(reason: "verified", sessionID: sessionID)
+        XCTAssertEqual(try client.resolveBeginWithTransportStateForTesting(sessionID: sessionID) { operation, requested in
+            XCTAssertEqual(operation, UInt32(LS_OPERATION_BEGIN.rawValue))
+            XCTAssertEqual(requested, sessionID)
+            return .accepted(begin)
+        }, .issued(begin))
+
+        XCTAssertThrowsError(try client.renewDirectForTesting(sessionID: sessionID) { operation, requested in
+            XCTAssertEqual(operation, UInt32(LS_OPERATION_RENEW.rawValue))
+            XCTAssertEqual(requested, sessionID)
+            return .rejected(heartbeatRawReply(reason: "connection-mismatch", sessionID: sessionID))
+        }) { XCTAssertEqual($0 as? HelperControlError, .rejected("connection-mismatch")) }
+
+        let guarded = try client.renewDirectForTesting(sessionID: sessionID) { _, _ in
+            XCTFail("direct-only recovery cannot issue another wire request")
+            throw HelperControlError.unavailable
+        }
+        XCTAssertEqual(guarded, .reconnectedButUnbound(reason: "reconnect-required"))
+
+        var recovery: [UInt32] = []
+        let rebound = try client.renewForTesting(sessionID: sessionID) { operation, requested in
+            recovery.append(operation)
+            XCTAssertEqual(requested, sessionID)
+            return .accepted(heartbeatRawReply(reason: "reconnected", sessionID: sessionID))
+        }
+        XCTAssertEqual(recovery, [UInt32(LS_OPERATION_RECONNECT.rawValue)])
+        XCTAssertEqual(rebound, .reconnected(originalExpiryMonotonic: 30))
+
+        let renewed = try client.renewDirectForTesting(sessionID: sessionID) { operation, requested in
+            XCTAssertEqual(operation, UInt32(LS_OPERATION_RENEW.rawValue))
+            XCTAssertEqual(requested, sessionID)
+            return .accepted(heartbeatRawReply(reason: "verified", sessionID: sessionID, expiry: 38))
+        }
+        XCTAssertEqual(renewed, .renewed(expiryMonotonic: 38))
+    }
+
+    func testRenewalRejectionsDoNotRebindUnknownForeignOrTerminalGenerations() throws {
+        let sessionID = UUID()
+        let cases: [(Bool, HelperControlExchangeOutcome?)] = [
+            (false, .rejected(heartbeatRawReply(reason: "connection-mismatch", sessionID: sessionID))),
+            (true, .rejected(heartbeatRawReply(reason: "connection-mismatch", sessionID: UUID()))),
+            (true, .rejected(heartbeatRawReply(reason: "connection-mismatch", sessionID: sessionID, expiry: 0, state: .terminal))),
+            (true, .rejected(heartbeatRawReply(reason: "root-state-lock-unavailable", sessionID: sessionID))),
+            (true, nil),
+        ]
+        for (knownBound, outcome) in cases {
+            let client = heartbeatRawClient()
+            if knownBound {
+                _ = try client.resolveBeginWithTransportStateForTesting(sessionID: sessionID) { _, _ in
+                    .accepted(heartbeatRawReply(reason: "verified", sessionID: sessionID))
+                }
+            }
+            XCTAssertThrowsError(try client.renewForTesting(sessionID: sessionID) { operation, _ in
+                XCTAssertEqual(operation, UInt32(LS_OPERATION_RENEW.rawValue))
+                guard let outcome else { throw HelperControlError.malformedReply }
+                return outcome
+            })
+            var nextCycle: [UInt32] = []
+            _ = try client.renewForTesting(sessionID: sessionID) { operation, _ in
+                nextCycle.append(operation)
+                return .accepted(heartbeatRawReply(reason: "verified", sessionID: sessionID, expiry: 38))
+            }
+            XCTAssertEqual(nextCycle, [UInt32(LS_OPERATION_RENEW.rawValue)])
+        }
+    }
+
     func testCoordinatorAndRawClientDeferReconnectAcrossLogicalCycles() throws {
         let root = try TestSandbox.makeDirectory(label: "heartbeat-raw-cycle-boundary").url
         let client = heartbeatRawClient()
@@ -1059,6 +1128,157 @@ final class HeartbeatLivenessFixtureTests: XCTestCase {
         XCTAssertTrue(ended.read { $0 }.isEmpty)
         XCTAssertTrue(diagnostics.flushForTesting())
         XCTAssertTrue(diagnostics.entries().filter { $0.event == "end" }.isEmpty)
+    }
+
+    func testSlowObservationAndReplyDoNotStarveRenewalOrTransportRecovery() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-attempt-cadence").url
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let attempts = HeartbeatLivenessBox([TimeInterval]())
+        let coordinator = SessionHeartbeatCoordinator(
+            observationInterval: 1,
+            renewalInterval: 8,
+            monotonicNow: { clock.read { $0 } },
+            observe: { _ in
+                clock.mutate { if $0 == 7.5 { $0 = 8 } }
+                return SessionHeartbeatObservation(power: .ac, authority: .verified, helperStatus: nil)
+            },
+            renew: { _, _, commit in
+                XCTAssertTrue(commit())
+                let attemptedAt = clock.read { $0 }
+                attempts.mutate { $0.append(attemptedAt) }
+                if attemptedAt == 8 {
+                    clock.mutate { $0 = 12 }
+                    return .renewed(expiryMonotonic: 38)
+                }
+                if attemptedAt == 16 {
+                    clock.mutate { $0 = 21 }
+                    throw HelperControlError.indeterminateTransport(60)
+                }
+                return .renewed(expiryMonotonic: 51)
+            },
+            revoke: { XCTFail("A slow reply does not authorize rollback") },
+            diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onAcknowledged: { _ in },
+            onEnded: { _, reason in XCTFail("Unexpected terminal result: \(reason)") }
+        )
+        coordinator.start(sessionID: UUID(), initialLeaseExpiresMonotonic: 30, initiallyAcknowledged: true)
+        clock.mutate { $0 = 7.5 }
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(attempts.read { $0 }, [8], "the observation crossed the renewal deadline")
+
+        clock.mutate { $0 = 16 }
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(attempts.read { $0 }, [8, 16], "reply latency must not shift renewal cadence")
+
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(attempts.read { $0 }, [8, 16, 21], "the timed-out attempt spent its retry interval")
+    }
+
+    func testUnknownPowerObservationThatCrossesHardExpiryEndsOnTheSameTick() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-slow-expiry").url
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let ended = HeartbeatLivenessBox([String]())
+        let coordinator = SessionHeartbeatCoordinator(
+            observationInterval: 3_600,
+            monotonicNow: { clock.read { $0 } },
+            observe: { _ in
+                clock.mutate { $0 = 30 }
+                return SessionHeartbeatObservation(power: .unknown, authority: .indeterminate, helperStatus: nil)
+            },
+            renew: { _, _, _ in XCTFail("Unknown power cannot renew"); return .renewed(expiryMonotonic: 60) },
+            revoke: { XCTFail("Hard expiry remains helper-owned") },
+            diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onAcknowledged: { _ in },
+            onEnded: { _, reason in ended.mutate { $0.append(reason) } }
+        )
+        coordinator.start(sessionID: UUID(), initialLeaseExpiresMonotonic: 30, initiallyAcknowledged: true)
+        clock.mutate { $0 = 29.5 }
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(ended.read { $0 }, ["lease-expired-before-renewal"])
+    }
+
+    func testEscapedAndReplayedWritePermitsCannotObserveOrRenew() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-permit-lifetime").url
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let observations = HeartbeatLivenessBox(0)
+        let previous = HeartbeatLivenessBox<(@Sendable () -> Bool)?>(nil)
+        let externalResult = HeartbeatLivenessBox<Bool?>(nil)
+        let externalFinished = DispatchSemaphore(value: 0)
+        let coordinator = SessionHeartbeatCoordinator(
+            observationInterval: 1,
+            monotonicNow: { clock.read { $0 } },
+            observe: { _ in
+                observations.mutate { $0 += 1 }
+                return SessionHeartbeatObservation(power: .ac, authority: .verified, helperStatus: nil)
+            },
+            renew: { _, _, commit in
+                if let earlier = previous.read({ $0 }) {
+                    XCTAssertFalse(earlier(), "an older attempt cannot commit within this generation")
+                } else {
+                    DispatchQueue.global().async {
+                        externalResult.mutate { $0 = commit() }
+                        externalFinished.signal()
+                    }
+                    XCTAssertEqual(externalFinished.wait(timeout: .now() + 1), .success)
+                    XCTAssertEqual(externalResult.read { $0 }, false)
+                }
+                XCTAssertTrue(commit())
+                XCTAssertFalse(commit(), "the write permit is single use")
+                previous.mutate { $0 = commit }
+                return .indeterminateNoAdvance(reason: "fixture")
+            },
+            revoke: {},
+            diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onAcknowledged: { _ in },
+            onEnded: { _, _ in }
+        )
+        coordinator.start(sessionID: UUID(), initialLeaseExpiresMonotonic: 30, initiallyAcknowledged: true)
+        for time: TimeInterval in [8, 9] {
+            clock.mutate { $0 = time }
+            coordinator.evaluateForTesting()
+        }
+        XCTAssertEqual(observations.read { $0 }, 4)
+    }
+
+    func testExplicitStopOwnsCleanupWhileWriteObservationIsInFlight() async throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-stop-during-observation").url
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let observations = HeartbeatLivenessBox(0)
+        let writeObservationEntered = DispatchSemaphore(value: 0)
+        let releaseWriteObservation = DispatchSemaphore(value: 0)
+        let effects = HeartbeatLivenessBox([String]())
+        let coordinator = SessionHeartbeatCoordinator(
+            observationInterval: 3_600,
+            monotonicNow: { clock.read { $0 } },
+            observe: { _ in
+                if observations.read({ $0 }) > 0 {
+                    writeObservationEntered.signal()
+                    _ = releaseWriteObservation.wait(timeout: .now() + 2)
+                    return SessionHeartbeatObservation(power: .disconnected, authority: .verified, helperStatus: nil)
+                }
+                observations.mutate { $0 += 1 }
+                return SessionHeartbeatObservation(power: .ac, authority: .verified, helperStatus: nil)
+            },
+            renew: { _, _, commit in
+                XCTAssertFalse(commit())
+                throw HelperControlError.rejected("stale-renewal")
+            },
+            revoke: { effects.mutate { $0.append("restore") } },
+            endRemote: { _, reason in effects.mutate { $0.append(reason) } },
+            diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onAcknowledged: { _ in },
+            onEnded: { _, _ in effects.mutate { $0.append("safety-end") } }
+        )
+        coordinator.start(sessionID: UUID(), initialLeaseExpiresMonotonic: 30, initiallyAcknowledged: true)
+        clock.mutate { $0 = 8 }
+        let evaluation = Task.detached { coordinator.evaluateForTesting() }
+        XCTAssertEqual(writeObservationEntered.wait(timeout: .now() + 1), .success)
+        let stopped = coordinator.stopInBackground(reason: "user-end")
+        releaseWriteObservation.signal()
+        await evaluation.value
+        let published = await stopped.value
+        XCTAssertTrue(published)
+        XCTAssertEqual(effects.read { $0 }, ["user-end"])
     }
 
     func testFinalWriteBoundaryExpiryUsesOneSampleAndFinishesWithoutLaterTick() throws {

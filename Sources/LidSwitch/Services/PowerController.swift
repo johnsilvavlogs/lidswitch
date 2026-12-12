@@ -348,6 +348,7 @@ private final class SnapshotProviderBox: @unchecked Sendable {
         @escaping InventoryCompletion
     ) -> Void
     let invalidateInventory: @Sendable () -> Void
+    let detachedSnapshot: @Sendable () -> PowerSnapshot
 
     init(
         cached: @escaping @Sendable (UUID?) -> PowerSnapshot,
@@ -362,6 +363,7 @@ private final class SnapshotProviderBox: @unchecked Sendable {
                 inventoryCompletion(next, nil)
             }
         }
+        detachedSnapshot = { cached(nil) }
         self.invalidateInventory = invalidateInventory
     }
 
@@ -380,6 +382,7 @@ private final class SnapshotProviderBox: @unchecked Sendable {
                 inventoryCompletion(result.snapshot, result.rejection)
             }
         }
+        detachedSnapshot = { resultProvider(nil, false).snapshot }
         self.invalidateInventory = invalidateInventory
     }
 
@@ -390,19 +393,24 @@ private final class SnapshotProviderBox: @unchecked Sendable {
                 // inventory while their exact authorization check is pending.
                 PowerInspector.invalidateInstallationInventory()
             }
-            fastCompletion(PowerInspector.dynamicSnapshot(ownedSessionID: ownedSessionID))
-            PowerInspector.requestInstallationInventory(
-                policy: force ? .forceFresh : .reuseIfFresh
-            ) { result in
-                inventoryCompletion(
-                    PowerInspector.dynamicSnapshot(
-                        ownedSessionID: ownedSessionID,
-                        inventory: result.inventory
-                    ),
-                    result.rejection
-                )
+            // This loader is called from the main actor during app launch.
+            // Keep file locks, powerd IPC and the installation inventory off it.
+            Task.detached(priority: .userInitiated) {
+                fastCompletion(PowerInspector.dynamicSnapshot(ownedSessionID: ownedSessionID))
+                PowerInspector.requestInstallationInventory(
+                    policy: force ? .forceFresh : .reuseIfFresh
+                ) { result in
+                    inventoryCompletion(
+                        PowerInspector.dynamicSnapshot(
+                            ownedSessionID: ownedSessionID,
+                            inventory: result.inventory
+                        ),
+                        result.rejection
+                    )
+                }
             }
         }
+        detachedSnapshot = { PowerInspector.rollbackDynamicSnapshot(ownedSessionID: nil) }
         invalidateInventory = PowerInspector.invalidateInstallationInventory
     }
 
@@ -415,13 +423,6 @@ private final class SnapshotProviderBox: @unchecked Sendable {
         loader(ownedSessionID, forceFresh, fastCompletion, inventoryCompletion)
     }
 
-    func detachedSnapshot() async -> PowerSnapshot {
-        await withCheckedContinuation { continuation in
-            load(ownedSessionID: nil, forceFresh: false,
-                 fastCompletion: { continuation.resume(returning: $0) },
-                 inventoryCompletion: { _, _ in })
-        }
-    }
 }
 
 private enum RefreshPurpose: Sendable {
@@ -643,7 +644,7 @@ struct PowerControllerSideEffects: @unchecked Sendable {
                 // in-memory generation that BEGIN/RENEW established.
                 Self.observedHeartbeatProjection(
                     sessionID: sessionID,
-                    native: PowerInspector.sessionHeartbeatObservation(sessionID: sessionID),
+                    native: PowerInspector.sessionHeartbeatObservation(),
                     now: Date(),
                     refreshGate: projectionRefresh,
                     onAcknowledged: onAcknowledged
@@ -1313,15 +1314,33 @@ final class PowerController: ObservableObject {
         guard bootstrap else { return }
         refresh()
         installPowerSourceObserver()
+    }
+
+    /// The helper and authenticated heartbeat own continuous session safety.
+    /// The GUI only needs a presentation timer while the panel is open.
+    func setControlPanelVisible(_ visible: Bool) {
+        guard visible, !terminationInvalidated else {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+            return
+        }
+        if !refreshInFlight { refresh() }
+        guard refreshTimer == nil else { return }
         refreshTimer = Timer.scheduledTimer(
             withTimeInterval: Self.refreshInterval,
             repeats: true
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refresh()
+                guard let self, self.refreshTimer != nil, !self.isBusy, !self.refreshInFlight else { return }
+                self.refresh()
             }
         }
+        refreshTimer?.tolerance = 3
     }
+
+#if DEBUG
+    var panelRefreshScheduledForTesting: Bool { refreshTimer?.isValid == true }
+#endif
 
     var menuBarSymbol: String {
         displayedStatus.menuBarSymbol
@@ -2188,7 +2207,9 @@ final class PowerController: ObservableObject {
                 recoveryRequiresRepair = (error as? HelperControlError)?.requiresInlineRepair == true
             }
 
-            let next = restoreVerificationWaiter()
+            // An authenticated, definitive repair rejection cannot improve
+            // by waiting for a status publication the helper did not promise.
+            let next = recoveryRequiresRepair ? self.snapshotProviders.detachedSnapshot() : restoreVerificationWaiter()
             await MainActor.run {
                 guard self.sessionEpoch == operationEpoch, self.activeSessionID == nil else { return }
                 self.snapshot = next
@@ -2417,6 +2438,8 @@ final class PowerController: ObservableObject {
             return
         }
 
+        let alreadyDetached = !isCancelRestoring && cleanupOwnership == nil
+            && activeSessionID == nil && heartbeat == nil && snapshot.ownedSessionID == nil
         operationPhase = .endingRestoring
         isBusy = true
         alert = nil
@@ -2456,7 +2479,9 @@ final class PowerController: ObservableObject {
             } else {
                 savedPreferenceFailure = nil
             }
-            var next = await Self.rollbackSnapshot(
+            // Without a local generation there is no pending END to await.
+            // Inspect once, then go directly to authenticated RESTORE if needed.
+            var next = alreadyDetached ? snapshotProviders.detachedSnapshot() : await Self.rollbackSnapshot(
                 for: expectedOwner, snapshotProviders: snapshotProviders, waiter: safeRollbackWaiter
             )
             var recoveryFailureMessage: String?
@@ -2879,7 +2904,7 @@ final class PowerController: ObservableObject {
         // selected power baseline. A missing status-file projection cannot
         // improve that proof by consuming the full rollback polling timeout.
         if expectedOwner?.hasAuthenticatedTerminalProof == true {
-            let next = await snapshotProviders.detachedSnapshot()
+            let next = snapshotProviders.detachedSnapshot()
             if hasNoOwnedSession(next) { return next }
         }
         return waiter()
@@ -3081,12 +3106,12 @@ final class PowerController: ObservableObject {
         ownedSessionID: UUID?,
         condition: (PowerSnapshot) -> Bool
     ) -> PowerSnapshot {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = MonotonicClock.seconds() + timeout
         // Rollback/termination proof is intentionally dynamic-only. Static
         // codesign, helper comparison, and launchd inventory cannot improve
         // proof that the live sleep override is off, and must never delay it.
         var latest = PowerInspector.rollbackDynamicSnapshot(ownedSessionID: ownedSessionID)
-        while !condition(latest), Date() < deadline {
+        while !condition(latest), MonotonicClock.seconds() < deadline {
             Thread.sleep(forTimeInterval: 0.25)
             latest = PowerInspector.rollbackDynamicSnapshot(ownedSessionID: ownedSessionID)
         }

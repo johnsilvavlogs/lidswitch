@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.3.2` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.4.0` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -9,17 +9,17 @@ LidSwitch `0.3.2` is a SwiftPM menu bar app with four targets:
 
 ## Session flow
 
-1. The user prepares helper version `14` in the root-owned `Current` directory; legacy login and shell-helper artifacts are removed while protection remains off.
-2. After setup, the user turns **Keep Mac awake** on with the master switch. Saved **Plugged in** and **On battery** choices select the power sources.
-3. The app begins an authenticated raw-XPC session. The legacy user-owned activation lease is inert diagnostic/migration state only; it cannot authorize the helper.
-4. launchd exposes one authenticated Mach service. It has no `WatchPaths` or `StartInterval` trigger.
-5. The helper verifies the enrolled caller identity, session UUID, current AC power, and settings before changing anything.
-6. Before changing anything, the helper writes a root-owned applied-state record. It then applies AC sleep `0` when needed and `SleepDisabled=1`, verifying both.
-7. A serial `DispatchSourceTimer` coordinator accepts **active** only when the lease, fresh helper acknowledgement, session UUID, and direct AC source agree. It never depends on the main run loop or a full `PowerInspector.snapshot`, and it is the sole termination authority for an owned active generation.
-8. The coordinator renews every 8 seconds using monotonic deadlines. Immediately before atomic lease publication, it rechecks the prior expiry and fresh matching helper/AC state.
-9. The root-owned private `0600` `terminal-generations` ledger is the authoritative tombstone, bounded to the newest 64 session UUIDs; helper status remains the public acknowledgement surface. Replaying a fresh lease with a tombstoned UUID cannot reactivate the helper.
+1. The user prepares helper version `16` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+2. The master switch starts a session for the selected **Plugged in** or **On battery** sources. The selection persists across launches. Activation requires a new request.
+3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
+4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
+5. The helper verifies the enrolled caller, process identity, session UUID, power source and settings. It saves both selected timer baselines, including zero, before applying an override.
+6. The app observes current power, the helper acknowledgement and the lease on a serial heartbeat queue. An interrupted transport may reconnect to that same generation, with its original expiry. Reconnecting cannot extend a lease.
+7. The app renews every eight seconds with monotonic deadlines. A fresh check gates each write. Stop invalidates pending renewals before beginning cleanup.
+8. The helper parks its one-second timer outside a session. The app refreshes on launch, panel open, wake, source notifications and explicit Refresh. Its periodic presentation timer runs only with the panel open. During recovery a directory notification can request a fresh inspection. The event itself carries no authority.
+9. The root-owned private `0600` `terminal-generations` ledger retains the latest 64 terminal session UUIDs. A replay of a listed session cannot reactivate the helper.
 10. Uninstall keeps `recovery-reservations` as a verified empty private ledger so its pair with `terminal-generations` remains structurally complete for reinstall. Builds that previously deleted that inode are repaired only by an explicit install one-shot, only with no runtime or mutable authority present, and only when a canonical terminal `safe-idle` uninstall receipt exactly reconstructs the retained proof and terminal lineage. That receipt is a migration anchor, never session or power-mutation authority.
-11. Install, Restore, Quit fallback, and Remove use one staged verified helper:
+11. Ordinary Restore and Quit use authenticated XPC. Installation, repair and removal use one staged, verified helper to
     provision the fixed root lock, run one typed recovery intent, require exact
     safe-idle proof, and only then publish or remove generations. The
     administrator shell owns staging/launchd/receipt mechanics only; its mutable
@@ -48,7 +48,7 @@ sessionless migrated proof exists, its bytes are immutable; replay accepts only
 an exact native-safe/proof-published journal reason and exact fresh native
 values, then advances only the journal/cleanup boundary.
 Applied authority has an explicit provenance boundary: only canonical private
-schema-3 state can be current process-bound authority. Schema 2 and historical
+process-bound state can authorize a reconnect. New records use schema 4. Schema 2 and historical
 four/six-key state are restore-only at every mode and ownership combination;
 chmod cannot promote them. Quiesced recovery rejects incompatible completed
 proof before any authority mutation, and authorized legacy recovery strips
@@ -58,18 +58,13 @@ and successful recovery additionally require a fresh global
 
 ## End and recovery
 
-Unplug, quit, reboot, app death, lease expiry, invalid input, lost acknowledgement, signal, or setting drift ends the session. One exception is a single owned `SleepDisabled=0` loss while AC, the matching current lease, applied-state, helper session, and nonterminal generation all still agree: the connected `HelperControlService` tick routes that exact observation into the one-time repair path, records a root-owned bounded `recovery_budget=reserved` marker before mutation and `spent` after success, then reapplies `SleepDisabled=1` to the same UUID. The marker survives helper restart; a restart while reserved fails closed, while a restart with spent budget retains the spent state. App and helper inspections use IOKit plus `CFPreferences` reads of `com.apple.PowerManagement`; failed synchronization or unreadable helper values are indeterminate and fail closed. Only privileged mutations use bounded `pmset` commands. The release helper does not inherit the retired runtime's 100/300 ms tolerance loop: direct unreadable values trigger no setter action and leave durable authority for explicit recovery. A second owned loss in that generation, explicit AC-sleep drift, terminal markers, or a failed reapply also terminalizes and restores. Restoration:
+A disallowed source, Quit, app death, lease expiry, lost acknowledgement or an invalid session ends protection. A single owned loss of `SleepDisabled` can be repaired while the live peer, allowed power source, private applied state and unexpired generation agree. The helper reserves the recovery budget before changing power and marks it spent after success. A restart cannot replenish that budget.
 
-- clears `SleepDisabled` only when LidSwitch recorded ownership;
-- restores AC sleep only if the current value still equals LidSwitch's applied `0`;
-- never applies a stale saved value of `0`;
-- verifies restoration; timer backoff is observation/status-projection only,
-  and never retries a power setter;
-- retains applied-state and emits `recovery-required` on failure.
+Only the privileged helper runs bounded `pmset` mutations. It restores the sleep override and source timers it owns and verifies native readback. Unrecognized settings stay untouched. An uncertain setter result blocks another setter. Bounded retries may verify that the command has exited and that settings match, or retry work known to have stopped before any power mutation.
 
-launchd uses `KeepAlive.SuccessfulExit=false` with throttling only to recover abnormal helper exits. Clean expiry and clean restoration exit successfully and do not persist.
+A crash may leave a terminal session with a private applied record even when the Mac has already restored every saved setting. For detached cleanup across boots, the helper requires current-format authority, the expected owner, valid boot identities, the latest terminal UUID, a verified extinct command, valid ledgers and exact native timer readback with `SleepDisabled=0`. It can then finish the terminal record and remove the applied state under the same lock. Unpublished claim files can be retired only after independent proof and descriptor checks. A prior boot cannot reconnect or enable protection.
 
-After the app heartbeat observes a terminal helper state, the menu remains in a bounded restoring state while authoritative observation resolves the terminal predicate. There is no universal 30-second setter-retry window: timer work may observe native/status state and retry a failed status projection only. A typed red rollback-verification alert is shown only if observation still cannot prove `SleepDisabled=0`, no activation lease, and no helper recovery marker. Every later authoritative snapshot (bootstrap, manual refresh, timer, and power-source observer) rechecks that exact predicate; it clears only that typed alert when no newer local session exists, announces the safe-idle transition once, and retains all generic operation errors and unsafe/unknown snapshots. Only an explicit user Restore may initiate another setter attempt.
+The app accepts an authenticated terminal reply for its own generation only when the power values match. Otherwise it checks the live state and fresh status within a deadline. When no generation is ending, Quit inspects once before requesting a restore. A repair warning clears only after verified recovery. Closing the panel leaves the session running.
 
 ## Contained command cleanup and status projection
 
@@ -95,13 +90,9 @@ bounded EINTR exhaustion, ECHILD, or an owner deadline retain the receipt/mutati
 typed `containment-extinction-unproven` state. TERM intent/issued and KILL
 intent/issued are separately persisted, so restart takeover never rewinds KILL
 or emits a second signal. Each owner-bound nonblocking reap observation is
-CAS-persisted before `waitpid`; an unproven observation may retry only within
-the finite owner lease and bounded attempt count. At either limit the receipt
-transitions once to retained `ambiguous`, never removes the receipt, emits no
-new signal, and schedules no automatic cleanup. Any ambiguity, including total-lifetime expiry,
-persists the terminal `ambiguous` phase; receipt removal follows only a
-persisted `extinguished` phase, which itself requires a durable EINTR-safe
-parent-reap latch plus stable empty inventory, and exact durable removal.
+persisted before `waitpid`. A brief Darwin exit race can hide a direct child's executable or group lookup. The runner rechecks the birth tuple, parent and exit status without consuming the child, then verifies group extinction after reaping. A mismatched executable, identity or inventory keeps the fence in place.
+
+An ambiguous record can only progress through exact reaping or verified extinction. A terminal record left during removal is parsed again, including its exact quarantine when the public name is absent. After a fresh extinction check the helper verifies the same token under lock before finishing removal. A status publication failure cannot erase a durable terminal proof.
 
 Public `helper-status` is deliberately not authority. Each authoritative
 `HelperControlService`/`RecoveryCoordinator` status change writes a strict root-private
@@ -109,7 +100,7 @@ Public `helper-status` is deliberately not authority. Each authoritative
 converged. A task contains a token/CAS generation, authority snapshot digest,
 session, reason digest, boot identity, immutable public payload times, attempt,
 deadline, and next attempt. A single status-only dispatcher hydrates the task
-before recovery mutation, coalesces an identical target, gives a changed target
+after the recovery transaction, coalesces an identical target, gives a changed target
 a newer generation, resets monotonic retry timing safely on boot change, and
 performs bounded backoff outside root-state transactions and the containment
 queue. A separate root-private monotonic generation watermark survives task
@@ -155,6 +146,6 @@ claim is made.
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.3.2`, `CFBundleVersion=14`, and helper version `14` under `Contents/Library/LaunchServices`; the installed helper is exposed through the authenticated raw-XPC Mach service, never a lease `WatchPaths` trigger.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.0`, `CFBundleVersion=16`, and helper version `16` under `Contents/Library/LaunchServices`; the installed helper is exposed through the authenticated raw-XPC Mach service, never a lease `WatchPaths` trigger.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.

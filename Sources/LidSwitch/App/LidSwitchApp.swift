@@ -45,12 +45,16 @@ struct LidSwitchApp: App {
 }
 
 @MainActor
-final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate {
+final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static weak var controller: PowerController?
     static weak var confirmationPresenter: NativeConfirmationPresenter?
 
     private var statusItem: NSStatusItem?
     private var statusObservation: AnyCancellable?
+    private var wakeObservation: AnyCancellable?
+    private var recoveryObservation: AnyCancellable?
+    private var recoverySource: DispatchSourceFileSystemObject?
+    private var recoveryRefresh: Task<Void, Never>?
     private var controlPanelWindow: NSWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -61,6 +65,15 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate {
         guard let button = item.button else { return }
         LidSwitchStatusButton.configure(button, target: self, action: #selector(openControlPanel))
         LidSwitchStatusButton.update(button, status: controller.displayedStatus)
+        wakeObservation = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak controller] _ in controller?.refresh() }
+        recoveryObservation = controller.$snapshot.map(\.helperRecoveryRequired)
+            .combineLatest(controller.$operationPhase)
+            .map { warning, phase in warning || phase == .recoveryRequired }
+            .removeDuplicates()
+            .sink { [weak self] needed in self?.observeRecovery(needed) }
 
         // @Published emits before its value changes. Read the complete display
         // state on the next main-queue turn, just as a SwiftUI view update would.
@@ -71,6 +84,38 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak button] status in
                 if let button { LidSwitchStatusButton.update(button, status: status) }
             }
+    }
+
+    // A completed out-of-process repair can publish a terminal status whose
+    // freshness window is shorter than the ordinary presentation interval.
+    // Watch only while fenced. A notification is a hint to inspect again,
+    // never proof of restoration or permission to start a session.
+    private func observeRecovery(_ needed: Bool) {
+        recoverySource?.cancel()
+        recoverySource = nil
+        recoveryRefresh?.cancel()
+        recoveryRefresh = nil
+        guard needed else { return }
+        let fd = open(AppPaths.rootSupportDirectory, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main
+        )
+        source.setCancelHandler { close(fd) }
+        source.setEventHandler { [weak self] in
+            guard let self, self.recoveryRefresh == nil else { return }
+            // Batch the private writes and the atomic public status rename.
+            self.recoveryRefresh = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+                self?.recoveryRefresh = nil
+                guard let controller = Self.controller, !controller.isBusy,
+                      controller.operationPhase == .recoveryRequired || controller.snapshot.helperRecoveryRequired
+                else { return }
+                controller.refresh()
+            }
+        }
+        recoverySource = source
+        source.activate()
     }
 
     // A menu-bar manager can press the button through Accessibility while its
@@ -91,6 +136,7 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate {
             window.title = "LidSwitch"
             window.identifier = NSUserInterfaceItemIdentifier("LidSwitchControlPanel")
             window.styleMask = [.titled, .closable]
+            window.delegate = self
             window.isReleasedWhenClosed = false
             window.collectionBehavior.insert(.moveToActiveSpace)
             window.center()
@@ -100,7 +146,12 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        controller.refresh()
+        controller.setControlPanelVisible(true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === controlPanelWindow?.window else { return }
+        Self.controller?.setControlPanelVisible(false)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -130,6 +181,8 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        recoveryObservation?.cancel()
+        observeRecovery(false)
         Self.controller?.revokeForImmediateTermination()
     }
 }

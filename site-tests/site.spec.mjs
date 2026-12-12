@@ -1,4 +1,11 @@
 import { expect, test } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+
+const { qualifiedSystemBuild } = JSON.parse(readFileSync(new URL('../release/identity.json', import.meta.url), 'utf8'));
+
+test.beforeEach(async ({ page }) => {
+  await page.route('https://github.com/**', route => route.abort());
+});
 
 test('hero communicates the job and primary actions', async ({ page }) => {
   await page.goto('/');
@@ -21,6 +28,11 @@ test('manual install friction is explicit before download', async ({ page }) => 
   await expect(page.getByText(/not App Store distributed or\s+notarized/i)).toBeVisible();
   await expect(page.getByText(/Open Anyway/i).first()).toBeVisible();
   await expect(page.getByRole('heading', { name: 'A manual install with the approval steps up front.' })).toBeVisible();
+  const install = page.locator('#install');
+  await expect(install.getByText('Install Helper', { exact: true })).toBeVisible();
+  await expect(install.getByText('Power sources', { exact: true })).toBeVisible();
+  await expect(install.getByRole('heading', { name: 'Turn on Keep Mac awake' })).toBeVisible();
+  await expect(install.getByText(/Wait for Awake before closing the lid/i)).toBeVisible();
 });
 
 test('safety and public-source trust claims are visible and bounded', async ({ page }) => {
@@ -30,8 +42,16 @@ test('safety and public-source trust claims are visible and bounded', async ({ p
   await expect(page.getByRole('heading', { name: 'No app telemetry' })).toBeVisible();
   await expect(page.getByText(/Vercel Web Analytics for aggregate traffic/i)).toBeVisible();
   await expect(page.getByText(/GitHub counts release downloads/i)).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Battery stays unchanged' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Restore is not hidden' })).toBeVisible();
+  const batteryCard = page.locator('#safety article').filter({ has: page.getByRole('heading', { name: 'Battery is opt-in' }) });
+  await expect(batteryCard).toBeVisible();
+  await expect(batteryCard).toContainText('Protection continues between selected power sources.');
+  await expect(batteryCard).toContainText('An unselected source pauses protection and restores normal sleep.');
+  await expect(batteryCard).toContainText('Protection resumes when you return to a selected source while LidSwitch remains open with Keep Mac awake on.');
+  await expect(page.locator('#safety')).toContainText('starts each new app launch with protection off');
+  const restoreCard = page.locator('#safety article').filter({ has: page.getByRole('heading', { name: 'Restore normal sleep' }) });
+  await expect(restoreCard).toBeVisible();
+  await expect(restoreCard).toContainText('Turn off Keep Mac awake or choose Quit to restore normal sleep.');
+  await expect(restoreCard).toContainText('Remove Helper under Options.');
   await expect(page.getByRole('heading', { name: 'Source is public' })).toBeVisible();
 });
 
@@ -62,15 +82,26 @@ test('product preview has useful accessible context without bitmap scaling', asy
   const productPreview = page.getByRole('img', { name: /LidSwitch menu panel/i });
   await expect(productPreview).toBeVisible();
   await expect(productPreview).toHaveClass(/app-panel-preview/);
-  await expect(productPreview).toHaveAttribute('aria-label', /Prepare Safe Helper/);
-  await expect(productPreview).toHaveAttribute('aria-label', /Start Plugged-In Session/);
-  await expect(productPreview).toHaveAttribute('aria-label', /Stop and Restore/);
+  await expect(productPreview).toHaveAccessibleName(/Keep Mac awake switched on and Awake while plugged in/);
+  await expect(productPreview).toHaveAccessibleName(/Power sources is expanded with Plugged in on and On battery off/);
+  await expect(productPreview.getByText('Awake', { exact: true })).toBeVisible();
+  await expect(productPreview.getByText('Plugged in only', { exact: true })).toBeVisible();
+  await expect(productPreview.getByText('On battery', { exact: true })).toBeVisible();
+  await expect(productPreview.locator('.panel-setting-main .panel-toggle-on')).toHaveCount(1);
+  await expect(productPreview.locator('.panel-source .panel-toggle-on')).toHaveCount(1);
+  await expect(productPreview.locator('.panel-source .panel-toggle:not(.panel-toggle-on)')).toHaveCount(1);
 });
 
-test('architecture support is disclosed clearly', async ({ page }) => {
+test('the website and download page disclose the qualified macOS build', async ({ page }) => {
   await page.goto('/');
-  await expect(page.getByText(/macOS 26\.5\.2 build 25F84/i).first()).toBeVisible();
+  await expect(page.locator('.manual-note')).toContainText(`macOS build ${qualifiedSystemBuild}.`);
+  await expect(page.locator('.manual-note')).toBeVisible();
   await expect(page.getByText(/Other builds remain off/i)).toBeVisible();
+  await page.goto('/download/', { waitUntil: 'domcontentloaded' });
+  const download = page.locator('.download-card');
+  await expect(download).toBeVisible();
+  await expect(download).toContainText(`macOS build ${qualifiedSystemBuild}.`);
+  await expect(download).toContainText('Other builds keep protection off.');
 });
 
 test('responsive lossless LidSwitch icons render in the brand and use-case cards', async ({ page }) => {
@@ -93,6 +124,7 @@ test('responsive lossless LidSwitch icons render in the brand and use-case cards
   for (const iconPath of iconPaths) {
     const icon = page.locator(`img[src="${iconPath}"]`).first();
     await expect(icon).toBeVisible();
+    await icon.scrollIntoViewIfNeeded();
     await expect(icon).toHaveJSProperty('complete', true);
     await expect(icon).not.toHaveJSProperty('naturalWidth', 0);
   }
@@ -183,11 +215,13 @@ test('download page hands off to GitHub Releases', async ({ page }) => {
   await page.goto('/download/', { waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('heading', { name: 'Opening the current LidSwitch release.' })).toBeVisible();
   await expect(page.getByText(/DMG is published on GitHub Releases/i)).toBeVisible();
-  await expect(page.getByText(/not App Store distributed or notarized/i)).toBeVisible();
+  await expect(page.locator('.download-card')).toContainText('not App Store distributed or notarized');
   await expect(page.getByText(/Open Anyway/i)).toBeVisible();
   await expect(page.getByText(/download intent/i)).toBeVisible();
   await expect(page.getByRole('status')).toHaveText('GitHub Releases opens in three seconds.');
-  await expect(page.getByText(/does not claim that the DMG is installed/i)).toBeVisible();
+  await expect(page.locator('.download-card')).toContainText('does not claim that the DMG is installed');
+  await expect(page.locator('.download-card')).toContainText('Plugged in, On battery, or both under Power sources and turn on Keep Mac awake');
+  await expect(page.locator('.download-card')).toContainText('Wait for Awake before closing the lid.');
   await expect(page.locator('meta[http-equiv="refresh"]')).toHaveAttribute(
     'content',
     '3; url=https://github.com/johnsilvavlogs/lidswitch/releases/latest'

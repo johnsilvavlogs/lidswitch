@@ -69,7 +69,11 @@ final class RecoveryCoordinator {
         // expired and whose exact members and PGID/SID are stably absent. No
         // signal or second power mutation is reachable here. An exact exited
         // direct child may be reaped once before a fresh extinction check.
-        if intent != .startup && !allowReconnect {
+        if intent == .startup && allowReconnect {
+            // launchd may stop this process before any asynchronous cleanup
+            // runs. Verify only already-terminal work before binding XPC.
+            verifyTerminalContainment(store: store)
+        } else if intent != .startup && !allowReconnect {
             _ = Self.reconcileExtinctExpiredContainment(store: store)
         }
         guard let outcome = store.withTransaction({ transaction in
@@ -108,7 +112,6 @@ final class RecoveryCoordinator {
                 writer: statusProjectionWriter
             )
         }
-        Self.scheduleContainmentCleanup(configuration: configuration)
         return outcome
     }
 
@@ -122,8 +125,8 @@ final class RecoveryCoordinator {
         } ?? false
     }
 
-    /// Explicit RESTORE may finish an already applied rollback once the
-    /// contained process is proved extinct, or resume a prior terminal cleanup.
+    /// Finish an already applied rollback once the contained process is
+    /// proved extinct, or resume a prior terminal cleanup. No setters here.
     /// Incomplete readback leaves the recovery evidence in place.
     func finishVerifiedRollback(
         store: RecoveryAuthorityStore,
@@ -151,22 +154,36 @@ final class RecoveryCoordinator {
         }
 
         guard store.containmentReceiptRecord() == .absent,
-              store.authorityRootInventoryIsSafe,
               store.journalRecord() == .absent,
-              store.recoveryBudgetRecord() != .invalid,
               state.isReconnectable,
               let owner = state.owner,
               owner.euid == configuration.expectedOwnerUID,
-              owner.bootID == bootIdentity(),
+              let currentBoot = bootIdentity(), !currentBoot.isEmpty,
+              // A previous boot is never reconnectable. Only the detached,
+              // fully terminal schema-4 path may verify its saved baselines.
+              owner.bootID == currentBoot || (activeSession == nil
+                  && state.payloadShape == .schemaFifteen
+                  && UUID(uuidString: owner.bootID) != nil
+                  && UUID(uuidString: currentBoot) != nil),
               (activeSession == nil || state.sessionID == activeSession),
               matchingActiveState(state),
               case let .privateAuthority(terminalEntries, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
               terminalEntries.last == state.sessionID,
               case .privateAuthority = store.ledger(RecoveryAuthorityStore.reservationBasename),
+              // Cleanup may have removed the budget before the applied leaf.
+              // Reconnect eligibility is intentionally stricter than retirement.
+              store.recoveryBudgetRecord() != .invalid,
               let snapshot = strictSnapshot(),
               !snapshot.sleepDisabled,
               (state.originalACSleep == nil || snapshot.acSleepMinutes == state.originalACSleep),
-              (state.originalBatterySleep == nil || snapshot.batterySleepMinutes == state.originalBatterySleep)
+              (state.originalBatterySleep == nil || snapshot.batterySleepMinutes == state.originalBatterySleep),
+              // Under the same exclusive writer lock, a crash may have left
+              // unpublished claims. They cannot prove extinction. Require the
+              // independent proof and validate the whole inventory first.
+              store.authorityRootInventoryIsSafe || (proof == .containmentExtinguished
+                  && store.reconcileAbandonedPublicationTemporaries(
+                    transaction, limitedTo: RecoveryAuthorityStore.containmentReceiptBasename
+                  ) && store.authorityRootInventoryIsSafe)
         else { return unverified }
 
         let reason = proof.kind == .terminal ? proof.reason : terminalReason
@@ -232,6 +249,17 @@ final class RecoveryCoordinator {
             // is the only durable authority until extinction is exact.
             Self.scheduleContainmentCleanup(configuration: configuration)
             return .recoveryRequired("containment-pending")
+        }
+        // The final command may have committed just before a crash. If the
+        // exact terminal generation is already restored, complete only its
+        // bookkeeping before opening the listener. Missing or conflicting
+        // evidence stays fenced and never falls through to a setter.
+        if execution == .daemonStartup,
+           store.proofRecord() == .valid(.containmentExtinguished),
+           let result = finishVerifiedRollback(
+               store: store, transaction: transaction, terminalReason: terminalReason ?? "startup-recovery"
+           ) {
+            return result
         }
         let legacyWritersStopped: Bool
         if execution.requiresLegacyWriterQuiescence {
@@ -1068,7 +1096,11 @@ final class RecoveryCoordinator {
                                                  store: store, transaction: transaction, configuration: configuration,
                                                  storeFactory: storeFactory,
                                                  writer: statusProjectionWriter) else {
-            _ = store.markRecoveryRequired("status-projection-enqueue-failed", transaction)
+            // The diagnostic queue can be reconstructed. Never destroy the
+            // only proof that an already removed applied record is terminal.
+            if state != "terminal" {
+                _ = store.markRecoveryRequired("status-projection-enqueue-failed", transaction)
+            }
             return false
         }
         return true
@@ -1246,6 +1278,45 @@ final class RecoveryCoordinator {
         return .recoveryRequired(reason)
     }
 
+    /// An expired lease and a reboot use different monotonic time origins.
+    /// For a terminal session we can observe extinction without claiming or
+    /// signalling anything. Revalidate the exact receipt and authority under
+    /// the lock after the kernel observations. A same-boot owner keeps its lease.
+    func verifyTerminalContainment(store: RecoveryAuthorityStore) {
+        guard store.containmentReceiptRecord() != .absent else { return }
+        func candidate() -> ContainedProcessReceipt? {
+            guard case let .privateAuthority(state) = store.appliedRecord(),
+                  state.isReconnectable, state.payloadShape == .schemaFifteen,
+                  let owner = state.owner, owner.euid == configuration.expectedOwnerUID,
+                  let boot = bootIdentity(), let currentBoot = UUID(uuidString: boot),
+                  let oldBoot = UUID(uuidString: owner.bootID),
+                  case let .privateAuthority(terminal, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
+                  terminal.last == state.sessionID,
+                  case .privateAuthority = store.ledger(RecoveryAuthorityStore.reservationBasename),
+                  store.journalRecord() == .absent, store.recoveryBudgetRecord() != .invalid,
+                  case let .valid(proof) = store.proofRecord(),
+                  proof.kind == .recoveryRequired || (proof.kind == .terminal && proof.sessionID == state.sessionID)
+            else { return nil }
+            if let closed = store.extinguishedContainmentReceipt() { return closed }
+            guard case let .valid(current) = store.containmentReceiptRecord(),
+                  current.phase == .term || current.phase == .kill || current.phase == .ambiguous,
+                  oldBoot != currentBoot ||
+                    current.ownerDeadlineNanoseconds < UInt64(max(0, MonotonicClock.seconds()) * 1_000_000_000)
+            else { return nil }
+            return current
+        }
+        guard let receipt = store.withTransaction({ _ in candidate() }) ?? nil,
+              let owner = receipt.cleanupOwnerToken,
+              ContainedProcessRunner.cleanupStep(receipt: receipt, owner: owner, now: .max) == .extinguished
+        else { return }
+        _ = store.withTransaction { transaction in
+            guard candidate() == receipt else { return false }
+            return Self.retireExtinctContainmentReceipt(
+                receipt, owner: owner, store: store, transaction: transaction
+            )
+        }
+    }
+
     /// Claim under RootStateLock, run exactly one signal/reap/inventory action
     /// after releasing it, then compare-and-swap the same token back under the
     /// lock. A queued task is therefore never allowed to wedge XPC or status.
@@ -1261,19 +1332,20 @@ final class RecoveryCoordinator {
         }
     ) -> Bool {
         let now = clock()
-        let owner = UUID()
+        let claimant = UUID()
         guard var receipt = store.withTransaction({ transaction -> ContainedProcessReceipt? in
+            if let closed = store.extinguishedContainmentReceipt() { return closed }
             guard case let .valid(current) = store.containmentReceiptRecord(),
                   current.phase == .term || current.phase == .kill || current.phase == .ambiguous
             else { return nil }
             return store.claimContainmentReceipt(
                 token: current.token,
-                owner: owner,
+                owner: claimant,
                 now: now,
                 until: now &+ 500_000_000,
                 transaction
             )
-        }) ?? nil else { return false }
+        }) ?? nil, let owner = receipt.cleanupOwnerToken else { return false }
         var action = cleanupStep(receipt, owner, clock())
         if action == .reapLeader {
             // Persist the bounded attempt before the consuming syscall. Only
@@ -1315,6 +1387,10 @@ final class RecoveryCoordinator {
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> Bool {
+        if receipt.phase == .extinguished {
+            guard store.extinguishedContainmentReceipt() == receipt else { return false }
+            return completeExtinguishedReceipt(receipt, store: store, transaction: transaction)
+        }
         let closed: ContainedProcessReceipt
         if receipt.leaderReaped {
             closed = receipt
@@ -1334,26 +1410,55 @@ final class RecoveryCoordinator {
               store.advanceContainmentReceipt(expected: closed, next: extinct, transaction),
               case let .valid(current) = store.containmentReceiptRecord(), current == extinct
         else { return false }
+        return completeExtinguishedReceipt(extinct, store: store, transaction: transaction)
+    }
+
+    private static func completeExtinguishedReceipt(
+        _ extinct: ContainedProcessReceipt,
+        store: RecoveryAuthorityStore,
+        transaction: VerifiedRootStateDirectory.Transaction
+    ) -> Bool {
         // Preserve a verified non-recovery proof. Otherwise require explicit
         // recovery before removing the fence so reconnect/begin stay blocked.
         switch store.proofRecord() {
-        case .absent, .invalid:
+        case .invalid: return false
+        case .absent:
             guard store.publishProof(.containmentExtinguished, transaction).isVerified else { return false }
-        case let .valid(current) where current.kind == .recoveryRequired:
+        case let .valid(current) where current.kind == .recoveryRequired && current != .containmentExtinguished:
             guard store.publishProof(.containmentExtinguished, transaction).isVerified else { return false }
         case .valid: break
         }
         return store.removeContainmentReceipt(expected: extinct, transaction) == .removed
     }
 
-    static func scheduleContainmentCleanup(configuration: HelperServiceConfiguration, owner continuingOwner: UUID? = nil) {
+    static func scheduleContainmentCleanup(
+        configuration: HelperServiceConfiguration, owner continuingOwner: UUID? = nil,
+        expectedToken: UUID? = nil, lockRetry: Int = 0
+    ) {
         containmentCleanupQueue.async {
             guard let store = RecoveryAuthorityStore(supportDirectory: configuration.supportDirectory) else { return }
+            // Bind any retry to this command only. The unlocked read cannot
+            // authorize work: every action re-reads and claims under the lock.
+            guard case let .valid(initial) = store.containmentReceiptRecord(),
+                  expectedToken == nil || initial.token == expectedToken else { return }
+            let token = initial.token
             let now = UInt64(max(0, MonotonicClock.seconds()) * 1_000_000_000)
             let owner = continuingOwner ?? UUID()
+            func underLock<T>(_ body: (VerifiedRootStateDirectory.Transaction) -> T) -> T? {
+                if let result = store.withTransaction(body) { return result }
+                // RootStateLock timed out. Retry the observation only. Durable
+                // TERM/KILL/reap latches stay in force on every fresh claim.
+                if lockRetry < 3 {
+                    containmentCleanupQueue.asyncAfter(deadline: .now() + .milliseconds(250 << lockRetry)) {
+                        scheduleContainmentCleanup(configuration: configuration, owner: owner,
+                                                   expectedToken: token, lockRetry: lockRetry + 1)
+                    }
+                }
+                return nil
+            }
             var liveOwnerExpiry: UInt64?
-            guard let receipt = store.withTransaction({ transaction -> ContainedProcessReceipt? in
-                guard case let .valid(current) = store.containmentReceiptRecord() else { return nil }
+            guard let receipt = underLock({ transaction -> ContainedProcessReceipt? in
+                guard case let .valid(current) = store.containmentReceiptRecord(), current.token == token else { return nil }
                 if current.cleanupOwnerToken != nil, current.cleanupOwnerToken != owner,
                    current.ownerDeadlineNanoseconds > now {
                     liveOwnerExpiry = current.ownerDeadlineNanoseconds
@@ -1365,7 +1470,7 @@ final class RecoveryCoordinator {
                 if let liveOwnerExpiry {
                     let seconds = max(1, Int((liveOwnerExpiry &- now) / 1_000_000_000))
                     containmentCleanupQueue.asyncAfter(deadline: .now() + .seconds(seconds)) {
-                        scheduleContainmentCleanup(configuration: configuration)
+                        scheduleContainmentCleanup(configuration: configuration, expectedToken: token)
                     }
                 }
                 return
@@ -1373,7 +1478,7 @@ final class RecoveryCoordinator {
             let action = ContainedProcessRunner.cleanupStep(receipt: receipt, owner: owner, now: now)
             switch action {
             case .extinguished:
-                _ = store.withTransaction { transaction in
+                _ = underLock { transaction in
                     retireExtinctContainmentReceipt(
                         receipt,
                         owner: owner,
@@ -1384,7 +1489,7 @@ final class RecoveryCoordinator {
             case .signalKILL:
                 // Persist both KILL intent and issued latch before the signal.
                 // Restart can therefore reap/advance but never duplicate it.
-                let persisted = store.withTransaction { transaction -> ContainedProcessReceipt? in
+                let persisted = underLock { transaction -> ContainedProcessReceipt? in
                     if receipt.phase == .kill {
                         guard let issued = receipt.markingKillSignalIssued(owner: owner, deadline: receipt.ownerDeadlineNanoseconds),
                               store.advanceContainmentReceipt(expected: receipt, next: issued, transaction)
@@ -1401,12 +1506,12 @@ final class RecoveryCoordinator {
                 guard let killing = persisted ?? nil else { return }
                 ContainedProcessRunner.executeCleanupAction(.signalKILL, receipt: killing)
                 containmentCleanupQueue.asyncAfter(deadline: .now() + .milliseconds(250)) {
-                    scheduleContainmentCleanup(configuration: configuration, owner: owner)
+                    scheduleContainmentCleanup(configuration: configuration, owner: owner, expectedToken: token)
                 }
             case .signalTERM:
                 // As with KILL, durably latch TERM before issuing it. A crash
                 // after this point can observe/reap but cannot send TERM twice.
-                let persisted = store.withTransaction { transaction -> ContainedProcessReceipt? in
+                let persisted = underLock { transaction -> ContainedProcessReceipt? in
                     guard let marked = receipt.markingTermSignalIssued(owner: owner, deadline: receipt.ownerDeadlineNanoseconds),
                           store.advanceContainmentReceipt(expected: receipt, next: marked, transaction)
                     else { return nil }
@@ -1415,14 +1520,14 @@ final class RecoveryCoordinator {
                 guard let marked = persisted ?? nil else { return }
                 ContainedProcessRunner.executeCleanupAction(.signalTERM, receipt: marked)
                 containmentCleanupQueue.asyncAfter(deadline: .now() + .milliseconds(250)) {
-                    scheduleContainmentCleanup(configuration: configuration, owner: owner)
+                    scheduleContainmentCleanup(configuration: configuration, owner: owner, expectedToken: token)
                 }
             case .reapLeader:
                 // Persist the owner-bound attempt before waitpid. ECHILD,
                 // EINTR exhaustion and lost-CAS therefore survive restart as
                 // unproven observations; they cannot spin a 250 ms timer
                 // forever or become extinction proof.
-                let attempted = store.withTransaction { transaction -> ContainedProcessReceipt? in
+                let attempted = underLock { transaction -> ContainedProcessReceipt? in
                     guard let next = receipt.recordingReapAttempt(owner: owner, deadline: receipt.ownerDeadlineNanoseconds),
                           store.advanceContainmentReceipt(expected: receipt, next: next, transaction)
                     else { return nil }
@@ -1431,7 +1536,7 @@ final class RecoveryCoordinator {
                 guard let attempted = attempted ?? nil else { return }
                 guard ContainedProcessRunner.reapLeaderOutcome(attempted) == .reaped else {
                     containmentCleanupQueue.asyncAfter(deadline: .now() + .milliseconds(250)) {
-                        scheduleContainmentCleanup(configuration: configuration, owner: owner)
+                        scheduleContainmentCleanup(configuration: configuration, owner: owner, expectedToken: token)
                     }
                     return
                 }
@@ -1440,14 +1545,14 @@ final class RecoveryCoordinator {
                     return store.advanceContainmentReceipt(expected: attempted, next: reaped, transaction)
                 }
                 containmentCleanupQueue.asyncAfter(deadline: .now() + .milliseconds(250)) {
-                    scheduleContainmentCleanup(configuration: configuration, owner: owner)
+                    scheduleContainmentCleanup(configuration: configuration, owner: owner, expectedToken: token)
                 }
             case .retainFence:
                 // Ambiguous/reused identity is intentionally durable and
                 // requires explicit recovery; no signal is retried.  Publish
                 // a typed projection through the same durable task channel,
                 // without reopening a power or lease path.
-                _ = store.withTransaction { transaction in
+                _ = underLock { transaction in
                     guard case let .valid(current) = store.containmentReceiptRecord(), current == receipt,
                           let ambiguous = receipt.advancing(to: .ambiguous, owner: owner, deadline: receipt.ownerDeadlineNanoseconds),
                           store.advanceContainmentReceipt(expected: receipt, next: ambiguous, transaction),

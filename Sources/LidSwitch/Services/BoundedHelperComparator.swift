@@ -46,17 +46,8 @@ enum BoundedHelperComparator {
         defer { close(right.descriptor) }
         guard left.initial.st_size == right.initial.st_size else { return false }
 
-        var leftBuffer = [UInt8](repeating: 0, count: chunkSize)
-        var rightBuffer = [UInt8](repeating: 0, count: chunkSize)
-        var remaining = Int(left.initial.st_size)
-        while remaining > 0 {
-            let wanted = min(remaining, chunkSize)
-            guard readExactly(left.descriptor, into: &leftBuffer, count: wanted, operand: .installed, controls: controls),
-                  readExactly(right.descriptor, into: &rightBuffer, count: wanted, operand: .bundled, controls: controls),
-                  leftBuffer.prefix(wanted).elementsEqual(rightBuffer.prefix(wanted))
-            else { return false }
-            remaining -= wanted
-        }
+        guard contentsMatch(left.descriptor, right.descriptor, size: Int(left.initial.st_size), controls: controls)
+        else { return false }
         controls?.beforeFinalMetadata()
         guard readEOF(left.descriptor, operand: .installed, controls: controls),
               readEOF(right.descriptor, operand: .bundled, controls: controls),
@@ -121,25 +112,48 @@ enum BoundedHelperComparator {
             && size <= off_t(maximumBytes)
     }
 
+    private static func contentsMatch(
+        _ left: Int32,
+        _ right: Int32,
+        size: Int,
+        controls: BoundedHelperComparatorControls?
+    ) -> Bool {
+        let capacity = min(size, chunkSize)
+        // readExactly initializes both spans before memcmp reads them. One
+        // bounded allocation serves the entire comparison, including the tail.
+        return withUnsafeTemporaryAllocation(byteCount: 2 * capacity, alignment: MemoryLayout<UInt64>.alignment) { buffers in
+            guard let leftBuffer = buffers.baseAddress else { return false }
+            let rightBuffer = leftBuffer.advanced(by: capacity)
+            var remaining = size
+            while remaining > 0 {
+                let wanted = min(remaining, capacity)
+                guard readExactly(left, into: leftBuffer, count: wanted, operand: .installed, controls: controls),
+                      readExactly(right, into: rightBuffer, count: wanted, operand: .bundled, controls: controls),
+                      memcmp(leftBuffer, rightBuffer, wanted) == 0
+                else { return false }
+                remaining -= wanted
+            }
+            return true
+        }
+    }
+
     private static func readExactly(
         _ descriptor: Int32,
-        into buffer: inout [UInt8],
+        into buffer: UnsafeMutableRawPointer,
         count: Int,
         operand: BoundedHelperComparatorControls.Operand,
         controls: BoundedHelperComparatorControls?
     ) -> Bool {
         var offset = 0
         while offset < count {
-            let readCount = buffer.withUnsafeMutableBytes { raw in
-                controlledRead(
-                    descriptor,
-                    destination: raw.baseAddress!.advanced(by: offset),
-                    count: count - offset,
-                    operand: operand,
-                    phase: .body,
-                    controls: controls
-                )
-            }
+            let readCount = controlledRead(
+                descriptor,
+                destination: buffer.advanced(by: offset),
+                count: count - offset,
+                operand: operand,
+                phase: .body,
+                controls: controls
+            )
             if readCount > 0 { offset += readCount; continue }
             if readCount < 0, errno == EINTR { continue }
             return false
@@ -189,19 +203,16 @@ enum BoundedHelperComparator {
 
     private static func pathStillNames(_ path: String, metadata: stat) -> Bool {
         var current = stat()
-        return lstat(path, &current) == 0
-            && (current.st_mode & S_IFMT) == S_IFREG
-            && current.st_dev == metadata.st_dev
-            && current.st_ino == metadata.st_ino
-            && current.st_size == metadata.st_size
-            && current.st_mtimespec.tv_sec == metadata.st_mtimespec.tv_sec
-            && current.st_mtimespec.tv_nsec == metadata.st_mtimespec.tv_nsec
+        return lstat(path, &current) == 0 && sameMetadata(metadata, current)
     }
 
     private static func unchanged(_ initial: stat, current descriptor: Int32) -> Bool {
         var final = stat()
-        return fstat(descriptor, &final) == 0
-            && initial.st_dev == final.st_dev && initial.st_ino == final.st_ino
+        return fstat(descriptor, &final) == 0 && sameMetadata(initial, final)
+    }
+
+    private static func sameMetadata(_ initial: stat, _ final: stat) -> Bool {
+        initial.st_dev == final.st_dev && initial.st_ino == final.st_ino
             && initial.st_size == final.st_size && initial.st_mode == final.st_mode
             && initial.st_uid == final.st_uid && initial.st_nlink == final.st_nlink
             && initial.st_mtimespec.tv_sec == final.st_mtimespec.tv_sec

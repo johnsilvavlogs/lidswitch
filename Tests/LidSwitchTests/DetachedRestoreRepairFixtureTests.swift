@@ -6,6 +6,28 @@ import XCTest
 
 final class DetachedRestoreRepairFixtureTests: XCTestCase {
     @MainActor
+    func testPresentationTimerExistsOnlyForAnOpenPanel() async {
+        let fixture = Fixture(reason: "containment-pending")
+        fixture.update { $0.safe = true }
+        let controller = makeController(fixture)
+        XCTAssertFalse(controller.panelRefreshScheduledForTesting)
+        controller.setControlPanelVisible(true)
+        await settle(controller)
+        XCTAssertTrue(controller.panelRefreshScheduledForTesting)
+        XCTAssertEqual(controller.primaryAction, .startSession)
+        controller.setControlPanelVisible(false)
+        XCTAssertFalse(controller.panelRefreshScheduledForTesting)
+        fixture.update { $0.safe = false }
+        controller.setControlPanelVisible(true)
+        await settle(controller)
+        XCTAssertTrue(controller.panelRefreshScheduledForTesting)
+        XCTAssertEqual(controller.primaryAction, .restoreSleep)
+        controller.revokeForImmediateTermination()
+        XCTAssertFalse(controller.panelRefreshScheduledForTesting)
+        XCTAssertEqual(fixture.read { $0.restores + $0.repairs }, 0)
+    }
+
+    @MainActor
     func testPublicContainmentWarningStillAttemptsPromptFreeRestore() async {
         let fixture = Fixture(reason: "containment-extinction-unproven")
         fixture.update { $0.restoreError = nil; $0.restoreConverges = true }
@@ -75,6 +97,7 @@ final class DetachedRestoreRepairFixtureTests: XCTestCase {
         XCTAssertEqual(controller.primaryAction, .prepareHelper)
         XCTAssertTrue(controller.errorMessage?.contains("identity or reply") == true)
         XCTAssertEqual(fixture.read { $0.repairs }, 0)
+        XCTAssertEqual(fixture.read { $0.verificationWaits }, 0)
     }
 
     @MainActor
@@ -92,6 +115,8 @@ final class DetachedRestoreRepairFixtureTests: XCTestCase {
         XCTAssertEqual(controller.primaryAction, .prepareHelper)
         XCTAssertTrue(controller.errorMessage?.contains("choose Repair Helper") == true)
         XCTAssertEqual(fixture.read { $0.repairs }, 0)
+        XCTAssertEqual(fixture.read { $0.rollbackWaits }, 0)
+        XCTAssertEqual(fixture.read { $0.restores }, 1)
     }
 
     @MainActor
@@ -269,8 +294,14 @@ final class DetachedRestoreRepairFixtureTests: XCTestCase {
         )
         return PowerController(
             bootstrap: false, snapshotProvider: { fixture.snapshot(owned: $0) },
-            sideEffects: effects, safeRollbackWaiter: { fixture.snapshot() },
-            restoreVerificationWaiter: { fixture.snapshot() }, announcementHandler: { _ in }
+            sideEffects: effects, safeRollbackWaiter: {
+                fixture.update { $0.rollbackWaits += 1 }
+                return fixture.snapshot()
+            },
+            restoreVerificationWaiter: {
+                fixture.update { $0.verificationWaits += 1 }
+                return fixture.snapshot()
+            }, announcementHandler: { _ in }
         )
     }
 
@@ -288,6 +319,8 @@ final class DetachedRestoreRepairFixtureTests: XCTestCase {
         var safe = false
         var restores = 0
         var repairs = 0
+        var rollbackWaits = 0
+        var verificationWaits = 0
         var restoreError: HelperControlError? = .rejected("containment-pending")
         var restoreConverges = false
         var repairConverges = true

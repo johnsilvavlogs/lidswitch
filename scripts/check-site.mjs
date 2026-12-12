@@ -2,8 +2,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const root = new URL('..', import.meta.url).pathname;
+const normalizeWhitespace = (text) => text.replace(/\s+/g, ' ');
 const html = readFileSync(join(root, 'site/index.html'), 'utf8');
-const normalizedHtml = html.replace(/\s+/g, ' ');
+const normalizedHtml = normalizeWhitespace(html);
+const downloadPage = readFileSync(join(root, 'site/download/index.html'), 'utf8');
+const normalizedDownload = normalizeWhitespace(downloadPage);
 const css = readFileSync(join(root, 'site/styles.css'), 'utf8');
 const releaseEnv = readFileSync(join(root, 'script/release.env'), 'utf8');
 const releaseIdentity = JSON.parse(readFileSync(join(root, 'release/identity.json'), 'utf8'));
@@ -33,12 +36,18 @@ const required = [
   'The Mac app sends no passwords',
   'Vercel Web Analytics',
   'GitHub counts release downloads',
-  'Battery stays unchanged',
+  'Battery is opt-in',
   'Trust through control',
-  'Prepare Safe Helper',
-  'Start Plugged-In Session',
-  'Stop and Restore',
-  'never rearms automatically',
+  'Install Helper',
+  'Keep Mac awake',
+  'Power sources',
+  'On battery',
+  'Wait for <strong>Awake</strong> before closing the lid',
+  'An unselected source pauses protection and restores normal sleep',
+  'Protection resumes when you return to a selected source while LidSwitch remains open with Keep Mac awake on',
+  'starts each new app launch with protection off',
+  'Turn off Keep Mac awake or choose Quit to restore normal sleep',
+  'Remove Helper under Options',
   `macOS build ${releaseIdentity.qualifiedSystemBuild}`,
   'Source is public on GitHub',
   'https://github.com/johnsilvavlogs/lidswitch',
@@ -72,11 +81,18 @@ const forbidden = [
   /tracks? users/i,
   /Allow on battery/i,
   /Battery stays opt-in/i,
+  /Battery stays unchanged/i,
+  /AC-only/i,
+  /no battery mode/i,
+  /reconnecting power never restarts/i,
+  /Prepare Safe Helper/i,
+  /Start Plugged-In Session/i,
+  /Stop and Restore/i,
   /StartInterval/i
 ];
 
 for (const pattern of forbidden) {
-  if (pattern.test(html)) {
+  if (pattern.test(normalizedHtml) || pattern.test(normalizedDownload)) {
     throw new Error(`Forbidden or unsupported public claim found: ${pattern}`);
   }
 }
@@ -109,7 +125,6 @@ for (const link of links) {
   }
 }
 
-const downloadPage = readFileSync(join(root, 'site/download/index.html'), 'utf8');
 if (downloadPage.includes('lidswitch-panel.png') || downloadPage.includes('lidswitch-working.png')) {
   throw new Error('A retired product screenshot must not return to the download page.');
 }
@@ -134,7 +149,7 @@ if (!downloadPage.includes('/_vercel/insights/script.js')) {
   throw new Error('Download page must include Vercel Web Analytics.');
 }
 
-if (!downloadPage.includes('download intent')) {
+if (!normalizedDownload.includes('download intent')) {
   throw new Error('Download page must disclose that Vercel Web Analytics measures download intent.');
 }
 
@@ -142,16 +157,28 @@ if (!/http-equiv="refresh"/i.test(downloadPage)) {
   throw new Error('Download page must redirect to GitHub Releases.');
 }
 
-if (!downloadPage.includes('GitHub Releases opens in three seconds.')) {
+if (!normalizedDownload.includes('GitHub Releases opens in three seconds.')) {
   throw new Error('Download page must visibly communicate the three-second GitHub handoff.');
 }
 
-if (!downloadPage.includes('does not claim that the DMG is installed')) {
+if (!normalizedDownload.includes('does not claim that the DMG is installed')) {
   throw new Error('Download page must not imply installation or download completion.');
 }
 
-if (/private until final approval|pending final approval|DMG status/i.test(downloadPage)) {
+if (/private until final approval|pending final approval|DMG status/i.test(normalizedDownload)) {
   throw new Error('Download page still contains pre-launch placeholder copy.');
+}
+
+const downloadCopy = normalizeWhitespace(downloadPage.replace(/<[^>]+>/g, ' ')).replace(/\s+([.,])/g, '$1');
+for (const phrase of [
+  `macOS build ${releaseIdentity.qualifiedSystemBuild}.`,
+  'Other builds keep protection off.',
+  'Plugged in, On battery, or both under Power sources and turn on Keep Mac awake',
+  'Wait for Awake before closing the lid.',
+]) {
+  if (!downloadCopy.includes(phrase)) {
+    throw new Error(`Missing required download phrase: ${phrase}`);
+  }
 }
 
 if (!css.includes('@media (max-width: 680px)')) {

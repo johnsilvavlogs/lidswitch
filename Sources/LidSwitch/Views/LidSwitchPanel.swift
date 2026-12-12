@@ -19,8 +19,6 @@ struct LidSwitchPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            header
-            Divider()
             masterCard
             powerSourceDisclosure
             Divider()
@@ -33,19 +31,10 @@ struct LidSwitchPanel: View {
                 panelState.powerSourcesExpanded = noPowerSourceSelected
                 panelState.disclosureInitialized = true
             }
-            // Opening the panel refreshes live power and safety truth.
-            controller.refresh()
         }
         .onChange(of: noPowerSourceSelected) { empty in
             if empty { panelState.powerSourcesExpanded = true }
         }
-    }
-
-    private var header: some View {
-        Text("LidSwitch")
-            .font(.headline)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityAddTraits(.isHeader)
     }
 
     private var masterCard: some View {

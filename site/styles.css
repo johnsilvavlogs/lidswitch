@@ -279,7 +279,6 @@ h3 {
 .panel-header,
 .panel-setting,
 .panel-status,
-.panel-metrics,
 .panel-actions {
   display: flex;
   align-items: center;
@@ -350,7 +349,7 @@ h3 {
 .panel-status {
   align-items: flex-start;
   gap: 0.8rem;
-  margin-top: clamp(1.2rem, 2.6vw, 2rem);
+  margin-top: 0.75rem;
 }
 
 .panel-dot {
@@ -362,20 +361,45 @@ h3 {
   background: #36f0a5;
 }
 
-.panel-metrics {
-  flex-wrap: wrap;
-  gap: 0.8rem 1rem;
-  margin-top: clamp(1.1rem, 2.5vw, 1.9rem);
-  padding-top: 1rem;
+.panel-sources {
+  margin-top: 1rem;
+  padding-top: 0.85rem;
   border-top: 1px solid rgba(255, 255, 255, 0.12);
-  color: rgba(232, 241, 247, 0.72);
-  font-weight: 800;
+}
+
+.panel-sources .panel-setting-main {
+  gap: 0.5rem;
+}
+
+.panel-sources .panel-setting-main > span {
+  color: rgba(232, 241, 247, 0.8);
+  font-size: 0.88em;
+  text-align: right;
+}
+
+.panel-source {
+  margin-top: 0.6rem;
+}
+
+.panel-source .panel-toggle {
+  width: 2.75rem;
+  height: 1.4rem;
+}
+
+.panel-source .panel-toggle::after {
+  top: 0.2rem;
+  width: 1rem;
+  height: 1rem;
+}
+
+.panel-sources small {
+  margin-top: 0.65rem;
 }
 
 .panel-actions {
   justify-content: space-between;
   gap: 0.75rem;
-  margin-top: clamp(1.2rem, 3vw, 2.1rem);
+  margin-top: 1rem;
 }
 
 .panel-actions span {

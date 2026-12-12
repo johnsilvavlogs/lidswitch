@@ -836,9 +836,9 @@ private final class InspectionFixture: @unchecked Sendable {
                 state.withValue { $0.sleepDisabledCalls += 1 }
                 return false
             },
-            acIdleSleep: {
+            idleSleepTimers: {
                 state.withValue { $0.acPreferenceCalls += 1 }
-                return 5
+                return (5, nil)
             },
             preferences: {
                 state.withValue { $0.desiredStateCalls += 1 }
@@ -1091,6 +1091,75 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertNil(secondResult.value?.rejection)
         XCTAssertEqual(secondResult.value?.inventory.fingerprint, ["helper-new", "bundle-new"])
         XCTAssertEqual(validations.value, ["old", "new"])
+    }
+
+    func testColdInventoryJoinsIndependentChecksAndKeepsTheirProbeCounts() {
+        let helperStarted = DispatchSemaphore(value: 0)
+        let legacyStarted = DispatchSemaphore(value: 0)
+        let bundle = PowerInspector.BundleValidationResult(integrity: true, version: false, codesignExitCode: 0)
+        let probe = captureBenchmarkProbe {
+            PowerInspector.collectInstallationInventory(
+                staticArtifactsPresent: true,
+                validateStaticArtifacts: {
+                    BenchmarkProbe.record("fixture_static_validation")
+                    return false
+                },
+                probeHelper: {
+                    helperStarted.signal()
+                    XCTAssertEqual(legacyStarted.wait(timeout: .now() + 2), .success)
+                    BenchmarkProbe.record("fixture_helper_launchd")
+                    return .present
+                },
+                probeLegacy: {
+                    legacyStarted.signal()
+                    XCTAssertEqual(helperStarted.wait(timeout: .now() + 2), .success)
+                    BenchmarkProbe.record("fixture_legacy_launchd")
+                    return .absent
+                },
+                validateBundle: {
+                    BenchmarkProbe.record("fixture_bundle_validation")
+                    return bundle
+                }
+            )
+        }
+        XCTAssertEqual(probe.result, .init(
+            staticArtifactsPresent: true, staticValidationValid: false,
+            helperLaunchd: .present, legacyLaunchd: .absent, bundleValidation: bundle
+        ))
+        XCTAssertEqual(probe.counters, [
+            "fixture_static_validation": 1,
+            "fixture_helper_launchd": 1,
+            "fixture_legacy_launchd": 1,
+            "fixture_bundle_validation": 1,
+        ])
+    }
+
+    func testSynchronousInspectionUsesTwoFingerprintSamplesAndFailsClosedOnDrift() {
+        let metadata = LockedBox("old")
+        let samples = LockedBox([String]())
+        let engine = PowerInspector.InspectionEngine(dependencies: .init(
+            fingerprintPaths: ["fixture-helper"],
+            now: Date.init,
+            staticMetadata: { _ in
+                let value = metadata.value
+                samples.withValue { $0.append(value) }
+                return value
+            },
+            collect: { fingerprint in
+                XCTAssertEqual(fingerprint, ["old"])
+                metadata.value = "new"
+                return .init(
+                    staticArtifactsPresent: true, staticValidationValid: true,
+                    helperLaunchd: .present, legacyLaunchd: .absent,
+                    bundleValidation: .init(integrity: true, version: true, codesignExitCode: 0)
+                )
+            }
+        ))
+        let result = engine.inspect(policy: .forceFresh)
+        XCTAssertEqual(samples.value, ["old", "new"])
+        XCTAssertEqual(result.state, .indeterminate("Installation changed during inspection."))
+        XCTAssertEqual(result.helperLaunchd, .indeterminate)
+        XCTAssertFalse(result.bundleIntegrityValid)
     }
 
     func testDynamicSnapshotDistinguishesActiveResidueFromLegacyLaunchResidue() throws {
@@ -1983,6 +2052,26 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertNil(PowerInspector.strictInt(NSNumber(value: Double(Int32.max) + 1)))
     }
 
+    func testBatchedIdleSleepTimersParseEachSourceIndependently() {
+        let malformedAC = PowerInspector.parseIdleSleepTimers(from: [
+            "AC Power": ["System Sleep Timer": true],
+            "Battery Power": ["System Sleep Timer": 0],
+        ])
+        XCTAssertNil(malformedAC.ac)
+        XCTAssertEqual(malformedAC.battery, 0)
+
+        let malformedBattery = PowerInspector.parseIdleSleepTimers(from: [
+            "AC Power": ["System Sleep Timer": 5],
+            "Battery Power": "malformed",
+        ])
+        XCTAssertEqual(malformedBattery.ac, 5)
+        XCTAssertNil(malformedBattery.battery)
+
+        let missing = PowerInspector.parseIdleSleepTimers(from: [:])
+        XCTAssertNil(missing.ac)
+        XCTAssertNil(missing.battery)
+    }
+
     func testNativeBatteryParserSelectsAndAggregatesOnlyValidInternalBatteries() {
         let descriptions: [[String: Any]] = [
             [kIOPSTypeKey: "UPS", kIOPSCurrentCapacityKey: 100, kIOPSMaxCapacityKey: 100],
@@ -2401,7 +2490,7 @@ final class SessionSafetyTests: XCTestCase {
     }
 
     @MainActor
-    func testQuitFallsBackToOneAdministratorRestoreAndTerminatesOnlyAfterSafeIdle() async {
+    func testDetachedQuitRestoresOnceBeforeWaitingAndTerminatesOnlyAfterSafeIdle() async {
         let events = LockedBox([String]())
         let waits = LockedBox(0)
         let unsafe = makeSnapshot(source: .ac, sleepDisabled: true, sleepDisabledVerified: true)
@@ -2417,10 +2506,9 @@ final class SessionSafetyTests: XCTestCase {
                 events.withValue { $0.append(event) }
             },
             safeRollbackWaiter: {
-                waits.withValue { count in
-                    count += 1
-                    return count == 1 ? unsafe : safe
-                }
+                waits.withValue { $0 += 1 }
+                events.withValue { $0.append("verify-native") }
+                return events.value.contains("restore-sleep") ? safe : unsafe
             }
         )
 
@@ -2439,9 +2527,13 @@ final class SessionSafetyTests: XCTestCase {
               let terminate = recorded.firstIndex(of: "terminate") else {
             return XCTFail("restore and termination events were not both recorded")
         }
-        XCTAssertLessThan(restore, terminate)
+        guard let verification = recorded.firstIndex(of: "verify-native") else {
+            return XCTFail("missing independent post-restore readback")
+        }
+        XCTAssertLessThan(restore, verification)
+        XCTAssertLessThan(verification, terminate)
         XCTAssertGreaterThanOrEqual(recorded.filter { $0 == "inventory-invalidated" }.count, 1)
-        XCTAssertEqual(waits.value, 2)
+        XCTAssertEqual(waits.value, 1)
         XCTAssertTrue(controller.consumeAuthorizedTermination())
     }
 
