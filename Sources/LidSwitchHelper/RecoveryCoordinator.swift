@@ -142,7 +142,7 @@ final class RecoveryCoordinator {
         // A late native sample may settle the last command. Only the live
         // owner may verify this way. No lost reply ever authorizes a setter.
         let verifyLateResult = activeSession != nil && proof.kind == .recoveryRequired
-            && (proof.reason == "owned-restore-indeterminate" || proof.reason == "restore-postcondition-unknown")
+            && SleepRecoveryIssue(rawValue: proof.reason) != nil
         guard verifyLateResult || proof == .containmentExtinguished
                 || (proof.kind == .terminal && proof.sessionID == activeSession)
         else { return nil }
@@ -990,24 +990,25 @@ final class RecoveryCoordinator {
         }
     }
 
-    /// BEGIN has a durable intent but no verified activation. A changed
-    /// precondition can belong to a second writer, including a new zero.
-    /// Fence this generation before returning, without any rollback setter.
-    func fenceCompetingActivation(
+    /// A failed publication or withdrawn BEGIN may leave a plan for settings
+    /// we never changed. Close it only on independent proof of the original
+    /// state. A new zero or override-on can belong to a different writer.
+    func closeActivationWithoutWritingPower(
         _ state: AppliedState, store: RecoveryAuthorityStore,
-        transaction: VerifiedRootStateDirectory.Transaction
-    ) -> String {
-        let reason = "activation-precondition-changed"
+        transaction: VerifiedRootStateDirectory.Transaction, reason: String
+    ) -> RecoveryAssessment {
         guard state.payloadShape == .schemaFifteen, store.appliedRecord() == .privateAuthority(state),
-              store.containmentReceiptRecord() == .absent,
+              store.containmentReceiptRecord() == .absent, store.journalRecord() == .absent,
+              store.recoveryBudgetRecord() == .absent,
+              case let .privateAuthority(entries, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
+              priorProofAllowsActiveState(store.proofRecord(), state: state, terminalEntries: entries),
               store.recordTerminal(state.sessionID, into: RecoveryAuthorityStore.terminalBasename,
                                    transaction: transaction).isVerified
-        else {
-            _ = required(store, transaction, "active-proof-conflict")
-            return "active-proof-conflict"
+        else { return required(store, transaction, "active-proof-conflict") }
+        guard let current = strictSnapshot(), !current.sleepDisabled, current.matches(state, reason: nil) else {
+            return requiredAfterCurrentTerminal(state, store, transaction, "activation-precondition-changed")
         }
-        _ = requiredAfterCurrentTerminal(state, store, transaction, reason)
-        return reason
+        return finishTerminalRollback(state, store, transaction, reason: reason)
     }
 
     private func terminalizeAndRestore(
@@ -1075,7 +1076,7 @@ final class RecoveryCoordinator {
             if state.changedSleepDisabled, before.sleepDisabled {
                 try power.setSleepDisabled(false)
             }
-            if state.changedACSleep, let original = state.originalACSleep {
+            if state.changedACSleep, before.acSleepMinutes == 0, let original = state.originalACSleep {
                 guard let boundary = power.acSleepMinutes() else {
                     return requiredAfterCurrentTerminal(state, store, transaction, "ac-setter-boundary-unknown")
                 }
@@ -1085,7 +1086,7 @@ final class RecoveryCoordinator {
                     return requiredAfterCurrentTerminal(state, store, transaction, "ac-setter-boundary-conflict")
                 }
             }
-            if state.changedBatterySleep, let original = state.originalBatterySleep {
+            if state.changedBatterySleep, before.batterySleepMinutes == 0, let original = state.originalBatterySleep {
                 guard let boundary = power.batterySleepMinutes() else {
                     return requiredAfterCurrentTerminal(state, store, transaction, "battery-setter-boundary-unknown")
                 }
@@ -1130,25 +1131,25 @@ final class RecoveryCoordinator {
         reason: String
     ) -> RecoveryAssessment {
         let state = activation.state
-        func unresolved(_ cause: String) -> RecoveryAssessment {
-            requiredAfterCurrentTerminal(state, store, transaction, cause)
+        func unresolved(_ issue: SleepRecoveryIssue) -> RecoveryAssessment {
+            requiredAfterCurrentTerminal(state, store, transaction, issue.rawValue)
         }
         guard !(activation.sawOverrideOff && before.sleepDisabled),
               var timers = SleepTimerRestoration(activation: activation,
                                                  ac: before.acSleepMinutes, battery: before.batterySleepMinutes)
-        else { return unresolved("restore-precondition-changed") }
+        else { return unresolved(.restorationChanged) }
 
         var indeterminate = false
         do {
             if before.sleepDisabled {
-                guard let stillDisabled = power.sleepDisabled() else { return unresolved("power-precondition-unknown") }
+                guard let stillDisabled = power.sleepDisabled() else { return unresolved(.restorationChanged) }
                 if stillDisabled { try power.setSleepDisabled(false) }
             }
             try timers.restore(using: power)
         } catch HelperPowerMutationError.containmentPending {
-            return unresolved("containment-pending")
+            return requiredAfterCurrentTerminal(state, store, transaction, "containment-pending")
         } catch is SleepTimerRestoration.ChangedReading {
-            return unresolved("timer-change-unverified")
+            return unresolved(.timerChanged)
         } catch {
             // A command can throw after committing. Only a complete fresh
             // observation can settle it. Never issue another setter here.
@@ -1156,7 +1157,7 @@ final class RecoveryCoordinator {
         }
         guard let after = strictSnapshot(), !after.sleepDisabled,
               timers.matches(ac: after.acSleepMinutes, battery: after.batterySleepMinutes)
-        else { return unresolved(indeterminate ? "owned-restore-indeterminate" : "restore-postcondition-unknown") }
+        else { return unresolved(indeterminate ? .resultIndeterminate : .resultUnknown) }
         return finishTerminalRollback(state, store, transaction, reason: timers.preserved?.rawValue ?? reason)
     }
 

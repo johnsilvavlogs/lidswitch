@@ -509,6 +509,80 @@ final class SleepTimerRecoveryTests: XCTestCase {
         }
     }
 
+    func testAPlanThatNeverStartedCannotUndoSomebodyElsesPowerChange() throws {
+        enum Interrupted { case cancelled, publicationUncertain }
+        enum Edit { case sleep, ac, battery }
+        for interruption in [Interrupted.cancelled, .publicationUncertain] {
+            for edit in [Edit.sleep, .ac, .battery] {
+                let fixture = try AuthorityFixture()
+                defer {
+                    XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+                    try? FileManager.default.removeItem(at: fixture.directory)
+                }
+                let p = fixture.power
+                var allowed = true
+                let service = HelperSessionAuthority(
+                    configuration: fixture.configuration, power: p,
+                    appliedStatePublish: { state, store, transaction, mayCommit in
+                        let saved = store.publishApplied(state, transaction, mayCommit: mayCommit)
+                        guard saved.isVerified else { return saved }
+                        switch edit {
+                        case .ac: p.ac = 0
+                        case .battery: p.battery = 0
+                        case .sleep: p.disabled = true
+                        }
+                        if interruption == .publicationUncertain { return .publishedButUnverified(.finalMetadata) }
+                        allowed = false
+                        return saved
+                    }, recoveryStoreFactory: fixture.recoveryStoreFactory,
+                    statusProjectionWriter: fixture.statusProjectionWriter, timerStarter: { _ in NSObject() })
+                XCTAssertEqual(service.prepareBeforeListening(), .ready)
+                let id = UUID()
+                let reply = service.handle(connection: 1, operation: 1, sessionID: id,
+                                           powerPolicy: .all, beginPermitted: { allowed })
+                XCTAssertEqual(reply.state, HelperControlReply.State.recoveryRequired.rawValue)
+                XCTAssertEqual(fixture.store.proof()?.kind, .recoveryRequired)
+                XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename)?.last, id)
+                XCTAssertEqual(fixture.privateApplied()?.sessionID, id)
+                XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+                let restarted = authority(fixture)
+                _ = restarted.prepareBeforeListening()
+                _ = restarted.handle(connection: 2, operation: 5, sessionID: Self.zero)
+                XCTAssertEqual(p.disabled, edit == .sleep)
+                XCTAssertEqual(p.ac, edit == .ac ? 0 : 10)
+                XCTAssertEqual(p.battery, edit == .battery ? 0 : 12)
+                XCTAssertEqual(p.setCalls, [])
+            }
+        }
+    }
+
+    func testRestartCannotTreatAnIntentAsAConfirmedActivationOrReacquireANewZero() throws {
+        for ac in [true, false] {
+            for alreadyAtBaseline in [true, false] {
+                try withSession(policy: .all, source: ac ? .ac : .battery) { fixture, _, id in
+                    let p = fixture.power
+                    if ac { p.ac = alreadyAtBaseline ? 10 : 7 }
+                    else { p.battery = alreadyAtBaseline ? 10 : 7 }
+                    p.afterSetter = { [weak p] setter in
+                        guard setter == "sleep=0" else { return }
+                        if ac { p?.ac = 0 } else { p?.battery = 0 }
+                    }
+                    let restarted = self.authority(fixture)
+                    _ = restarted.prepareBeforeListening()
+                    XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+                    XCTAssertEqual(fixture.privateApplied()?.sessionID, id)
+                    XCTAssertEqual(fixture.store.proof()?.kind, .recoveryRequired)
+                    XCTAssertEqual(ac ? p.ac : p.battery, alreadyAtBaseline ? 0 : 7)
+                    XCTAssertFalse(p.setCalls.contains(ac ? "ac=10" : "battery=10"))
+                    if !alreadyAtBaseline {
+                        XCTAssertEqual(p.setCalls, [])
+                        XCTAssertEqual(p.disabled, true)
+                    }
+                }
+            }
+        }
+    }
+
     func testAChangeDuringCorrectionReservationVetoesRearmingOrUndoingIt() throws {
         for ac in [true, false] {
             for overrideReturns in [true, false] {

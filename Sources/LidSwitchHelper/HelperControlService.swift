@@ -775,21 +775,29 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
         let publication = appliedStatePublish(state, store, transaction, beginPermitted)
         if case .notPublished(.withdrawn) = publication { return withdrawnBeginReply(sessionID) }
-        guard publication.isVerified, store.appliedRecord() == .privateAuthority(state) else {
-            let outcome = recoveryCoordinatorFactory().recoverWithinTransaction(
-                store: store,
-                transaction: transaction,
-                intent: .userRestore,
-                allowReconnect: false,
-                terminalReason: "activation-publication-failed"
+        func closeWithoutWritingPower(_ reason: String, result: Int32) -> AuthorityReply {
+            let outcome = recoveryCoordinatorFactory().closeActivationWithoutWritingPower(
+                state, store: store, transaction: transaction, reason: reason
             )
-            switch outcome {
-            case .pristineIdle, .migratedIdle, .detachedIdle, .terminalIdle:
-                break
-            case .recoveryRequired, .legacyRestoreOnly, .reconnectCandidate:
+            if case let .terminalIdle(completed, cause) = outcome {
+                return completeActiveRestore(session: completed, reason: cause, result: result)
+            }
+            let cause: String
+            if case let .recoveryRequired(failure) = outcome { cause = failure }
+            else { cause = "active-proof-conflict" }
+            if activeSession != nil {
+                registerRollbackFailure(reason: cause, kind: .mutationUncertain, publishStatus: false)
+            } else {
                 recoveryRequired = true
             }
+            return snapshot(result: 75, reason: cause, requested: sessionID)
+        }
+        guard store.appliedRecord() == .privateAuthority(state) else {
+            recoveryRequired = !verifiedIdleAuthority(store: store)
             return snapshot(result: 70, reason: "activation-publication-failed", requested: sessionID)
+        }
+        guard publication.isVerified else {
+            return closeWithoutWritingPower("activation-publication-failed", result: 70)
         }
         // Once the private applied authority is durable, every failure follows
         // the one coordinator ordering: terminal -> restore -> proof -> remove.
@@ -806,7 +814,6 @@ final class HelperSessionAuthority: @unchecked Sendable {
         var expectedBattery = originalBattery
         var changedBeforeSetter = false
         func mayApply() -> Bool {
-            guard beginPermitted() else { return false }
             // The baseline can change while the intent or the suspended
             // child's receipt is being persisted. Do not overwrite an edit
             // or adopt somebody else's transition to zero or override-on.
@@ -818,7 +825,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 changedBeforeSetter = true
                 return false
             }
-            return beginPermitted()
+            return policyAllows(power.powerSource(), policy: powerPolicy)
+                && peerIsLive(peer) && monotonicNow() < deadline && beginPermitted()
         }
         do {
             try withContainmentReceipt(store: store, transaction: transaction, beforeResume: mayApply) {
@@ -836,6 +844,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 try power.setSleepDisabled(true)
             }
         } catch BeginWithdrawal.withdrawn where !changedBeforeSetter {
+            if expectedAC == originalAC && expectedBattery == originalBattery {
+                return closeWithoutWritingPower(Self.beginWithdrawnReason, result: ECANCELED)
+            }
             return rollbackWithdrawnBegin()
         } catch HelperPowerMutationError.containmentPending {
             recoveryRequired = true
@@ -846,10 +857,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             activationMutationIndeterminate = true
         }
         if changedBeforeSetter {
-            let coordinator = recoveryCoordinatorFactory()
-            let cause = coordinator.fenceCompetingActivation(state, store: store, transaction: transaction)
-            registerRollbackFailure(reason: cause, kind: .mutationUncertain, publishStatus: false)
-            return snapshot(result: 75, reason: cause, requested: sessionID)
+            return closeWithoutWritingPower("activation-verification-failed", result: 70)
         }
         guard beginPermitted() else { return rollbackWithdrawnBegin() }
         let verifiedPower = nativePowerObservation()
@@ -1468,9 +1476,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             // immediately replace it with "user-end-rollback-unverified".
             let unresolved: String?
             switch outcome {
-            case .recoveryRequired(let cause) where
-                cause == "restore-precondition-changed" || cause == "timer-change-unverified" ||
-                cause == "owned-restore-indeterminate" || cause == "restore-postcondition-unknown":
+            case .recoveryRequired(let cause) where SleepRecoveryIssue(rawValue: cause) != nil:
                 unresolved = cause
             default: unresolved = nil
             }

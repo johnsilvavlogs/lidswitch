@@ -1,3 +1,13 @@
+/// A current session reached its terminal ledger without a verified result.
+/// These reasons allow a read-only recheck, never another power command.
+public enum SleepRecoveryIssue: String, CaseIterable, Sendable {
+    case activationChanged = "activation-precondition-changed"
+    case restorationChanged = "restore-precondition-changed"
+    case timerChanged = "timer-change-unverified"
+    case resultIndeterminate = "owned-restore-indeterminate"
+    case resultUnknown = "restore-postcondition-unknown"
+}
+
 /// A terminal receipt can name the selected timers that another writer
 /// superseded. Never project the user's timer values into public status.
 public enum PreservedSleepTimers: String, Sendable, CaseIterable {

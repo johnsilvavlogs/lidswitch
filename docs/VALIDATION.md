@@ -62,7 +62,7 @@ try: sys.argv=[p]+sys.argv[3:]; exec(code,{"__name__":"__main__","__file__":p,"_
 except BaseException:
  if isinstance(sys.exc_info()[1],SystemExit) and sys.exc_info()[1].code==74: raise
  raise SystemExit(74)
-' script/test_safe_envelope.py 444da667e14f3f518f2f29c1af0894cd6681632e57780d1ea896a85b2d5c472c
+' script/test_safe_envelope.py 7493e7f1c04abce5a9bc1907d1fc5561f7d30d59a56e1fd5c06c7e2de76ea746
 ```
 
 Do not substitute bare `python3`, `/usr/bin/env python`, an Anaconda/interpreter

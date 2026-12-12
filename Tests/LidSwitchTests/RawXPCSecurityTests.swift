@@ -2267,8 +2267,8 @@ final class SafeEnvelopeRevision4SourceTests: XCTestCase {
             XCTAssertFalse(candidateAccepts("inactive", kept.rawValue, "none", 10, projectionSignature))
             XCTAssertFalse(candidateAccepts("terminal", kept.rawValue, "none", 10, projectionSignature))
         }
-        for cause in ["restore-precondition-changed", "timer-change-unverified",
-                      "owned-restore-indeterminate", "activation-precondition-changed"] {
+        for issue in SleepRecoveryIssue.allCases {
+            let cause = issue.rawValue
             XCTAssertTrue(candidateAccepts("recovery-required", cause, "none", 10, projectionSignature))
             XCTAssertFalse(candidateAccepts("terminal", cause, "uuid", 10, projectionSignature))
         }
