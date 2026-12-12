@@ -60,7 +60,7 @@ enum AutomaticResumeDecision: Equatable {
     static func permitsTerminal(_ reason: String) -> Bool {
         switch reason {
         case "peer-process-invalid", "expired", "reconnect-expired", "helper-restart",
-             "ac-disconnect", "power-source-excluded", "peer-restore":
+             "ac-disconnect", "power-source-excluded":
             true
         default: false
         }
@@ -96,7 +96,9 @@ enum AutomaticResumeDecision: Equatable {
         // A freshly installed, pristine helper may never have had an owner.
         // A missing status cannot substitute for a known prior generation.
         guard let status else {
-            return record.sessionID == nil && record.pendingID == nil ? .start : .wait
+            // A pending first BEGIN might not have been sent. It requires
+            // its own authenticated idle read before it may be replaced.
+            return record.sessionID == nil ? .start : .wait
         }
         if status.reason.hasPrefix("preserved-") { return .stop }
         if let session = status.sessionID {
@@ -104,8 +106,9 @@ enum AutomaticResumeDecision: Equatable {
             // A short-lived replacement process may race the helper's first
             // dead-peer check. A public projection only ever vetoes BEGIN.
             if status.state == "active" || status.state == "recovery-required" { return .wait }
-            guard status.state == "terminal",
-                  permitsTerminal(status.reason) || (status.reason == "user-end" && session == record.orderlyEndID)
+            let authorizedEnd = (status.reason == "user-end" || status.reason == "peer-restore")
+                && session == record.orderlyEndID
+            guard status.state == "terminal", permitsTerminal(status.reason) || authorizedEnd
             else { return .stop }
         } else {
             guard record.sessionID == nil else { return .stop }
@@ -136,13 +139,13 @@ extension AutomaticResumeRecord {
     func reserving(_ candidate: UUID, after status: HelperStatusRecord?) -> Self? {
         guard candidate != sessionID, candidate != pendingID,
               status?.sessionID == sessionID || (pendingID != nil && status?.sessionID == pendingID),
-              status != nil || (pendingID == nil && sessionID == nil) else { return nil }
+              status != nil || sessionID == nil else { return nil }
         return Self(policy: policy, bootID: status?.bootID ?? bootID, sessionID: status?.sessionID,
                     ac: ac, battery: battery, pendingID: candidate,
                     orderlyEndID: status?.sessionID == orderlyEndID ? orderlyEndID : nil)
     }
 
-    func allowingLogout(of session: UUID) -> Self? {
+    func allowingOrderlyEnd(of session: UUID) -> Self? {
         Self(policy: policy, bootID: bootID, sessionID: sessionID, ac: ac, battery: battery,
              pendingID: pendingID, orderlyEndID: session)
     }

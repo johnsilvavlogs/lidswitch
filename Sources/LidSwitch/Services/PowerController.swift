@@ -1306,6 +1306,7 @@ final class PowerController: ObservableObject {
     }
 
     func publishAutomaticPhase(_ phase: AutomaticResumePhase) {
+        if phase == .enabled { revokedAutomaticSession = nil }
         automaticPhase = phase
     }
 
@@ -1314,9 +1315,9 @@ final class PowerController: ObservableObject {
     func withdrawAutomaticIntent() {
         guard automaticIntent else { return }
         automaticIntent = false
-        if authenticatedOwnedSessionID == nil, pendingTimer == nil {
-            keepAwakeRequested = false
-        }
+        guard pendingTimer == nil else { return }
+        revokedAutomaticSession = authenticatedOwnedSessionID
+        if revokedAutomaticSession == nil { keepAwakeRequested = false }
     }
 
     func automaticSettingsReady() {
@@ -1495,6 +1496,7 @@ final class PowerController: ObservableObject {
     private var autoStop: Task<Void, Never>?
     private var pendingTimer: UUID?
     private var automaticIntent = false
+    private var revokedAutomaticSession: UUID?
     private let automatic: AutomaticResumeCoordinator?
     private var automaticStart: (id: UUID, record: AutomaticResumeRecord)?
     private let timeLimit: SessionAutoStop
@@ -2380,6 +2382,23 @@ final class PowerController: ObservableObject {
                 let challenge = UUID()
                 let observed = automaticService?.inspect()
                 let eligible = observed == .armed(resume)
+                if eligible, let pending = resume.pendingID, pending != freshSnapshot.helperStatus?.sessionID {
+                    // A predecessor projection can outlive a newly accepted
+                    // or cancelled BEGIN. Resolve the exact reserved UUID
+                    // before treating it as an attempt that never ran.
+                    let prior = try? effects.inspectDetachedIdle?(pending, 2)
+                    guard let prior, AutomaticResumeDecision.accepts(prior, challenge: pending,
+                                                                     record: resume, source: freshSnapshot.source)
+                    else {
+                        let stopped = prior?.sessionID == pending && prior?.state == .terminal
+                            && (prior?.reason == "user-end" || prior?.reason == "peer-restore")
+                        await MainActor.run {
+                            guard canContinueStart(requestID, generation: generation) else { return }
+                            deferAutomaticStart(stopped ? .stop : .wait)
+                        }
+                        return
+                    }
+                }
                 let proof = eligible ? try? effects.inspectDetachedIdle?(challenge, 2) : nil
                 guard let proof, AutomaticResumeDecision.accepts(proof, challenge: challenge,
                                                                  record: resume, source: freshSnapshot.source),
@@ -3462,7 +3481,7 @@ final class PowerController: ObservableObject {
             sourceChanged = true
         default: sourceChanged = false
         }
-        let preserveIntent = keepAwakeRequested && sourceChanged
+        let preserveIntent = keepAwakeRequested && sourceChanged && revokedAutomaticSession != sessionID
             && !terminationInvalidated && pendingTerminationReply == nil
         if !preserveIntent { keepAwakeRequested = false }
         // Invalidate every detached inspection and restoration waiter before

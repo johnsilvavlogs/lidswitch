@@ -14,6 +14,7 @@ final class AutomaticResumeCoordinator {
     }
     private(set) var record: AutomaticResumeRecord?
     private var nextPolicy: SessionPowerPolicy?
+    private var observedExclusion: UUID?
     private var revision = 0
     private var pending: Task<Void, Never>?
     private var retry: Task<Void, Never>?
@@ -58,6 +59,7 @@ final class AutomaticResumeCoordinator {
         if record != nil && state.armed == nil { controller?.withdrawAutomaticIntent() }
         record = nil
         nextPolicy = nil
+        observedExclusion = nil
         switch state {
         case .unavailable: phase = .unavailable
         case .off: phase = .off
@@ -113,20 +115,40 @@ final class AutomaticResumeCoordinator {
             return .wait
         }
         guard phase == .verifying || phase == .enabled else { return .wait }
+        // Only the live owner can recognize a safety RESTORE caused by a
+        // power notification. An arbitrary peer-restore also occurs on a
+        // cancelled start and cannot by itself be permission to reopen.
+        if let session = observedExclusion, session == record.sessionID,
+           snapshot.helperStatus?.sessionID == session, snapshot.helperStatus?.reason == "peer-restore",
+           let next = record.allowingOrderlyEnd(of: session) {
+            switch AutomaticResumeDecision.evaluate(next, snapshot: snapshot) {
+            case .wait: waitForProof(); return .wait
+            case .stop: stopForChangedSettings(); return .stop
+            case .start, .pause:
+                observedExclusion = nil
+                phase = .enabling
+                submit({ $0.advance(from: record, to: next) }) { coordinator, result in
+                    coordinator.adopt(result == .armed(next) || result.armed == nil ? result : .incomplete)
+                }
+                return .wait
+            }
+        }
         let decision = AutomaticResumeDecision.evaluate(record, snapshot: snapshot)
         switch decision {
         case .wait: waitForProof()
         case .stop:
-            if snapshot.helperStatus?.reason == "user-end",
+            if snapshot.helperStatus?.reason == "user-end" || snapshot.helperStatus?.reason == "peer-restore",
                snapshot.helperStatus?.sessionID != record.orderlyEndID {
                 disable()
             } else {
                 stopForChangedSettings()
             }
         case .pause:
+            observedExclusion = nil
             cancelRetry()
             phase = .enabled
         case .start:
+            observedExclusion = nil
             retry?.cancel()
             retry = nil
             phase = .verifying
@@ -140,7 +162,8 @@ final class AutomaticResumeCoordinator {
         return AutomaticResumeRecord(policy: policy, bootID: last?.bootID ?? boot, sessionID: last?.sessionID,
                                      ac: policy.pluggedIn ? snapshot.acIdleSleepMinutes : nil,
                                      battery: policy.onBattery ? snapshot.batteryIdleSleepMinutes : nil,
-                                     orderlyEndID: last?.reason == "user-end" ? last?.sessionID : nil)
+                                     orderlyEndID: last?.reason == "user-end" || last?.reason == "peer-restore"
+                                        ? last?.sessionID : nil)
     }
 
     /// Commit the exact pending UUID before the first possible BEGIN. The
@@ -187,6 +210,8 @@ final class AutomaticResumeCoordinator {
             stopForChangedSettings()
             return
         }
+        observedExclusion = (reason == "power-disconnected" || reason == "power-source-excluded")
+            ? session : nil
         cancelRetry()
         phase = .verifying
     }
@@ -232,6 +257,7 @@ final class AutomaticResumeCoordinator {
         if phase == .disabling { return pending }
         cancelRetry()
         if record != nil { controller?.withdrawAutomaticIntent() }
+        observedExclusion = nil
         nextPolicy = nil
         record = nil
         let wasLoading = phase == .loading
@@ -253,7 +279,7 @@ final class AutomaticResumeCoordinator {
         cancelRetry()
         guard preserve else { return disable() }
         guard let session, let previous = record,
-              let next = previous.allowingLogout(of: session) else { return pending }
+              let next = previous.allowingOrderlyEnd(of: session) else { return pending }
         return submit({ $0.advance(from: previous, to: next) }) { coordinator, result in
             if result == .armed(next) { coordinator.record = next }
             else { coordinator.adopt(result.armed == nil ? result : .incomplete) }

@@ -66,7 +66,10 @@ final class AutomaticResumeTests: XCTestCase {
         XCTAssertEqual(decision(), .start)
         fixture.edit { $0.reason = "user-end" }
         XCTAssertEqual(decision(), .stop)
-        let logout = try XCTUnwrap(record.allowingLogout(of: try XCTUnwrap(record.sessionID)))
+        let logout = try XCTUnwrap(record.allowingOrderlyEnd(of: try XCTUnwrap(record.sessionID)))
+        XCTAssertEqual(AutomaticResumeDecision.evaluate(logout, snapshot: fixture.snapshot(nil)), .start)
+        fixture.edit { $0.reason = "peer-restore" }
+        XCTAssertEqual(decision(), .stop)
         XCTAssertEqual(AutomaticResumeDecision.evaluate(logout, snapshot: fixture.snapshot(nil)), .start)
         fixture.edit { $0.reason = "preserved-battery-timer" }
         XCTAssertEqual(decision(), .stop)
@@ -290,6 +293,75 @@ final class AutomaticResumeTests: XCTestCase {
         try await wait { !controller.isChecking }
         XCTAssertEqual(fixture.read { $0.begins.count }, 2)
         XCTAssertNil(fixture.read { $0.record })
+    }
+
+    @MainActor
+    func testDisablingAutomaticResumeWhileAwakeLeavesOnlyThisGeneration() async throws {
+        for revoke in [false, true] {
+            let fixture = try AutomaticFixture(policy: .pluggedInOnly)
+            let controller = fixture.controller()
+            let first = try await acknowledge(controller, fixture, index: 1)
+            if revoke {
+                fixture.edit { $0.registration = .approval(.pluggedInOnly) }
+                controller.checkAutomaticRegistration()
+            } else {
+                controller.setAutomaticResume(false)
+            }
+            try await wait { controller.automaticPhase == (revoke ? .approval : .off) }
+            XCTAssertEqual(controller.activeSessionIDForTesting, first)
+            XCTAssertEqual(controller.displayedStatus.tone, .active)
+            fixture.edit { $0.source = .battery(percent: 63); $0.close(first, reason: "ac-disconnect") }
+            controller.simulateHeartbeatEndForTesting(sessionID: first, reason: "helper-terminal-ac-disconnect")
+            try await wait { !controller.isBusy && !controller.isChecking }
+            XCTAssertFalse(controller.keepAwakeRequested)
+            fixture.edit { $0.source = .ac }
+            controller.powerEnvironmentChanged()
+            try await wait { !controller.isBusy && !controller.isChecking }
+            XCTAssertEqual(fixture.read { $0.begins }, [first])
+            XCTAssertFalse(fixture.read { $0.disabled })
+        }
+    }
+
+    @MainActor
+    func testOnlyVerifiedLiveSourceExclusionCanRearmAfterPeerRestore() async throws {
+        let fixture = try AutomaticFixture(policy: .pluggedInOnly)
+        let controller = fixture.controller()
+        let first = try await acknowledge(controller, fixture, index: 1)
+        fixture.edit { $0.source = .battery(percent: 67); $0.close(first, reason: "peer-restore") }
+        controller.simulateHeartbeatEndForTesting(sessionID: first, reason: "power-disconnected")
+        try await wait { controller.displayedStatus.title == "Paused" && controller.automaticPhase == .enabled }
+        XCTAssertEqual(fixture.read { $0.record?.orderlyEndID }, first)
+        fixture.edit { $0.source = .ac }
+        controller.powerEnvironmentChanged()
+        let second = try await acknowledge(controller, fixture, index: 2)
+        XCTAssertNotEqual(first, second)
+        XCTAssertNil(fixture.read { $0.record?.orderlyEndID })
+    }
+
+    @MainActor
+    func testInterruptedFirstReservationChecksItsUUIDBeforeReplacingIt() async throws {
+        for cancelled in [false, true] {
+            let fixture = try AutomaticFixture()
+            let reserved = UUID()
+            fixture.edit {
+                $0.record = AutomaticResumeRecord(policy: .all, bootID: $0.boot, sessionID: nil,
+                                                   ac: 5, battery: 7, pendingID: reserved)
+                $0.hasStatus = false
+                $0.terminal = cancelled ? reserved : nil
+                $0.reason = cancelled ? "peer-restore" : "idle"
+            }
+            let controller = fixture.controller()
+            if cancelled {
+                try await wait { !controller.automaticPhase.selected && !controller.automaticPhase.changing }
+                XCTAssertTrue(fixture.read { $0.begins.isEmpty })
+                XCTAssertNil(fixture.read { $0.record })
+            } else {
+                let new = try await acknowledge(controller, fixture, index: 1)
+                XCTAssertNotEqual(new, reserved)
+                XCTAssertEqual(fixture.read { $0.challenges.count }, 2)
+            }
+            XCTAssertEqual(fixture.read { $0.challenges.first }, reserved)
+        }
     }
 
     @MainActor
@@ -528,6 +600,7 @@ private final class AutomaticFixture: @unchecked Sendable {
         var holdDisarm: DispatchSemaphore?
         var events: [String] = []
         var begins: [UUID] = []
+        var challenges: [UUID] = []
         var policies: [SessionPowerPolicy] = []
 
         mutating func close(_ session: UUID, reason: String) {
@@ -620,7 +693,7 @@ private final class AutomaticFixture: @unchecked Sendable {
         }
         effects.inspectDetachedIdle = { id, _ in
             let prior = self.read { $0.terminal == id && $0.status == "terminal" }
-            self.edit { $0.events.append(prior ? "terminal-read" : "challenge") }
+            self.edit { $0.challenges.append(id); $0.events.append(prior ? "terminal-read" : "challenge") }
             if let hold = self.read({ $0.holdChallenge }) { _ = hold.wait(timeout: .now() + 4) }
             guard self.read({ $0.answer }) else { throw Failure.timeout }
             return self.idleReply(id, terminal: prior)
