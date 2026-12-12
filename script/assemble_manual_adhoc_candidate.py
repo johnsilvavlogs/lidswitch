@@ -354,10 +354,28 @@ def make_app_bundle(root: Path, app_binary: Path, helper_binary: Path, icon: Pat
     app = root / "LidSwitch.app"
     macos = app / "Contents" / "MacOS"
     services = app / "Contents" / "Library" / "LaunchServices"
+    agents = app / "Contents" / "Library" / "LaunchAgents"
     resources = app / "Contents" / "Resources"
-    for directory in (app, app / "Contents", macos, app / "Contents" / "Library", services, resources):
+    for directory in (app, app / "Contents", macos, app / "Contents" / "Library", services, agents, resources):
         directory.mkdir(mode=0o755)
         os.chmod(directory, 0o755)
+    # Exactly one of these user agents can be selected. The OS registration
+    # binds the approved source mask independently of editable preferences.
+    # Packaging never registers or starts a job.
+    for mask in (1, 2, 3):
+        label = f"{identity['appBundleIdentifier']}.automatic.{mask}"
+        path = agents / (label + ".plist")
+        with path.open("xb") as handle:
+            plistlib.dump({
+                "Label": label,
+                "BundleProgram": "Contents/MacOS/LidSwitch",
+                "ProgramArguments": ["LidSwitch", "--automatic-agent", str(mask)],
+                "LimitLoadToSessionType": "Aqua",
+                "RunAtLoad": True,
+                "KeepAlive": {"SuccessfulExit": False},
+                "ThrottleInterval": 15,
+            }, handle, sort_keys=True)
+        os.chmod(path, 0o644)
     plist = {"CFBundleIdentifier": identity["appBundleIdentifier"],
              "CFBundleDisplayName": "LidSwitch", "CFBundleName": "LidSwitch",
              "CFBundleShortVersionString": identity["appVersion"],

@@ -31,9 +31,24 @@ enum UserStateFileCapability: Sendable {
             let payload: [UInt8]
         }
 
-        static func decode(_ bytes: [UInt8]) -> Slot? {
+        static func decode(_ bytes: [UInt8], requireIntactSlots: Bool = false) -> Slot? {
             guard bytes.count == totalBytes, Array(bytes[0..<magic.count]) == magic else { return nil }
-            let valid = (0..<2).compactMap { slot(at: $0, bytes: bytes) }
+            let first = slot(at: 0, bytes: bytes)
+            let second = slot(at: 1, bytes: bytes)
+            if requireIntactSlots {
+                // Falling back could revive a request after a torn disarm.
+                // Only the initial layout may contain an empty slot.
+                guard let first, first.generation % 2 == 1 else { return nil }
+                if let second {
+                    let low = min(first.generation, second.generation)
+                    let high = max(first.generation, second.generation)
+                    guard second.generation % 2 == 0, high - low == 1 else { return nil }
+                } else {
+                    let unused = bytes[(headerBytes + slotBytes)...]
+                    guard first.generation == 1, unused.allSatisfy({ $0 == 0 }) else { return nil }
+                }
+            }
+            let valid = [first, second].compactMap { $0 }
             guard Set(valid.map(\.generation)).count == valid.count,
                   let newest = valid.max(by: { $0.generation < $1.generation })
             else { return nil }
@@ -138,12 +153,14 @@ enum UserStateFileCapability: Sendable {
     private enum RetainedRecordTarget: Equatable {
         case desiredState
         case activationLease
+        case automaticResume
         case unknown
 
         init(finalName: String) {
             switch finalName {
             case "desired-state": self = .desiredState
             case "activation-lease": self = .activationLease
+            case "automatic-resume": self = .automaticResume
             default: self = .unknown
             }
         }
@@ -641,6 +658,7 @@ enum UserStateFileCapability: Sendable {
             throw Failure.unsafePath("invalid user-state read bound", .finalFile)
         }
         let finalName = try childName(finalFile, in: supportDirectory)
+        let requireIntactJournal = RetainedRecordTarget(finalName: finalName) == .automaticResume
         guard let chain = try openExistingSupportChain(
             supportDirectory, operations: operations, controls: .none, ancestryPolicy: ancestryPolicy
         ) else { return .missing }
@@ -685,9 +703,9 @@ enum UserStateFileCapability: Sendable {
         }
         if recordResidue.count > 0,
            recognizedArchiveName == nil,
-           !isSinglePriorMigrationResidue(
+           (requireIntactJournal || !isSinglePriorMigrationResidue(
                inventory: recordResidue, finalName: finalName, in: chain.supportFD
-           ) {
+           )) {
             try chain.reassert()
             try chain.closeAll(operations: operations)
             return .retainedResidue(supportDirectory.path)
@@ -702,6 +720,9 @@ enum UserStateFileCapability: Sendable {
         else { throw Failure.unsafePath("unsafe user-state final \(finalName)", .finalFile) }
         guard initial.st_size <= off_t(maximumBytes) || initial.st_size == off_t(Journal.totalBytes) else {
             throw Failure.invalidPersistence("oversized user-state final \(finalName)")
+        }
+        if requireIntactJournal, initial.st_size != off_t(Journal.totalBytes) {
+            throw Failure.invalidPersistence("expected private journal \(finalName)")
         }
         if initial.st_size == off_t(Journal.totalBytes), !isPrivateRegularFile(initial) {
             // 0644 is accepted only for installed plaintext migration input;
@@ -730,7 +751,7 @@ enum UserStateFileCapability: Sendable {
         try chain.reassert()
         try assertExistingFinalIdentity(finalName, in: chain.supportFD, expected: expected)
         try chain.closeAll(operations: operations)
-        if let journal = Journal.decode(bytes) {
+        if let journal = Journal.decode(bytes, requireIntactSlots: requireIntactJournal) {
             guard let value = String(bytes: journal.payload, encoding: .utf8) else {
                 throw Failure.unsafePath("invalid journal payload UTF-8 \(finalName)", .finalFile)
             }
@@ -1151,7 +1172,7 @@ enum UserStateFileCapability: Sendable {
     private static func isRetainedUserStateName(_ name: String) -> Bool {
         if [".lidswitch-revoke-", ".lidswitch-prior-", ".lidswitch-rejected-", ".lidswitch-abandoned-", ".lidswitch-legacy-lease-"]
             .contains(where: { name.hasPrefix($0) }) { return true }
-        for prefix in [".desired-state.", ".activation-lease."] {
+        for prefix in [".desired-state.", ".activation-lease.", ".automatic-resume."] {
             guard name.hasPrefix(prefix) else { continue }
             return UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
         }
@@ -1179,10 +1200,10 @@ enum UserStateFileCapability: Sendable {
         return fields.inode == UInt64(identity.inode)
     }
 
-    /// The support directory stores two independent records. Inventory and
+    /// The support directory stores independent records. Inventory and
     /// validate every retained entry globally so malformed names/metadata and
     /// the shared capacity bound still fail closed. Exclude only residue that
-    /// is confidently attributable to the other known record; unknown names
+    /// is confidently attributable to a different known record; unknown names
     /// remain blocking rather than being silently scoped away.
     private static func residueInventory(
         _ inventory: ResidueInventory,
@@ -1199,6 +1220,7 @@ enum UserStateFileCapability: Sendable {
     private static func retainedRecordTarget(_ name: String) -> RetainedRecordTarget {
         if rawTemporaryName(name, prefix: ".desired-state.") { return .desiredState }
         if rawTemporaryName(name, prefix: ".activation-lease.") { return .activationLease }
+        if rawTemporaryName(name, prefix: ".automatic-resume.") { return .automaticResume }
 
         guard let fields = retainedIdentityFields(name) else {
             return legacyArchiveFields(name) != nil
@@ -1208,12 +1230,14 @@ enum UserStateFileCapability: Sendable {
         if fields.quarantineID == nil {
             if name.hasPrefix(".lidswitch-revoke-desired-state--") { return .desiredState }
             if name.hasPrefix(".lidswitch-revoke-activation-lease--") { return .activationLease }
+            if name.hasPrefix(".lidswitch-revoke-automatic-resume--") { return .automaticResume }
             return .unknown
         }
 
         for family in [".lidswitch-prior-", ".lidswitch-rejected-", ".lidswitch-abandoned-"] {
             if name.hasPrefix("\(family)desired-state--") { return .desiredState }
             if name.hasPrefix("\(family)activation-lease--") { return .activationLease }
+            if name.hasPrefix("\(family)automatic-resume--") { return .automaticResume }
         }
 
         for family in [".lidswitch-rejected-", ".lidswitch-abandoned-"] {
@@ -1222,6 +1246,9 @@ enum UserStateFileCapability: Sendable {
             }
             if quarantinedTemporaryName(name, family: family, prefix: ".activation-lease.") {
                 return .activationLease
+            }
+            if quarantinedTemporaryName(name, family: family, prefix: ".automatic-resume.") {
+                return .automaticResume
             }
         }
         return .unknown
@@ -1249,6 +1276,7 @@ enum UserStateFileCapability: Sendable {
         name.hasPrefix(".lidswitch-")
             || name.hasPrefix(".desired-state.")
             || name.hasPrefix(".activation-lease.")
+            || name.hasPrefix(".automatic-resume.")
     }
 
     private static func retainedIdentityFields(_ name: String) -> RetainedIdentityFields? {
@@ -1383,7 +1411,8 @@ enum UserStateFileCapability: Sendable {
             throw Failure.invalidPersistence("legacy file has journal-sized bytes \(name)")
         }
         let record = try readExact(descriptor, count: Journal.totalBytes, label: "journal \(name)", operations: operations)
-        guard let current = Journal.decode(record) else {
+        let requireIntactSlots = RetainedRecordTarget(finalName: name) == .automaticResume
+        guard let current = Journal.decode(record, requireIntactSlots: requireIntactSlots) else {
             throw Failure.committedIndeterminate("torn or invalid journal \(name)", EIO)
         }
         guard commitGuard?() ?? true else { throw Failure.commitRejected(name) }
@@ -1405,7 +1434,7 @@ enum UserStateFileCapability: Sendable {
             try requireSuccess(operations.fileFsync(descriptor), operation: "fsync journal \(name)")
             try requireSuccess(operations.fileFullSync(descriptor), operation: "F_FULLFSYNC journal \(name)")
             let persisted = try preadExact(descriptor, count: Journal.totalBytes, offset: 0, label: "journal verify \(name)", operations: operations)
-            guard let observed = Journal.decode(persisted),
+            guard let observed = Journal.decode(persisted, requireIntactSlots: requireIntactSlots),
                   observed.generation == current.generation + 1,
                   observed.payload == payload
             else { throw Failure.committedIndeterminate("journal reread \(name)", EIO) }

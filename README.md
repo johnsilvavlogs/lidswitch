@@ -2,10 +2,11 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-Version `0.5.1` build `27` checks the sleep timer for each selected power source before showing **Awake**.
+Version `0.6.0` build `28` adds **Resume automatically**. After setup, turn it on once to start now, at login and after an interruption. LidSwitch opens quietly and checks the helper and your sleep settings before starting a new session.
 
-- **Check before closing the lid.** Wait for **Awake**. **Paused** tells you when the session will resume. **Off** leaves sleep to macOS.
+- **First setup.** Wait for **Awake** before closing the lid. **Paused** tells you when the session will resume. **Off** leaves sleep to macOS.
 - **Choose when it runs.** Select **Plugged in**, **On battery** or **Both** in one click. LidSwitch saves the choice.
+- **Leave it running.** Close the panel. LidSwitch continues in the menu bar. Turning off **Resume automatically** keeps a running session until it ends. Turning off **Keep Mac awake**, choosing **Quit** or setting a timer also cancels future starts.
 - **Set a timer.** After setup, choose **15 min**, **1 hr** or **2 hr** to start a timed session on a selected source. The **•••** menu has durations from 1 minute to 4 hours. While a session is on, choose a duration to set its end time. The timer continues while paused. **Change** resets it from now. The × cancels the timer and leaves the switch on.
 - **Switch quickly.** Option-click the menu bar icon to start or stop. If a direct switch is unavailable, the panel opens. In the panel, click anywhere on the **Keep Mac awake** row or press Command-K. Escape closes the panel.
 
@@ -13,19 +14,19 @@ You can turn the switch off or quit while the helper is still answering. A delay
 
 With the panel closed, the app listens for power and status changes. It checks more often if the status becomes uncertain. Opening the panel, waking your Mac or changing power sources refreshes the app. Every new session starts with a fresh check.
 
-If you see **Session ended**, keep the lid open. LidSwitch checks the previous session and your sleep settings automatically, even with the panel closed. **Restore Sleep** is available in the panel or in Options during this check. If verification cannot finish, the panel shows the next action. An expired session stays off.
+If you see **Session ended**, keep the lid open. LidSwitch checks the previous session and your sleep settings automatically, even with the panel closed. **Restore Sleep** is available in the panel or in Options during this check. With automatic resume on, a verified expiry can start a fresh session. If your settings changed elsewhere, LidSwitch leaves them alone and stops automatic resume.
 
 Opening LidSwitch from Finder or Spotlight brings up the controls, even when the menu bar icon is hidden. Closing the window leaves the app running. Click the icon in the menu bar or in Thaw to reopen it. You can show the icon again in **System Settings → Menu Bar → Allow in the Menu Bar**.
 
 ## Safety model
 
-- Protection is off after install, app launch, login, or reboot. LidSwitch remembers your source choices. Battery operation starts disabled until you select it.
-- First setup installs helper version `27` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
+- Protection starts off by default. Battery operation and automatic resume each require an explicit choice. The login item runs only for your account and the selected sources. If macOS asks, allow LidSwitch under **System Settings → General → Login Items & Extensions**.
+- First setup installs helper version `28` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.
 - The helper applies power changes only on state transitions. It has no `StartInterval` loop.
-- Moving between selected power sources keeps the session active. Moving to an unselected source restores normal sleep and leaves the switch waiting. Returning to a selected source resumes protection only while this app remains open with the switch on.
+- Moving between selected power sources keeps the session active. Moving to an unselected source restores normal sleep. A paused request resumes on a selected source. An ordinary session ends when the app exits.
 - Quitting, app death or lease expiry ends the session and restores the settings LidSwitch changed. The helper can correct a lost override once for a verified session. A failed verification keeps new sessions off. An unknown power source cannot extend a lease.
 - A bounded owner-only local history records normalized start, acknowledgement, renewal, and end reasons without telemetry or secrets.
 - LidSwitch saves the original timers for the selected power sources, including zero. If a timer changes from 10 to 0 during the session and someone later sets it to 7, LidSwitch keeps 7. It can still turn off its override and restore the other timer when it can verify ownership.
@@ -99,7 +100,7 @@ This project does not currently have a Developer ID identity. The DMG is not not
 
 Automatic CI and the `full-release` gate never launch LidSwitch or enable `SleepDisabled`. A live canary is a separate, explicit profile after all simulations pass.
 
-The canary interrupts protection. It requires an installed, verified candidate and an explicitly started session. It checks the live state, simulates a crash and verifies restoration with no automatic restart. Follow the full prerequisites and bound invocation in [Validation](docs/VALIDATION.md) and [Operations](docs/OPERATIONS.md).
+The manual canary interrupts protection. It requires an installed, verified candidate, **Resume automatically** off and an explicitly started session. It checks the live state, simulates a crash and verifies restoration with no automatic restart. Test automatic restart separately. Follow the full prerequisites and bound invocation in [Validation](docs/VALIDATION.md) and [Operations](docs/OPERATIONS.md).
 
 ## Installed files
 
@@ -118,6 +119,7 @@ The canary interrupts protection. It requires an installed, verified candidate a
 /Library/Application Support/LidSwitch/administrator-transaction-{uuid}.receipt
 ~/Library/Application Support/LidSwitch/activation-lease
 ~/Library/Application Support/LidSwitch/session-history.json
+~/Library/Application Support/LidSwitch/automatic-resume
 ```
 
 Recovery records are private `0600` files. The app checks their metadata and reads the public status and enrollment policy. Only the helper interprets private recovery records. The user activation-lease file is migration/diagnostic residue and cannot authorize the helper. The old `~/Library/LaunchAgents/com.johnsilva.LidSwitch.login.plist` and root `lidswitch-helper` shell script are legacy residue and must be disabled, unloaded, and removed before activation.

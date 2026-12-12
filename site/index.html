@@ -57,15 +57,14 @@
     <main id="main" tabindex="-1">
       <section class="hero section-shell" aria-labelledby="hero-title">
         <div class="hero-copy">
-          <p class="eyebrow">Plugged-in Mac jobs that need to finish</p>
+          <p class="eyebrow">A menu bar app for Mac</p>
           <h1 id="hero-title">Close the lid. Let the job finish.</h1>
           <p class="hero-lede">
             Keep long builds, downloads, backups, and remote jobs running after
             the lid closes. Choose <strong>Plugged in</strong>, <strong>On battery</strong>,
-            or <strong>Both</strong>. Turn on <strong>Keep Mac awake</strong> or pick a timer.
-            Quitting, restarting, or a safety timeout ends the session. If
-            LidSwitch cannot verify that sleep was restored, it shows
-            <strong>Restore required</strong>.
+            or <strong>Both</strong>. Use a timer for one job, or turn on
+            <strong>Resume automatically</strong> to start again at login
+            and after interruptions.
           </p>
           <div class="hero-actions" aria-label="Primary actions">
             <a class="button button-primary" href="/download/">
@@ -94,7 +93,7 @@
           <div
             class="app-panel-preview"
             role="img"
-            aria-label="LidSwitch menu panel showing Keep Mac awake switched on and Awake while plugged in. Both power sources are selected. Quick timers are available for 15 minutes, 1 hour and 2 hours."
+            aria-label="LidSwitch menu panel showing Keep Mac awake switched on and Awake while plugged in. Both power sources are selected. Resume automatically is on. Quick timers are available for 15 minutes, 1 hour and 2 hours."
           >
             <div class="panel-header"><i></i><i></i><i></i><strong>LidSwitch</strong></div>
             <div class="panel-status">
@@ -119,6 +118,13 @@
                 On battery
               </span>
               <span class="panel-selected">Both</span>
+            </div>
+            <div class="panel-automatic">
+              <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 5a7.7 7.7 0 0 1 13.5 5m-3-3 3 3 2-3M16 15A7.7 7.7 0 0 1 2.5 10m3 3-3-3-2 3"/>
+              </svg>
+              <span><strong>Resume automatically</strong><small>At login and after interruptions.</small></span>
+              <span class="panel-toggle-on"></span>
             </div>
             <div class="panel-timer">
               <span>
@@ -200,7 +206,7 @@
           <li>
             <span class="step-number">4</span>
             <h3>Turn on Keep Mac awake</h3>
-            <p>First use may ask for administrator approval to install the helper. Wait for <strong>Awake</strong> before closing the lid. Next time, choose a duration to start and stop automatically, or Option-click the menu bar icon to switch on or off.</p>
+            <p>Want LidSwitch to start at login? Turn on <strong>Resume automatically</strong> and allow it in Login Items if asked. Wait for <strong>Awake</strong> before closing the lid. Option-click the menu bar icon to switch on or off.</p>
           </li>
         </ol>
       </section>
@@ -210,9 +216,10 @@
           <p class="eyebrow">Trust through control</p>
           <h2 id="safety-title">Know what changes. Undo it fast.</h2>
           <p>
-            LidSwitch keeps your Mac awake with the lid closed on the power
-            sources you select. It saves those choices and starts each new app
-            launch with protection off. There is no login launch.
+            Automatic resume is off by default. When you turn it on,
+            LidSwitch checks that the previous session ended and your sleep
+            settings were restored before starting again. If it cannot verify
+            that, it leaves protection off.
           </p>
         </div>
         <div class="trust-grid">
@@ -226,11 +233,11 @@
           </article>
           <article>
             <h3>Battery is opt-in</h3>
-            <p>Protection continues between selected power sources. An unselected source pauses protection and restores normal sleep. Protection resumes when you return to a selected source while LidSwitch remains open with Keep Mac awake on.</p>
+            <p>Protection continues between selected power sources. An unselected source pauses protection and restores normal sleep. It resumes when you return to a selected source.</p>
           </article>
           <article>
             <h3>Restore normal sleep</h3>
-            <p>Turn off Keep Mac awake or choose Quit to restore normal sleep. To uninstall the helper, choose Remove Helper under Options.</p>
+            <p>Turn off Keep Mac awake or choose Quit to restore normal sleep. Both actions cancel automatic resume. Setting a timer cancels it too. To uninstall the helper, choose Remove Helper under Options.</p>
           </article>
         </div>
       </section>

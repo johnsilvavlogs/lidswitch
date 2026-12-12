@@ -260,6 +260,7 @@ h3 {
 
 .panel-header,
 .panel-setting-main,
+.panel-automatic,
 .panel-timer,
 .panel-actions,
 .panel-status span,
@@ -368,6 +369,30 @@ h3 {
 .panel-selected::before {
   content: "✓";
   font-weight: 750;
+}
+
+.panel-automatic {
+  gap: 2cqw;
+  margin: 0 5.4cqw 4.3cqw;
+  font-size: 3.55cqw;
+}
+
+.panel-automatic svg {
+  color: #006e66;
+}
+
+.panel-automatic small {
+  display: block;
+  margin-top: .5cqw;
+  color: #606867;
+  font-size: 3.25cqw;
+  font-weight: 400;
+}
+
+.panel-automatic .panel-toggle-on {
+  margin-left: auto;
+  transform: scale(.82);
+  transform-origin: right;
 }
 
 .panel-timer {

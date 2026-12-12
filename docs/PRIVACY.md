@@ -10,9 +10,13 @@ The helper reads local power state through IOKit and macOS's local power-prefere
 
 ## Power sources and recovery
 
-LidSwitch remembers which power sources you selected. Battery protection is
-off by default. Starting a session is a separate choice each time you open
-the app.
+LidSwitch remembers which power sources you selected. Battery protection and
+automatic resume start off. If you enable **Resume automatically**, macOS
+registers a login item for your account. It watches for the installed app to
+exit and can reopen it quietly. The app keeps the chosen sources, boot and
+session identifiers and selected sleep timer values in a private local file.
+Turning off **Keep Mac awake**, choosing **Quit** or setting a timer cancels
+automatic resume and removes the login item.
 
 The helper saves the original idle timer for each selected source in its
 private recovery record. If a newer timer is kept, the public status reason

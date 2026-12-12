@@ -1,9 +1,20 @@
 import AppKit
 import Combine
+import CoreServices
 import Darwin
 import SwiftUI
 
 @main
+enum LidSwitchEntry {
+    @MainActor
+    static func main() {
+        // The Login Item has no window, controller, instance lock or XPC
+        // connection. Unregistering it cannot kill the active GUI owner.
+        AutomaticLaunchAgent.runIfRequested()
+        LidSwitchApp.main()
+    }
+}
+
 struct LidSwitchApp: App {
     private let instanceLock: AppInstanceLock
     @NSApplicationDelegateAdaptor(LidSwitchApplicationDelegate.self) private var appDelegate
@@ -26,7 +37,8 @@ struct LidSwitchApp: App {
             exit(EX_CANTCREAT)
         }
         let client = try? RawHelperControlClient.production()
-        let controller = PowerController(sideEffects: .production(client: client))
+        let controller = PowerController(sideEffects: .production(client: client),
+                                         automaticService: .production)
         let confirmationPresenter = NativeConfirmationPresenter()
         _controller = StateObject(wrappedValue: controller)
         _confirmationPresenter = StateObject(wrappedValue: confirmationPresenter)
@@ -52,6 +64,10 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     private var statusItem: NSStatusItem?
     private var statusObservation: AnyCancellable?
     private var wakeObservation: AnyCancellable?
+    private var powerOffObservation: AnyCancellable?
+    private var automaticObservation: AnyCancellable?
+    private var attention: Task<Void, Never>?
+    private var logoutRequestedAt: ContinuousClock.Instant?
     private var recoveryObservation: AnyCancellable?
     private var recoverySource: DispatchSourceFileSystemObject?
     private var recoveryRefresh: Task<Void, Never>?
@@ -67,7 +83,21 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         wakeObservation = NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak controller] _ in controller?.powerEnvironmentChanged() }
+            .sink { [weak controller] _ in
+                controller?.checkAutomaticRegistration()
+                controller?.powerEnvironmentChanged()
+            }
+        powerOffObservation = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.willPowerOffNotification)
+            .sink { [weak self] _ in
+                self?.logoutRequestedAt = ContinuousClock().now
+                self?.attention?.cancel()
+            }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(observerStarted),
+            name: AutomaticLaunchRegistration.started, object: nil, suspensionBehavior: .deliverImmediately)
+        automaticObservation = controller.$automaticPhase
+            .removeDuplicates()
+            .sink { [weak self] phase in self?.scheduleAttention(for: phase) }
         recoveryObservation = controller.$snapshot.map(\.helperRecoveryRequired)
             .combineLatest(controller.$operationPhase)
             .map { warning, phase in warning || phase == .recoveryRequired }
@@ -77,7 +107,8 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         // An explicit launch asks for controls, even if a menu bar manager
         // has moved the icon out of sight. Background launches stay quiet.
         // Do not reopen a window already presented and dismissed this turn.
-        let ordinaryLaunch = (notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool) ?? true
+        let ordinaryLaunch = ((notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool) ?? true)
+            && !CommandLine.arguments.contains("--automatic-start")
         DispatchQueue.main.async { [weak self] in
             guard let self, LidSwitchStatusButton.needsLaunchPanel(
                 ordinaryLaunch: ordinaryLaunch, presented: self.controlPanelWindow != nil
@@ -166,11 +197,33 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         openControlPanel(anchor: anchor)
     }
 
-    private func openControlPanel(anchor: NSRect? = nil) {
+    @objc private func observerStarted(_ notification: Notification) {
+        guard let controller = Self.controller, controller.automaticPhase == .approval else { return }
+        controller.checkAutomaticRegistration()
+    }
+
+    /// Keep routine transitions silent. A persistent problem surfaces once,
+    /// without taking keyboard focus or requiring notification permissions.
+    private func scheduleAttention(for phase: AutomaticResumePhase) {
+        attention?.cancel()
+        attention = nil
+        guard let delay = phase.attentionDelay, controlPanelWindow?.window?.isVisible != true else { return }
+        attention = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !Task.isCancelled, let controller = Self.controller,
+                  controller.automaticPhase == phase, self.controlPanelWindow?.window?.isVisible != true,
+                  !controller.quitAfterVerification else { return }
+            self.openControlPanel(activate: false)
+        }
+    }
+
+    private func openControlPanel(anchor: NSRect? = nil, activate: Bool = true) {
         guard let controller = Self.controller,
               let confirmationPresenter = Self.confirmationPresenter else {
             return
         }
+        attention?.cancel()
+        attention = nil
         panelState.appear(controller: controller)
         if controlPanelWindow == nil {
             let hostingController = NSHostingController(
@@ -199,9 +252,13 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         } else if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(window.frame) }) {
             window.center()
         }
-        NSApp.activate(ignoringOtherApps: true)
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
+        if activate {
+            NSApp.activate(ignoringOtherApps: true)
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            window.orderFrontRegardless()
+        }
         controller.setControlPanelVisible(true)
     }
 
@@ -220,6 +277,17 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         false
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Self.controller?.checkAutomaticRegistration()
+    }
+
+    // An ordinary Quit is final. Loginwindow asks the same delegate to
+    // restore sleep when signing out, but the next login remains opted in.
+    static func isLogout(reason: OSType?, recentlyAnnounced: Bool) -> Bool {
+        guard let reason else { return recentlyAnnounced }
+        return [kAERestart, kAEShutDown, kAELogOut, kAEReallyLogOut].map { OSType($0) }.contains(reason)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let controller = Self.controller else {
             return .terminateNow
@@ -228,16 +296,25 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
             return .terminateNow
         }
 
-        guard controller.requiresTerminationCleanup else {
+        guard controller.requiresTerminationCleanup || controller.requiresAutomaticTermination else {
             return .terminateNow
         }
-        controller.prepareForSystemTermination { restored in
+        let reason = NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+        let code = reason.map { $0.descriptorType == typeType ? $0.typeCodeValue : $0.enumCodeValue }
+        let logout = Self.isLogout(reason: code, recentlyAnnounced: logoutRequestedAt.map {
+            $0.duration(to: ContinuousClock().now) < .seconds(30)
+        } ?? false)
+        controller.prepareForSystemTermination(preservingAutomaticResume: logout) { restored in
             sender.reply(toApplicationShouldTerminate: restored)
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self, name: AutomaticLaunchRegistration.started, object: nil)
+        attention?.cancel()
+        automaticObservation?.cancel()
         recoveryObservation?.cancel()
         observeRecovery(false)
         Self.controller?.revokeForImmediateTermination()

@@ -62,7 +62,7 @@ try: sys.argv=[p]+sys.argv[3:]; exec(code,{"__name__":"__main__","__file__":p,"_
 except BaseException:
  if isinstance(sys.exc_info()[1],SystemExit) and sys.exc_info()[1].code==74: raise
  raise SystemExit(74)
-' script/test_safe_envelope.py fc688fdec234b5f8e756a28d2b80140eeed5118f7ec14994e25b54aa1bc34e7f
+' script/test_safe_envelope.py 3742e20ba6c5ab821a7348314ffd03b64422ddc44ec40b5fc6843c991effb459
 ```
 
 Do not substitute bare `python3`, `/usr/bin/env python`, an Anaconda/interpreter
@@ -309,6 +309,25 @@ The `SessionSafetyTests` suite covers:
 - unknown power and `SleepDisabled` failing closed;
 - stale zero baseline rejection;
 - crash-only launchd recovery with no polling interval.
+
+## Automatic resume acceptance
+
+Keep the manual crash canary separate. It requires a single visible owner,
+no automatic registration and no rearm. For the automatic path, leave the lid
+open on AC and use a new, untimed test session after recording the original
+power settings. Confirm a single approved source mask, an unprivileged
+observer, a separate verified GUI owner, matching helper status and renewal.
+On loss of that GUI, require a new PID and UUID, fresh acknowledgement,
+normal renewals and unchanged selected baselines. Check that an excluded
+source pauses, a matching source resumes, and explicit Off, Quit or a timer
+remove the registration. Recheck normal sleep and both original timers
+before returning to the intended state.
+
+The isolated Swift tests exercise registration conflicts, lost consent while
+paused, an interrupted BEGIN, approval, delayed timer cancellation, orderly
+logout, stale terminal challenges, changed timers and failed verification.
+A simulated logout or supply transition does not establish physical hardware
+behavior. Report actual closed-lid, power-source and login tests separately.
 
 ## Performance-native UX slices
 
