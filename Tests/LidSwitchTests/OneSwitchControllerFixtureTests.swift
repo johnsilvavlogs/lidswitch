@@ -801,7 +801,7 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
         assertTrue(await settles(controller))
     }
 
-    func testPolicySeamsRespectTheProductionMutationGuardInXCTest() throws {
+    func testPolicySeamsRespectTheProductionMutationGuardInXCTest() async throws {
         let effects = PowerControllerSideEffects.production()
         let writer = try XCTUnwrap(effects.writePowerPreferences)
         let issue = try XCTUnwrap(effects.issueLeaseWithPolicy)
@@ -809,8 +809,11 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
         XCTAssertThrowsError(try writer(.disabled)) {
             XCTAssertEqual($0 as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
         }
-        XCTAssertThrowsError(try issue(UUID(), .all)) {
-            XCTAssertEqual($0 as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
+        do {
+            _ = try await issue(UUID(), .all)
+            XCTFail("XCTest must never issue a production lease")
+        } catch {
+            XCTAssertEqual(error as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
         }
         XCTAssertNil(heartbeat(UUID(), .all, { _ in }, { _, _ in }, { true }))
     }

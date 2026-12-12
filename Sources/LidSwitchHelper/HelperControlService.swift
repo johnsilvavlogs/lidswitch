@@ -477,7 +477,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
     }
 
     func handle(connection: UInt64, peer rawPeer: ls_peer_identity_t?, operation: UInt32, sessionID: UUID,
-                powerPolicy: SessionPowerPolicy = .pluggedInOnly) -> AuthorityReply {
+                powerPolicy: SessionPowerPolicy = .pluggedInOnly,
+                beginPermitted: () -> Bool = { true }) -> AuthorityReply {
         lock.lock(); defer { lock.unlock() }
         // A malformed/unavailable tuple on another authenticated connection is
         // not evidence that the currently bound owner died. Only the helper
@@ -491,6 +492,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             || operation == UInt32(LS_OPERATION_RENEW.rawValue) {
             return snapshot(result: 75, reason: "system-build-unqualified", requested: sessionID)
         }
+        let beginOperation = operation == UInt32(LS_OPERATION_BEGIN.rawValue)
         let snapshotOperation = operation == UInt32(LS_OPERATION_SNAPSHOT.rawValue)
         let detachedRestoreOperation = operation == UInt32(LS_OPERATION_RESTORE.rawValue)
             && sessionID == Self.zeroUUID
@@ -502,7 +504,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         } else if operation != UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID == Self.zeroUUID {
             return snapshot(result: 64, reason: "zero-session-forbidden", requested: sessionID)
         }
+        if beginOperation, !beginPermitted() { return withdrawnBeginReply(sessionID) }
         guard let store = recoveryStoreFactory(configuration.supportDirectory) else {
+            if beginOperation, !beginPermitted() { return withdrawnBeginReply(sessionID) }
             registerAuthorityUnavailableIfActive()
             return snapshot(result: 75, reason: "unsafe-root-state-directory", requested: sessionID)
         }
@@ -521,10 +525,12 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 operation: operation,
                 sessionID: sessionID,
                 powerPolicy: powerPolicy,
+                beginPermitted: beginPermitted,
                 store: store,
                 transaction: transaction
             )
         }) else {
+            if beginOperation, !beginPermitted() { return withdrawnBeginReply(sessionID) }
             registerAuthorityUnavailableIfActive()
             return snapshot(result: 75, reason: "root-state-lock-unavailable", requested: sessionID)
         }
@@ -537,9 +543,13 @@ final class HelperSessionAuthority: @unchecked Sendable {
         operation: UInt32,
         sessionID: UUID,
         powerPolicy: SessionPowerPolicy,
+        beginPermitted: () -> Bool,
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> AuthorityReply {
+        if operation == UInt32(LS_OPERATION_BEGIN.rawValue), !beginPermitted() {
+            return withdrawnBeginReply(sessionID)
+        }
         if store.containmentReceiptRecord() != .absent {
             recoveryRequired = true
             let replySession = operation == UInt32(LS_OPERATION_RESTORE.rawValue) ? activeSession ?? sessionID : sessionID
@@ -555,7 +565,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         switch operation {
         case UInt32(LS_OPERATION_BEGIN.rawValue):
-            return begin(connection: connection, peer: peer, sessionID: sessionID, powerPolicy: powerPolicy, store: store, transaction: transaction)
+            return begin(connection: connection, peer: peer, sessionID: sessionID, powerPolicy: powerPolicy,
+                         beginPermitted: beginPermitted, store: store, transaction: transaction)
         case UInt32(LS_OPERATION_RECONNECT.rawValue):
             return reconnect(connection: connection, peer: peer, sessionID: sessionID, store: store, transaction: transaction)
         case UInt32(LS_OPERATION_RENEW.rawValue):
@@ -570,6 +581,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 return snapshot(result: 78, reason: "protocol-session-mismatch", requested: sessionID)
             }
             guard let activeSession, let activePeer else {
+                guard self.activeSession == nil, self.activePeer == nil, verifiedIdleAuthority(store: store) else {
+                    return unverifiedIdleReply(sessionID)
+                }
                 return snapshot(result: 0, reason: "idle", requested: sessionID)
             }
             guard privateAuthorityMatches(
@@ -608,13 +622,15 @@ final class HelperSessionAuthority: @unchecked Sendable {
     /// Fixture-only compatibility entry point. Production reaches the overload
     /// above exclusively through the bridge's authenticated capture path.
     func handle(connection: UInt64, operation: UInt32, sessionID: UUID,
-                powerPolicy: SessionPowerPolicy = .pluggedInOnly) -> AuthorityReply {
+                powerPolicy: SessionPowerPolicy = .pluggedInOnly,
+                beginPermitted: () -> Bool = { true }) -> AuthorityReply {
         var peer = ls_peer_identity_t()
         guard ls_peer_identity_for_current_process(&peer) else {
             return AuthorityReply(result: 75, reason: "peer-process-invalid", sessionID: sessionID,
                                   expiryMonotonic: 0, state: 2, power: 0, sleepDisabled: false, acSleepMinutes: -1)
         }
-        return handle(connection: connection, peer: peer, operation: operation, sessionID: sessionID, powerPolicy: powerPolicy)
+        return handle(connection: connection, peer: peer, operation: operation, sessionID: sessionID,
+                      powerPolicy: powerPolicy, beginPermitted: beginPermitted)
     }
 
     func connectionInvalidated(_ connection: UInt64) {
@@ -638,11 +654,19 @@ final class HelperSessionAuthority: @unchecked Sendable {
         reconnectDeadline = min(expiry, monotonicNow() + Self.reconnectGrace)
     }
 
+    private enum BeginWithdrawal: Error { case withdrawn }
+    private static let beginWithdrawnReason = "begin-withdrawn"
+
+    private func withdrawnBeginReply(_ sessionID: UUID) -> AuthorityReply {
+        snapshot(result: ECANCELED, reason: Self.beginWithdrawnReason, requested: sessionID)
+    }
+
     private func begin(
         connection: UInt64,
         peer: Peer,
         sessionID: UUID,
         powerPolicy: SessionPowerPolicy,
+        beginPermitted: () -> Bool,
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> AuthorityReply {
@@ -652,6 +676,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
         // in depth for recovery-listener-only processes and direct bridge
         // entrypoints that bypass daemon preparation in fixtures.
         guard timerToken != nil else {
+            guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
             recoveryRequired = true
             guard store.markRecoveryRequired("reconciliation-timer-unavailable", transaction).isVerified,
                   projectStatus(
@@ -669,7 +694,8 @@ final class HelperSessionAuthority: @unchecked Sendable {
         // A lower bridge ID belongs to an earlier connection in this helper
         // process and can never start a new generation after being superseded.
         guard connection >= connectionHighWatermark else { return snapshot(result: 77, reason: "connection-replay", requested: sessionID) }
-        guard idleAuthorityAllowsBegin(sessionID: sessionID, store: store) else {
+        guard verifiedIdleAuthority(store: store, excluding: sessionID) else {
+            guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
             lastTerminalSession = sessionID; lastTerminalReason = "replay-or-durability-denial"
             projectStatus(state: "terminal", reason: lastTerminalReason, sessionID: sessionID,
                           store: store, transaction: transaction)
@@ -710,6 +736,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard peerIsLive(peer) else {
             return snapshot(result: 77, reason: "peer-process-unavailable", requested: sessionID)
         }
+        guard beginPermitted() else { return withdrawnBeginReply(sessionID) }
         let publication = appliedStatePublish(state, store, transaction)
         guard publication.isVerified, store.appliedRecord() == .privateAuthority(state) else {
             let outcome = recoveryCoordinatorFactory().recoverWithinTransaction(
@@ -733,13 +760,26 @@ final class HelperSessionAuthority: @unchecked Sendable {
         activePowerPolicy = powerPolicy
         connectionHighWatermark = max(connectionHighWatermark, connection)
         expiry = deadline; reconnectDeadline = nil; successfulOverrideRecoveries = 0
+
+        func rollbackWithdrawnBegin() -> AuthorityReply {
+            restoreActive(reason: Self.beginWithdrawnReason, result: ECANCELED, store: store, transaction: transaction)
+        }
         var activationMutationIndeterminate = false
         do {
-            try withContainmentReceipt(store: store, transaction: transaction) {
-                if state.changedACSleep { try power.setACSleepMinutes(0) }
-                if state.changedBatterySleep { try power.setBatterySleepMinutes(0) }
+            try withContainmentReceipt(store: store, transaction: transaction, beforeResume: beginPermitted) {
+                if state.changedACSleep {
+                    guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
+                    try power.setACSleepMinutes(0)
+                }
+                if state.changedBatterySleep {
+                    guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
+                    try power.setBatterySleepMinutes(0)
+                }
+                guard beginPermitted() else { throw BeginWithdrawal.withdrawn }
                 try power.setSleepDisabled(true)
             }
+        } catch BeginWithdrawal.withdrawn {
+            return rollbackWithdrawnBegin()
         } catch HelperPowerMutationError.containmentPending {
             recoveryRequired = true
             return snapshot(result: 75, reason: "containment-pending", requested: sessionID)
@@ -748,7 +788,10 @@ final class HelperSessionAuthority: @unchecked Sendable {
             // Reconcile once from native truth; do not issue another setter.
             activationMutationIndeterminate = true
         }
-        guard nativePowerObservation() == .intact else {
+        guard beginPermitted() else { return rollbackWithdrawnBegin() }
+        let verifiedPower = nativePowerObservation()
+        guard beginPermitted() else { return rollbackWithdrawnBegin() }
+        guard verifiedPower == .intact else {
             return restoreActive(
                 reason: activationMutationIndeterminate ? "activation-indeterminate" : "activation-verification-failed",
                 result: 70,
@@ -758,7 +801,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         projectStatus(state: "active", reason: activationMutationIndeterminate ? "verified-after-indeterminate-runner" : "verified",
                       sessionID: sessionID, store: store, transaction: transaction)
-        return snapshot(result: 0, reason: "verified", requested: sessionID)
+        let reply = snapshot(result: 0, reason: "verified", requested: sessionID)
+        guard beginPermitted() else { return rollbackWithdrawnBegin() }
+        return reply
     }
 
     private func reconnect(
@@ -848,6 +893,13 @@ final class HelperSessionAuthority: @unchecked Sendable {
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
     ) -> AuthorityReply {
+        // A withdrawn message can be behind this END on another connection.
+        // Its closed pipe prevents a later start. Prove current idle under
+        // the root lock before returning evidence for the requested UUID.
+        if activeSession == nil {
+            guard activePeer == nil, verifiedIdleAuthority(store: store) else { return unverifiedIdleReply(sessionID) }
+            return snapshot(result: 78, reason: "no-active-session", requested: sessionID)
+        }
         guard activeSession == sessionID else { return snapshot(result: 78, reason: "protocol-session-mismatch", requested: sessionID) }
         guard activePeer == peer else { return snapshot(result: 77, reason: "terminal-peer-mismatch", requested: sessionID) }
         guard activeConnection == connection || connection > connectionHighWatermark else {
@@ -1126,6 +1178,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private func withContainmentReceipt<T>(
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction,
+        beforeResume: () -> Bool = { true },
         _ body: () throws -> T
     ) rethrows -> T {
         try ContainedProcessRunner.withContainmentReceiptSink({ receipt in
@@ -1138,7 +1191,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             transaction.afterUnlock {
                 RecoveryCoordinator.scheduleContainmentCleanup(configuration: self.configuration)
             }
-        }, body)
+        }, beforeResume: beforeResume, body)
     }
 
     /// The public file is a status projection, never authority.  The dirty
@@ -1603,14 +1656,19 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
     }
 
-    private func idleAuthorityAllowsBegin(sessionID: UUID, store: RecoveryAuthorityStore) -> Bool {
-        guard store.appliedRecord() == .missing,
+    private func unverifiedIdleReply(_ sessionID: UUID) -> AuthorityReply {
+        AuthorityReply(result: 75, reason: "idle-authority-unverified", sessionID: sessionID,
+                       expiryMonotonic: 0, state: 3, power: 0, sleepDisabled: false, acSleepMinutes: -1)
+    }
+
+    private func verifiedIdleAuthority(store: RecoveryAuthorityStore, excluding sessionID: UUID? = nil) -> Bool {
+        guard activeConnection == nil, store.appliedRecord() == .missing,
+              store.recoveryBudgetRecord() == .absent,
               case let .privateAuthority(terminalEntries, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
               case let .privateAuthority(reservationEntries, _) = store.ledger(RecoveryAuthorityStore.reservationBasename),
-              !terminalEntries.contains(sessionID),
-              !reservationEntries.contains(sessionID),
               case let .valid(proof) = store.proofRecord()
         else { return false }
+        if let sessionID, terminalEntries.contains(sessionID) || reservationEntries.contains(sessionID) { return false }
         switch proof.kind {
         case .pristine:
             return terminalEntries.isEmpty && reservationEntries.isEmpty
@@ -1812,7 +1870,8 @@ enum HelperControlService {
                     powerPolicy = .pluggedInOnly
                 }
                 let reply = authority.handle(connection: connection, peer: peer.pointee, operation: operation,
-                                             sessionID: sessionID, powerPolicy: powerPolicy)
+                                             sessionID: sessionID, powerPolicy: powerPolicy,
+                                             beginPermitted: { ls_xpc_begin_permitted(writer) })
                 ls_reply_writer_set(writer, reply.result, reply.reason, reply.sessionID.uuidString.lowercased(),
                                     reply.expiryMonotonic, reply.state, reply.power, reply.sleepDisabled,
                                     Int32(reply.acSleepMinutes), Int32(reply.batterySleepMinutes))

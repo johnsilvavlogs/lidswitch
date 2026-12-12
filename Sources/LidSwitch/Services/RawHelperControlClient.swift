@@ -76,6 +76,54 @@ enum HelperControlExchangeOutcome {
     case rejected(HelperControlReply)
 }
 
+/// A queued XPC message can outlive its connection. The app alone holds a
+/// pipe writer while it still wants a particular BEGIN. The helper only polls
+/// the read end. Each retry gets a new pipe so it cannot revive an old send.
+final class HelperBeginWindow: @unchecked Sendable {
+    struct WithdrawnBeforeSend: Error {}
+    private let lock = NSLock()
+    private var writer: Int32 = -1
+    private var cancelled = false
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            closeWriterLocked()
+        }
+    }
+
+    private func closeWriterLocked() {
+        if writer >= 0 {
+            _ = Darwin.close(writer)
+            writer = -1
+        }
+    }
+
+    func withAttempt<T>(_ send: (Int32) throws -> T) throws -> T {
+        let reader: Int32 = try lock.withLock {
+            guard !cancelled, !Task.isCancelled else { throw WithdrawnBeforeSend() }
+            guard writer == -1 else { throw HelperControlError.unavailable }
+            var pair: [Int32] = [-1, -1]
+            guard Darwin.pipe(&pair) == 0 else { throw HelperControlError.unavailable }
+            guard fcntl(pair[0], F_SETFD, FD_CLOEXEC) == 0,
+                  fcntl(pair[1], F_SETFD, FD_CLOEXEC) == 0 else {
+                _ = Darwin.close(pair[0])
+                _ = Darwin.close(pair[1])
+                throw HelperControlError.unavailable
+            }
+            writer = pair[1]
+            return pair[0]
+        }
+        // Never hold this lock during XPC. Cancellation must be able to
+        // revoke an in-flight request without waiting for the client lock.
+        defer {
+            lock.withLock { closeWriterLocked() }
+            _ = Darwin.close(reader)
+        }
+        return try send(reader)
+    }
+}
+
 final class RawHelperControlClient: @unchecked Sendable {
     private enum TransportBinding: Equatable {
         case bound
@@ -117,10 +165,20 @@ final class RawHelperControlClient: @unchecked Sendable {
     /// same-session RECONNECT on a newly authenticated connection. A
     /// RECONNECT proof that this exact generation is idle permits one fresh
     /// BEGIN; every other reconnect result remains terminal for this resolver.
-    func resolveBegin(sessionID: UUID, powerPolicy: SessionPowerPolicy = .pluggedInOnly) throws -> HelperLeaseBeginResolution {
+    func resolveBegin(
+        sessionID: UUID, powerPolicy: SessionPowerPolicy = .pluggedInOnly,
+        window: HelperBeginWindow = HelperBeginWindow()
+    ) throws -> HelperLeaseBeginResolution {
         lock.lock(); defer { lock.unlock() }
         let resolution = try Self.resolveBegin(sessionID: sessionID) { operation, requestedSessionID in
-            try self.exchangeLocked(operation, sessionID: requestedSessionID, powerPolicy: powerPolicy)
+            if operation == UInt32(LS_OPERATION_BEGIN.rawValue) {
+                return try window.withAttempt { reader in
+                    try self.exchangeLocked(
+                        operation, sessionID: requestedSessionID, powerPolicy: powerPolicy, beginReader: reader
+                    )
+                }
+            }
+            return try self.exchangeLocked(operation, sessionID: requestedSessionID)
         }
         recordBeginResolution(resolution, sessionID: sessionID)
         return resolution
@@ -401,6 +459,10 @@ final class RawHelperControlClient: @unchecked Sendable {
                 acceptedCase: HelperLeaseBeginResolution.issued
             )
         } catch let HelperControlError.indeterminateTransport(_) {
+            // The original attempt's writer is closed. If Cancel already
+            // won, the one exact-session END can resolve a possible commit
+            // without first rebinding a session the user no longer wants.
+            if Task.isCancelled { return .authorityMayRemain("cancelled-begin-indeterminate") }
             // `exchangeLocked` invalidates the old raw client before throwing,
             // so this one recovery exchange necessarily authenticates a fresh
             // connection. Any second uncertainty is terminal for this resolver.
@@ -427,6 +489,8 @@ final class RawHelperControlClient: @unchecked Sendable {
                         expectedSessionID: sessionID,
                         acceptedCase: HelperLeaseBeginResolution.issued
                     )
+                } catch is HelperBeginWindow.WithdrawnBeforeSend {
+                    return reconnectResolution
                 } catch {
                     return .authorityMayRemain(describe(error))
                 }
@@ -593,7 +657,8 @@ final class RawHelperControlClient: @unchecked Sendable {
         _ operation: UInt32,
         sessionID: UUID,
         timeout: Double? = nil,
-        powerPolicy: SessionPowerPolicy = .pluggedInOnly
+        powerPolicy: SessionPowerPolicy = .pluggedInOnly,
+        beginReader: Int32 = -1
     ) throws -> HelperControlExchangeOutcome {
         let client = try connectedClient()
         var rawReply: OpaquePointer?
@@ -603,6 +668,7 @@ final class RawHelperControlClient: @unchecked Sendable {
             UUID().uuidString.lowercased(),
             sessionID.uuidString.lowercased(),
             operation == UInt32(LS_OPERATION_BEGIN.rawValue) ? powerPolicy.rawValue : 0,
+            beginReader,
             timeout ?? Self.timeoutSeconds(for: operation),
             &rawReply
         )

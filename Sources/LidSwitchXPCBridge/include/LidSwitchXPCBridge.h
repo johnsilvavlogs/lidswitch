@@ -52,6 +52,7 @@ bool ls_xpc_status_is_indeterminate(int status);
 bool ls_xpc_request_lifecycle_harness(void);
 /* Exercises the production request decoder without a Mach service. */
 bool ls_xpc_request_power_policy_harness(void);
+bool ls_xpc_begin_lifetime_harness(void);
 bool ls_xpc_reply_battery_harness(void);
 
 /* Captured from documented XPC and libproc APIs after SecCode validation and
@@ -109,6 +110,10 @@ int ls_xpc_server_run(
     void *context
 );
 
+/* Valid only inside the synchronous handler for this exact BEGIN. This is a
+   veto, never an alternative to peer authentication or durable ownership. */
+bool ls_xpc_begin_permitted(const void *reply_writer);
+
 void ls_reply_writer_set(
     void *reply_writer,
     int32_t result,
@@ -135,6 +140,8 @@ int ls_xpc_client_send(
     const char *session_id,
     /* BEGIN: source mask 1...3. Other operations: zero. */
     uint64_t begin_power_policy,
+    /* Borrowed read end of this attempt's cancellation pipe, otherwise -1. */
+    int begin_reader,
     double timeout_seconds,
     ls_xpc_reply_t **reply
 );

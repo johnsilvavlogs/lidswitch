@@ -4,9 +4,9 @@ import Foundation
 // Do not edit this tracked mirror; the renderer's --check mode rejects drift.
 public enum ReleaseIdentity {
     public static let appVersion = "0.4.1"
-    public static let appBuild = "17"
-    public static let helperVersion = "17"
-    public static let xpcProtocolVersion: UInt32 = 11
+    public static let appBuild = "18"
+    public static let helperVersion = "18"
+    public static let xpcProtocolVersion: UInt32 = 12
     public static let enrollmentPolicyProtocolVersion: UInt32 = 1
     public static let releaseTag = "v0.4.1"
     public static let appBundleIdentifier = "com.johnsilva.LidSwitch"

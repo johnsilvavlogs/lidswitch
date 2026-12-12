@@ -6,6 +6,40 @@ import XCTest
 /// These fixtures exercise the production collector, reducer and receipt
 /// transitions without spawning, signaling or observing a live process.
 final class ContainedProcessRecoveryRegressionTests: XCTestCase {
+    func testWithdrawnStartCannotResumeACommandAfterReceiptOrInterruptedSignal() {
+        var attempts = 0
+        XCTAssertEqual(ContainedProcessRunner.resumeIfPermitted({ false }) {
+            attempts += 1
+            return 0
+        }, .withdrawn)
+        XCTAssertEqual(attempts, 0)
+        XCTAssertEqual(ContainedProcessRunner.resumeIfPermitted({ attempts == 0 }) {
+            attempts += 1
+            return EINTR
+        }, .withdrawn)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(ContainedProcessRunner.resumeIfPermitted({ true }) { 0 }, .resumed)
+        XCTAssertEqual(ContainedProcessRunner.resumeIfPermitted({ true }) { ESRCH }, .failed)
+    }
+
+    func testResumeCheckDoesNotEscapeItsNestedSynchronousReceiptScope() {
+        var events = [String]()
+        func work(_ probe: () -> Bool) {
+            ContainedProcessRunner.withContainmentReceiptSink(
+                { _ in false }, replace: { _, _ in false }, release: { _ in false },
+                beforeResume: probe
+            ) {
+                ContainedProcessRunner.withContainmentReceiptSink(
+                    { _ in false }, replace: { _, _ in false }, release: { _ in false },
+                    beforeResume: probe
+                ) { events.append("nested") }
+                events.append("outer")
+            }
+        }
+        work { events.append("unexpected"); return false }
+        XCTAssertEqual(events, ["nested", "outer"])
+    }
+
     private let owner = UUID(uuidString: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")!
     private let leader = ContainedProcessIdentity(pid: 41, startSeconds: 100, startMicroseconds: 7)
     private let fingerprint = "0123456789abcdef"

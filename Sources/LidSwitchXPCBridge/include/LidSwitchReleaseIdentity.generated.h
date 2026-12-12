@@ -3,9 +3,9 @@
 
 /* Generated from release/identity.json by scripts/render-release-identity.mjs. */
 #define LS_RELEASE_APP_VERSION "0.4.1"
-#define LS_RELEASE_APP_BUILD 17u
-#define LS_RELEASE_HELPER_VERSION 17u
-#define LS_XPC_PROTOCOL_VERSION 11u
+#define LS_RELEASE_APP_BUILD 18u
+#define LS_RELEASE_HELPER_VERSION 18u
+#define LS_XPC_PROTOCOL_VERSION 12u
 #define LS_ENROLLMENT_POLICY_PROTOCOL_VERSION 1u
 #define LS_RELEASE_TAG "v0.4.1"
 #define LS_RELEASE_APP_BUNDLE_IDENTIFIER "com.johnsilva.LidSwitch"

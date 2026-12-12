@@ -538,7 +538,7 @@ struct PowerControllerSideEffects: @unchecked Sendable {
     ) -> SessionHeartbeatCoordinator?
     // Optional trailing seams preserve isolated AC-only fixture call sites.
     var writePowerPreferences: (@Sendable (PowerPreferences) throws -> Void)? = nil
-    var issueLeaseWithPolicy: (@Sendable (UUID, SessionPowerPolicy) throws -> PowerControllerLeaseIssueResolution)? = nil
+    var issueLeaseWithPolicy: (@Sendable (UUID, SessionPowerPolicy) async throws -> PowerControllerLeaseIssueResolution)? = nil
     var makeHeartbeatWithPolicy: PolicyHeartbeatFactory? = nil
     var inspectDetachedIdle: (@Sendable (UUID) -> HelperControlReply?)? = nil
 
@@ -613,7 +613,12 @@ struct PowerControllerSideEffects: @unchecked Sendable {
         issueLeaseWithPolicy: { sessionID, powerPolicy in
             guard !testRuntimeDetector() else { throw PowerControllerSideEffectError.productionMutationBlockedInTest }
             guard let client else { throw HelperControlError.unavailable }
-            return try Self.resolveLease(client: client, sessionID: sessionID, powerPolicy: powerPolicy)
+            let window = HelperBeginWindow()
+            return try await withTaskCancellationHandler {
+                try Self.resolveLease(client: client, sessionID: sessionID, powerPolicy: powerPolicy, window: window)
+            } onCancel: {
+                window.cancel()
+            }
         },
         makeHeartbeatWithPolicy: { sessionID, powerPolicy, onAcknowledged, onEnded, claimCleanup in
             Self.productionHeartbeat(client: client, powerPolicy: powerPolicy,
@@ -638,8 +643,9 @@ struct PowerControllerSideEffects: @unchecked Sendable {
     }
 
     private static func resolveLease(client: RawHelperControlClient, sessionID: UUID,
-                                     powerPolicy: SessionPowerPolicy) throws -> PowerControllerLeaseIssueResolution {
-        switch try client.resolveBegin(sessionID: sessionID, powerPolicy: powerPolicy) {
+                                     powerPolicy: SessionPowerPolicy,
+                                     window: HelperBeginWindow = HelperBeginWindow()) throws -> PowerControllerLeaseIssueResolution {
+        switch try client.resolveBegin(sessionID: sessionID, powerPolicy: powerPolicy, window: window) {
         case let .issued(reply): return .issued(activationLease(sessionID: sessionID, reply: reply))
         case let .reconnected(reply): return .reconnected(activationLease(sessionID: sessionID, reply: reply))
         case let .idle(reply): return .idle(reply)
@@ -1035,6 +1041,7 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
     private let lock = NSLock()
     private var state: State = .beginInFlight
     private var authenticatedTerminalProof: HelperControlReply?
+    private var pendingIdleEvidence: HelperControlReply?
 
     init(sessionID: UUID, generation: Int, originalACIdleSleepMinutes: Int?,
          powerPolicy: SessionPowerPolicy = .pluggedInOnly,
@@ -1052,10 +1059,36 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
         state = .authorityIssued
     }
 
-    func markProtocolTerminal() {
+    func markProtocolTerminal(reply: HelperControlReply? = nil) {
         lock.lock(); defer { lock.unlock() }
         guard case .beginInFlight = state else { return }
         state = .protocolTerminal
+        if let reply, reply.sessionID == sessionID, reply.state == .terminal {
+            pendingIdleEvidence = reply
+        }
+    }
+
+    /// An exact END can report either verified rollback or no active
+    /// generation. Keep both provisional until the independent native check.
+    func recordStartTermination(_ resolution: HelperGenerationTerminationResolution?) {
+        let reply: HelperControlReply
+        switch resolution {
+        case .alreadyIdle(let value):
+            guard value.state == .idle, value.reason == "no-active-session" else { return }
+            reply = value
+        case .alreadyTerminal(let value), .terminated(let value):
+            guard value.state == .terminal else { return }
+            reply = value
+        case .authorityMayRemain, .none: return
+        }
+        guard reply.sessionID == sessionID, reply.expiryMonotonic == 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard case .terminalEffectClaimed = state else { return }
+        pendingIdleEvidence = reply
+    }
+
+    var idleEvidence: HelperControlReply? {
+        lock.withLock { pendingIdleEvidence }
     }
 
     /// Retain only an authenticated exact-session response that proves the
@@ -1074,6 +1107,7 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
         }
         guard let reply,
               reply.sessionID == sessionID,
+              reply.expiryMonotonic == 0,
               reply.state == .idle || reply.state == .terminal,
               reply.power != .unknown,
               reply.sleepDisabled == false,
@@ -1993,9 +2027,18 @@ final class PowerController: ObservableObject {
                 cleanupOwner.markProtocolTerminal()
                 return
             }
-            let result = Result {
-                if let issue = effects.issueLeaseWithPolicy { return try issue(sessionID, powerPolicy) }
-                return try effects.issueLease(sessionID)
+            let result: Result<PowerControllerLeaseIssueResolution, Error>
+            do {
+                if let issue = effects.issueLeaseWithPolicy {
+                    result = .success(try await issue(sessionID, powerPolicy))
+                } else {
+                    result = .success(try effects.issueLease(sessionID))
+                }
+            } catch is HelperBeginWindow.WithdrawnBeforeSend {
+                cleanupOwner.markProtocolTerminal()
+                return
+            } catch {
+                result = .failure(error)
             }
             // Even after cancellation an exact no-authority reply matters:
             // never issue a speculative RESTORE for a generation that did not
@@ -2003,7 +2046,7 @@ final class PowerController: ObservableObject {
             switch result {
             case .success(.idle(let reply)), .success(.terminal(let reply)):
                 if reply.sessionID == sessionID && (reply.state == .idle || reply.state == .terminal) {
-                    cleanupOwner.markProtocolTerminal()
+                    cleanupOwner.markProtocolTerminal(reply: reply)
                 }
             default: break
             }
@@ -2980,10 +3023,17 @@ final class PowerController: ObservableObject {
                 await starting?.value
                 _ = await heartbeatCleanup?.value
                 if needsDirectCleanup, let cleanupOwner, cleanupOwner.claimTerminalEffect() {
-                    let intent: HelperGenerationTerminationIntent = reason == "user-end" ? .end : .restore
-                    cleanupOwner.recordAuthenticatedTerminalProof(
-                        sideEffects.terminateLease(cleanupOwner.sessionID, intent)
-                    )
+                    // A delayed BEGIN may never have reached the helper.
+                    // END addresses that UUID even on a pristine helper.
+                    // A detached RESTORE could name an unrelated older UUID.
+                    let resolvingStart = reason == "start-failed" || (starting != nil && reason == "pending-start-cancelled")
+                    let intent: HelperGenerationTerminationIntent = reason == "user-end" || resolvingStart ? .end : .restore
+                    let resolution = sideEffects.terminateLease(cleanupOwner.sessionID, intent)
+                    if resolvingStart {
+                        cleanupOwner.recordStartTermination(resolution)
+                    } else {
+                        cleanupOwner.recordAuthenticatedTerminalProof(resolution)
+                    }
                 }
             }
         }
@@ -3026,21 +3076,21 @@ final class PowerController: ObservableObject {
         return Self.isVerifiedSafeIdle(snapshot)
     }
 
-    /// Only a start known to have acquired no authority can use this path.
-    /// A parked helper may have an old idle record. Require its live reply
-    /// and a subsequent, independent native read to agree. Never refresh the
-    /// timestamp or treat this reply as proof for an issued generation.
+    /// A parked helper can have an old idle record. Require exact authenticated
+    /// evidence and an independent native read. A new challenge may be sent
+    /// only when the BEGIN exchange is already known to exclude authority.
     nonisolated private static func checkStartRollback(
         owner: RemoteAuthorityCleanupOwnership?,
         providers: SnapshotProviderBox,
         inspect: (@Sendable (UUID) -> HelperControlReply?)?,
         waiter: @Sendable () -> PowerSnapshot
     ) -> (snapshot: PowerSnapshot, confirmedIdle: Bool) {
-        guard let inspect, owner == nil || owner?.beginExcludedAuthority == true else {
+        let received = owner?.idleEvidence
+        guard received != nil || owner == nil || owner?.beginExcludedAuthority == true else {
             return (waiter(), false)
         }
         let challenge = owner?.sessionID ?? UUID()
-        guard let reply = inspect(challenge), reply.sessionID == challenge,
+        guard let reply = received ?? inspect?(challenge), reply.sessionID == challenge,
               reply.state == .idle || reply.state == .terminal, reply.expiryMonotonic == 0,
               reply.power != .unknown, !reply.sleepDisabled, let ac = reply.acSleepMinutes,
               (0...1_440).contains(ac)

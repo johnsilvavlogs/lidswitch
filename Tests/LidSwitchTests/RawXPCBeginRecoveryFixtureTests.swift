@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import LidSwitchXPCBridge
 import LidSwitchCore
@@ -5,6 +6,48 @@ import XCTest
 @testable import LidSwitch
 
 final class RawXPCBeginRecoveryFixtureTests: XCTestCase {
+    func testEveryBeginAttemptHasItsOwnRevocableLifetime() throws {
+        func pending(_ reader: Int32) -> Bool {
+            var watch = pollfd(fd: reader, events: Int16(POLLIN), revents: 0)
+            return poll(&watch, 1, 0) == 0 && watch.revents == 0
+        }
+        let window = HelperBeginWindow()
+        let queued = try window.withAttempt { reader in
+            XCTAssertTrue(pending(reader))
+            XCTAssertEqual(fcntl(reader, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC)
+            return Darwin.dup(reader)
+        }
+        XCTAssertGreaterThanOrEqual(queued, 0)
+        guard queued >= 0 else { return }
+        defer { _ = Darwin.close(queued) }
+        XCTAssertFalse(pending(queued))
+        try window.withAttempt { reader in
+            XCTAssertFalse(pending(queued), "A retry cannot reopen the abandoned request")
+            XCTAssertTrue(pending(reader))
+            window.cancel()
+            window.cancel()
+            XCTAssertFalse(pending(reader))
+        }
+        XCTAssertThrowsError(try window.withAttempt { _ in XCTFail("A withdrawn start cannot retry") }) {
+            XCTAssertTrue($0 is HelperBeginWindow.WithdrawnBeforeSend)
+        }
+    }
+
+    func testCancelledIndeterminateBeginYieldsToExactEndWithoutReconnect() async throws {
+        let request = Task.detached {
+            var calls = [UInt32]()
+            let resolution = try RawHelperControlClient.resolveBeginForTesting(sessionID: UUID()) { operation, _ in
+                calls.append(operation)
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw HelperControlError.indeterminateTransport(60)
+            }
+            return (resolution, calls)
+        }
+        let (resolution, calls) = try await request.value
+        XCTAssertEqual(calls, [UInt32(LS_OPERATION_BEGIN.rawValue)])
+        XCTAssertEqual(resolution, .authorityMayRemain("cancelled-begin-indeterminate"))
+    }
+
     func testCancellationDuringReconnectCannotRetryBeginAfterIdleProof() async throws {
         let sessionID = UUID()
         let idle = reply(reason: "reconnect-peer-mismatch", sessionID: sessionID,
