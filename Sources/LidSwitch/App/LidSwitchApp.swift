@@ -57,6 +57,7 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     private var recoveryRefresh: Task<Void, Never>?
     private var controlPanelWindow: NSWindowController?
     private let panelState = LidSwitchPanelState()
+    private var quickToggleInFlight = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let controller = Self.controller else { return }
@@ -90,17 +91,29 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
             }
         }
         guard let button = item.button else { return }
-        LidSwitchStatusButton.configure(button, target: self, action: #selector(openControlPanel))
-        LidSwitchStatusButton.update(button, status: controller.displayedStatus)
+        LidSwitchStatusButton.configure(button, target: self, action: #selector(statusButtonPressed(_:)))
+        LidSwitchStatusButton.update(button, status: controller.displayedStatus, deadline: controller.autoStopDate)
 
         // @Published emits before its value changes. Read the complete display
         // state on the next main-queue turn, just as a SwiftUI view update would.
         statusObservation = controller.objectWillChange
             .receive(on: DispatchQueue.main)
-            .compactMap { [weak controller] _ in controller?.displayedStatus }
-            .removeDuplicates()
-            .sink { [weak button] status in
-                if let button { LidSwitchStatusButton.update(button, status: status) }
+            .compactMap { [weak self, weak controller] _ -> (PowerControllerDisplayContract, Date?)? in
+                guard let controller else { return nil }
+                let status = controller.displayedStatus
+                if let self, self.quickToggleInFlight {
+                    if status.tone == .warning || controller.errorMessage != nil || controller.awaitingStartVerification {
+                        self.quickToggleInFlight = false
+                        self.openControlPanel()
+                    } else if !controller.isBusy && status.tone != .progress {
+                        self.quickToggleInFlight = false
+                    }
+                }
+                return (status, controller.autoStopDate)
+            }
+            .removeDuplicates(by: { $0 == $1 })
+            .sink { [weak button] status, deadline in
+                if let button { LidSwitchStatusButton.update(button, status: status, deadline: deadline) }
             }
     }
 
@@ -136,9 +149,30 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
         source.activate()
     }
 
-    // A menu-bar manager can press the button through Accessibility while its
-    // view is offscreen. Use a regular window that needs no mouse event or anchor.
-    @objc private func openControlPanel() {
+    @objc private func statusButtonPressed(_ sender: NSStatusBarButton) {
+        // Thaw and VoiceOver can press an offscreen button. A stale modifier
+        // or an unrelated mouse-up must never change sleep settings.
+        guard let event = NSApp.currentEvent, event.type == .leftMouseUp,
+              let window = sender.window, event.window === window,
+              sender.bounds.contains(sender.convert(event.locationInWindow, from: nil))
+        else { openControlPanel(); return }
+        let flags = event.modifierFlags.intersection([.option, .control, .command, .shift])
+        if flags == .option, let controller = Self.controller,
+           let target = LidSwitchPanelPresentation(controller: controller).quickToggleTarget {
+            quickToggleInFlight = true
+            controller.setKeepAwakeEnabled(target, requireCurrentSource: true)
+            return
+        }
+        if flags.isEmpty, let panel = controlPanelWindow?.window,
+           panel.isKeyWindow, panel.attachedSheet == nil {
+            panel.performClose(nil)
+            return
+        }
+        let anchor = window.convertToScreen(sender.convert(sender.bounds, to: nil))
+        openControlPanel(anchor: anchor)
+    }
+
+    private func openControlPanel(anchor: NSRect? = nil) {
         guard let controller = Self.controller,
               let confirmationPresenter = Self.confirmationPresenter else {
             return
@@ -150,9 +184,9 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
                     controller: controller,
                     confirmationPresenter: confirmationPresenter,
                     panelState: panelState
-                ).frame(width: 320)
+                ).frame(width: 368)
             )
-            let window = NSWindow(contentViewController: hostingController)
+            let window = ControlPanelWindow(contentViewController: hostingController)
             window.title = "LidSwitch"
             window.identifier = NSUserInterfaceItemIdentifier("LidSwitchControlPanel")
             window.styleMask = [.titled, .closable]
@@ -163,6 +197,14 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
             controlPanelWindow = NSWindowController(window: window)
         }
         guard let window = controlPanelWindow?.window else { return }
+        if !window.isVisible, let anchor,
+           let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.midX, y: anchor.midY)) }) {
+            window.setFrameTopLeftPoint(LidSwitchStatusButton.origin(
+                anchor: anchor, panel: window.frame.size, visible: screen.visibleFrame
+            ))
+        } else if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(window.frame) }) {
+            window.center()
+        }
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
@@ -208,9 +250,21 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     }
 }
 
+private final class ControlPanelWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) {
+        if attachedSheet == nil { performClose(sender) }
+    }
+}
+
 @MainActor
 enum LidSwitchStatusButton {
     static let identifier = "com.johnsilva.LidSwitch.status"
+
+    static func origin(anchor: NSRect, panel: NSSize, visible: NSRect) -> NSPoint {
+        let inset = visible.insetBy(dx: 8, dy: 8)
+        let x = max(inset.minX, min(anchor.midX - panel.width / 2, inset.maxX - panel.width))
+        return NSPoint(x: x.rounded(), y: inset.maxY)
+    }
 
     static func needsLaunchPanel(presented: Bool, hasButton: Bool, hasExtrasBar: Bool) -> Bool {
         !presented && (!hasButton || !hasExtrasBar)
@@ -225,8 +279,17 @@ enum LidSwitchStatusButton {
         button.action = action
     }
 
-    static func update(_ button: NSButton, status: PowerControllerDisplayContract) {
+    static func update(_ button: NSButton, status: PowerControllerDisplayContract, deadline: Date? = nil) {
         button.image = NSImage(systemSymbolName: status.menuBarSymbol, accessibilityDescription: nil)
-        button.setAccessibilityValue(status.accessibilityState)
+        let timer = deadline.map { "Turns off at \($0.formatted(date: .omitted, time: .shortened))" }
+        var lines = ["LidSwitch · \(status.title)"]
+        if let timer { lines.append(timer) }
+        if status.tone == .active || status.menuBarSymbol == "pause.circle" {
+            lines.append("Option-click to turn off")
+        } else if status.menuBarSymbol == "moon.zzz" {
+            lines.append("Option-click to turn on when ready")
+        }
+        button.toolTip = lines.joined(separator: "\n")
+        button.setAccessibilityValue(status.accessibilityState + (timer.map { " " + $0 } ?? ""))
     }
 }

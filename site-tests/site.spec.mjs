@@ -30,7 +30,8 @@ test('manual install friction is explicit before download', async ({ page }) => 
   await expect(page.getByRole('heading', { name: 'A manual install with the approval steps up front.' })).toBeVisible();
   const install = page.locator('#install');
   await expect(install.getByText('Install Helper', { exact: true })).toBeVisible();
-  await expect(install.getByText('Power sources', { exact: true })).toBeVisible();
+  await expect(install.getByText('Both', { exact: true })).toBeVisible();
+  await expect(install).toContainText('Option-click the menu bar icon');
   await expect(install.getByRole('heading', { name: 'Turn on Keep Mac awake' })).toBeVisible();
   await expect(install.getByText(/Wait for Awake before closing the lid/i)).toBeVisible();
 });
@@ -83,13 +84,19 @@ test('product preview has useful accessible context without bitmap scaling', asy
   await expect(productPreview).toBeVisible();
   await expect(productPreview).toHaveClass(/app-panel-preview/);
   await expect(productPreview).toHaveAccessibleName(/Keep Mac awake switched on and Awake while plugged in/);
-  await expect(productPreview).toHaveAccessibleName(/Power sources is expanded with Plugged in on and On battery off/);
+  await expect(productPreview).toHaveAccessibleName(/Both power sources are selected. Quick timers are available/);
   await expect(productPreview.getByText('Awake', { exact: true })).toBeVisible();
-  await expect(productPreview.getByText('Plugged in only', { exact: true })).toBeVisible();
+  await expect(productPreview.getByText('You can close the lid.', { exact: true })).toBeVisible();
   await expect(productPreview.getByText('On battery', { exact: true })).toBeVisible();
   await expect(productPreview.locator('.panel-setting-main .panel-toggle-on')).toHaveCount(1);
-  await expect(productPreview.locator('.panel-source .panel-toggle-on')).toHaveCount(1);
-  await expect(productPreview.locator('.panel-source .panel-toggle:not(.panel-toggle-on)')).toHaveCount(1);
+  await expect(productPreview.locator('.panel-sources > span')).toHaveText(['Plugged in', 'On battery', 'Both']);
+  await expect(productPreview.locator('.panel-selected')).toHaveText('Both');
+  await expect(productPreview.locator('.panel-timer > span')).toHaveText(['Turn off in', '15 min', '1 hr', '2 hr', '•••']);
+  const scene = await productPreview.locator('.panel-status').evaluate(el => getComputedStyle(el).backgroundImage);
+  expect(scene).toContain('lid-day.svg');
+  const scenery = await page.request.get('/assets/lid-day.svg');
+  expect(scenery.ok()).toBeTruthy();
+  expect(scenery.headers()['content-type']).toMatch(/image\/svg\+xml/);
 });
 
 test('the website and download page disclose the qualified macOS build', async ({ page }) => {
@@ -220,7 +227,7 @@ test('download page hands off to GitHub Releases', async ({ page }) => {
   await expect(page.getByText(/download intent/i)).toBeVisible();
   await expect(page.getByRole('status')).toHaveText('GitHub Releases opens in three seconds.');
   await expect(page.locator('.download-card')).toContainText('does not claim that the DMG is installed');
-  await expect(page.locator('.download-card')).toContainText('Plugged in, On battery, or both under Power sources and turn on Keep Mac awake');
+  await expect(page.locator('.download-card')).toContainText('Plugged in, On battery, or Both below the switch and turn on Keep Mac awake');
   await expect(page.locator('.download-card')).toContainText('Wait for Awake before closing the lid.');
   await expect(page.locator('meta[http-equiv="refresh"]')).toHaveAttribute(
     'content',

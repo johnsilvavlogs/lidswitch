@@ -62,7 +62,7 @@ try: sys.argv=[p]+sys.argv[3:]; exec(code,{"__name__":"__main__","__file__":p,"_
 except BaseException:
  if isinstance(sys.exc_info()[1],SystemExit) and sys.exc_info()[1].code==74: raise
  raise SystemExit(74)
-' script/test_safe_envelope.py 282c88564eff95f1f714b4fccae811f7ace0fa910bb7cec3f79af6e4dba6b3c5
+' script/test_safe_envelope.py 472231615cda8ba0a09305d621a79b9c0d20a156f1115f8a9684ada4c9ea09d1
 ```
 
 Do not substitute bare `python3`, `/usr/bin/env python`, an Anaconda/interpreter
@@ -153,7 +153,7 @@ byte-identical static/private metadata. Transitional reasons such as
 requires exact safe-idle state. Session replacement, terminalization, helper or
 plist drift, private-ledger mutation, and indeterminate reads fail the wrapper.
 
-The test build keeps its debug configuration and assertions but disables debug-symbol output with `-debug-info-format none`, so dSYM generation cannot exceed the supervisor's unchanged 16 MiB per-file limit.
+The test build retains debug assertions and uses `-debug-info-format none` to avoid a large dSYM. The XCTest target also omits local symbol names from the linked test bundle with `-Xlinker -x`. This keeps the combined app, helper and tests within the supervisor's 16 MiB per-file limit. Test backtraces can have fewer symbol names. The release executables use their own linker settings.
 
 SwiftPM and XCTest run under `sandbox-exec` with a clean environment, an isolated
 `0700` HOME/TMP/cache/execution tree directly under literal `/private/tmp`, and a

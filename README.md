@@ -2,7 +2,12 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-Version `0.4.2` build `24` fixes a false warning in the local session history. A normal start could look like a helper outage while the first status update was being saved. The app also avoids rewriting a full history when a routine update would leave every entry unchanged.
+Version `0.5.0` build `25` puts the switch, power choices and timers in one panel.
+
+- **Check before closing the lid.** Wait for **Awake**. **Paused** tells you when the session will resume. **Off** leaves sleep to macOS.
+- **Choose when it runs.** Select **Plugged in**, **On battery** or **Both** in one click. LidSwitch saves the choice.
+- **Set a timer.** After setup, choose **15 min**, **1 hr** or **2 hr** to start a timed session on a selected source. The **•••** menu has durations from 1 minute to 4 hours. While a session is on, choose a duration to set its end time. The timer continues while paused. **Change** resets it from now. The × cancels the timer and leaves the switch on.
+- **Switch quickly.** Option-click the menu bar icon to start or stop. If a direct switch is unavailable, the panel opens. In the panel, click anywhere on the **Keep Mac awake** row or press Command-K. Escape closes the panel.
 
 You can turn the switch off or quit while the helper is still answering. A delayed request cannot start protection once it expires or the helper sees that you cancelled it. If the reply gets lost, LidSwitch checks with the helper and verifies your Mac’s sleep settings. If you see **Waiting for helper**, LidSwitch checks again automatically. If you chose **Quit**, the app closes once it verifies that sleep is restored. Choose **Stay Open** to cancel the quit while the checks continue. If the helper restarts while writing a status update, it checks the saved session and your Mac’s power settings before reconnecting or restoring sleep.
 
@@ -13,7 +18,7 @@ Click the LidSwitch icon in the menu bar or in Thaw to open the controls. If mac
 ## Safety model
 
 - Protection is off after install, app launch, login, or reboot. LidSwitch remembers your source choices. Battery operation starts disabled until you select it.
-- First setup installs helper version `24` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
+- First setup installs helper version `25` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.

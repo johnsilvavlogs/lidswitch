@@ -10,7 +10,6 @@ final class NativeUXStateFixtureTests: XCTestCase {
     func testRetainedPanelOnlyForwardsVisibleChangesAndReopensWithOneObservation() {
         let controller = PowerController(bootstrap: false, sideEffects: .recordingFixture { _ in })
         let panel = LidSwitchPanelState()
-        panel.powerSourcesExpanded = true
         let events = UXLockedBox(0)
         let subscription = panel.objectWillChange.sink { events.mutate { $0 += 1 } }
         defer { subscription.cancel() }
@@ -24,7 +23,9 @@ final class NativeUXStateFixtureTests: XCTestCase {
         panel.appear(controller: controller)
         controller.objectWillChange.send()
         XCTAssertEqual(events.read { $0 }, 4)
-        XCTAssertTrue(panel.powerSourcesExpanded)
+        panel.disappear()
+        controller.objectWillChange.send()
+        XCTAssertEqual(events.read { $0 }, 4)
     }
 
     func testInitialDelayedRefreshUsesOneNoncriticalLabelAndSpinnerContract() {
@@ -1967,6 +1968,28 @@ final class NativeUXStateFixtureTests: XCTestCase {
         XCTAssertFalse(events.read { $0.contains("unexpected-remote-terminal") })
     }
 
+    func testRecentWallTimeDoesNotReviveAPreviousBootOrIncompleteProjection() throws {
+        let session = UUID()
+        let currentBootID = try XCTUnwrap(BootIdentity.current())
+        let now = Date()
+        let raw = "state=active\nreason=verified\nsession=\(session)\nupdated=\(now.timeIntervalSince1970)\n"
+        let priorBoot = try XCTUnwrap(HelperStatusRecord.parse(
+            raw + "boot_id=\(UUID().uuidString)\nupdated_monotonic=1\n"
+        ))
+        let snapshot = makeSnapshot(sleepDisabled: true, ownedSessionID: session, status: priorBoot, checkedAt: now)
+        XCTAssertFalse(priorBoot.isFresh(at: now))
+        XCTAssertFalse(snapshot.sessionActive)
+        XCTAssertNotEqual(PowerControllerDisplayContract.make(
+            snapshot: snapshot, operationPhase: .idle, isChecking: false
+        ).tone, .active)
+        XCTAssertNil(HelperStatusRecord.parse(raw + "boot_id=\(currentBootID)\n"))
+        XCTAssertNil(HelperStatusRecord.parse(raw + "updated_monotonic=broken\n"))
+        for value in ["-1", "nan", "inf", "bad"] {
+            XCTAssertNil(HelperStatusRecord.parse(raw + "boot_id=\(currentBootID)\nupdated_monotonic=\(value)\n"))
+        }
+        XCTAssertTrue(try XCTUnwrap(HelperStatusRecord.parse(raw)).isFresh(at: now))
+    }
+
     func testGenerationBoundRollbackProofRejectsNilStaleUnrelatedWrongStateAndChangedPower() {
         let sessionID = UUID()
         let otherSessionID = UUID()
@@ -1976,6 +1999,9 @@ final class NativeUXStateFixtureTests: XCTestCase {
             return
         }
         let currentMonotonic = MonotonicClock.seconds()
+        // A Mac can run the suite during the first hour of this boot. A
+        // valid same-boot receipt can only date back as far as boot itself.
+        let earlierThisBoot = max(0, currentMonotonic - 3_600)
         let exactTerminal = HelperStatusRecord(
             state: "terminal",
             reason: "fixture",
@@ -2007,7 +2033,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
                 state: "terminal", reason: "peer-restore", sessionID: sessionID,
                 updatedAt: now.addingTimeInterval(-3_600),
                 bootID: currentBootID,
-                updatedMonotonic: currentMonotonic - 3_600
+                updatedMonotonic: earlierThisBoot
             ), checkedAt: now)
         ), "an exact durable peer-restore must survive a long battery interval")
         XCTAssertFalse(PowerController.cleanupProofForTesting(
@@ -2025,7 +2051,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
                 state: "terminal", reason: "peer-restore", sessionID: sessionID,
                 updatedAt: now.addingTimeInterval(-3_600),
                 bootID: UUID().uuidString.lowercased(),
-                updatedMonotonic: currentMonotonic - 3_600
+                updatedMonotonic: earlierThisBoot
             ), checkedAt: now)
         ), "a stale peer-restore from another boot cannot clear cleanup")
         XCTAssertFalse(PowerController.cleanupProofForTesting(

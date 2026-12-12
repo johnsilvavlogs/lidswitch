@@ -1,16 +1,24 @@
 # Architecture
 
-LidSwitch `0.4.2` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.5.0` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
 - `LidSwitchXPCBridge`: the strict C/libxpc request and peer-identity boundary.
 - `LidSwitchHelper`: compiled root helper using IOKit power notifications and bounded timers.
 
+## Panel and timed sessions
+
+The status artwork follows the verified display contract. Only a current, active session gets the daylight scene. New helper records must have a complete timestamp and matching boot identifier to count as fresh. The wall clock fallback applies only to older records with neither boot field.
+
+A direct Option-click can turn a verified session off, cancel a paused request, or start on an eligible source. A new timed session or shortcut checks the source again during startup. If power changed to an excluded source, the request ends without arming a later start. Setup and recovery stay in the visible panel. Accessibility presses and app reopen events always show the controls. The panel releases its subscription on close.
+
+A timer uses a single cancellable sleep on a continuous clock. It belongs to the current request, including time paused, across source changes. Changing the timer replaces its deadline. Canceling removes the deadline while keeping the request on. Expiry takes priority over a late edit. A background task closes the pending start or stops the current heartbeat. Both the start and renewal paths check the deadline independently, even if the main thread or timer wake is delayed. Ordinary cleanup verifies restoration. The helper still enforces its own short lease and owner checks independently. Timers never authorize setup, revive a failed start or survive quitting the app.
+
 ## Session flow
 
-1. The user prepares helper version `24` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
-2. The master switch starts a session for the selected **Plugged in** or **On battery** sources. The selection persists across launches. Activation requires a new request.
+1. The user prepares helper version `25` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only the source policy survives a relaunch.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
 5. The helper verifies the enrolled caller, process identity, session UUID, power source and settings. It saves both selected timer baselines, including zero, before applying an override.
@@ -156,6 +164,6 @@ The app groups routine renewals into five-minute summaries. At the entry limit, 
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.2`, `CFBundleVersion=24`, and helper version `24` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.5.0`, `CFBundleVersion=25`, and helper version `25` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.

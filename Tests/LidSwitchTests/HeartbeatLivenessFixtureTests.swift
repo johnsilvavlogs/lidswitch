@@ -52,6 +52,50 @@ private func heartbeatRawReply(
 }
 
 final class HeartbeatLivenessFixtureTests: XCTestCase {
+    func testTimerStopsAtTheRenewalBoundaryWithNoMainQueueDelivery() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-user-deadline").url
+        let session = UUID()
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let base = ContinuousClock().now
+        let elapsed = HeartbeatLivenessBox<Duration>(.zero)
+        let limit = SessionAutoStop(clock: .init(
+            now: { base.advanced(by: elapsed.read { $0 }) },
+            sleepUntil: { _ in XCTFail("No alarm delivery in this scenario") }
+        ))
+        let events = HeartbeatLivenessBox([String]())
+        let coordinator = SessionHeartbeatCoordinator(
+            observationInterval: 3_600, monotonicNow: { clock.read { $0 } },
+            observe: { _ in .init(power: .ac, authority: .verified, helperStatus: nil) },
+            renew: { _, _, commit in
+                events.mutate { $0.append("prepare") }
+                elapsed.mutate { $0 = .seconds(60) }
+                if commit() { events.mutate { $0.append("wire") } }
+                throw HelperControlError.unavailable
+            },
+            revoke: { XCTFail("A timer uses one exact END") },
+            endRemote: { id, reason in
+                XCTAssertEqual(id, session)
+                events.mutate { $0.append(reason) }
+            },
+            diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onAcknowledged: { _ in },
+            onEnded: { _, _ in events.mutate { $0.append("ended") } }
+        )
+        coordinator.start(sessionID: session, initialLeaseExpiresMonotonic: 30,
+                          initiallyAcknowledged: true, timeLimit: limit)
+        XCTAssertTrue(limit.replace(with: .init(deadline: base.advanced(by: .seconds(60)))))
+        clock.mutate { $0 = 8 }
+        coordinator.evaluateForTesting()
+        coordinator.evaluateForTesting()
+        XCTAssertFalse(limit.replace(with: nil))
+        XCTAssertTrue(coordinator.stop(reason: "user-end"))
+        XCTAssertEqual(events.read { $0 }, ["prepare", "user-end", "ended"])
+        let window = HelperBeginWindow(timeLimit: limit)
+        XCTAssertThrowsError(try window.withAttempt { _ in XCTFail("Late BEGIN must not reach the wire") }) {
+            XCTAssertTrue($0 is HelperBeginWindow.WithdrawnBeforeSend)
+        }
+    }
+
     func testFreshRestartHintRebindsOnceWithoutChangingRenewalCadence() throws {
         let root = try TestSandbox.makeDirectory(label: "heartbeat-rebind").url
         let session = UUID(), client = heartbeatRawClient()

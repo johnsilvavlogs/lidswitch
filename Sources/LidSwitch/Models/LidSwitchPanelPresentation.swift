@@ -16,6 +16,9 @@ struct LidSwitchPanelPresentation: Equatable {
     let masterEnabled: Bool
     let masterHint: String
     let sourceChoicesEnabled: Bool
+    /// Option-click is a convenience for a normal start or stop. Any case
+    /// requiring an explanation, approval or repair opens the controls.
+    let quickToggleTarget: Bool?
     let guidance: String?
     let inlineAction: Action?
 
@@ -68,6 +71,22 @@ struct LidSwitchPanelPresentation: Equatable {
             && !snapshot.hasCriticalSafetyIssue && primary != .restoreSleep
             && !controller.restoreRequiresHelperRepair
             && controller.displayedStatus.tone != .warning
+
+        if masterEnabled && phase == .idle && snapshot.helperReady
+            && !snapshot.hasCriticalSafetyIssue && controller.errorMessage == nil
+            && controller.displayedStatus.tone != .warning {
+            if isOn && (snapshot.sessionActive || (controller.keepAwakeRequested
+                    && snapshot.canStartSessionOnKnownSource && !snapshot.preferences.allows(snapshot.source))) {
+                quickToggleTarget = false
+            } else if !isOn && snapshot.canStartSessionOnKnownSource
+                        && controller.powerPreferences.allows(snapshot.source) {
+                quickToggleTarget = true
+            } else {
+                quickToggleTarget = nil
+            }
+        } else {
+            quickToggleTarget = nil
+        }
 
         let settled = phase == .idle || phase == .recoveryRequired
         let canRetryRead = !snapshot.sleepDisabledVerified || !snapshot.source.isKnown

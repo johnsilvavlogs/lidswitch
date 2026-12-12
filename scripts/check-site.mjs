@@ -40,7 +40,10 @@ const required = [
   'Trust through control',
   'Install Helper',
   'Keep Mac awake',
-  'Power sources',
+  'Both power sources are selected',
+  'Turn off in',
+  'Option-click the menu bar icon',
+  'You can close the lid.',
   'On battery',
   'Wait for <strong>Awake</strong> before closing the lid',
   'An unselected source pauses protection and restores normal sleep',
@@ -173,7 +176,7 @@ const downloadCopy = normalizeWhitespace(downloadPage.replace(/<[^>]+>/g, ' ')).
 for (const phrase of [
   `macOS build ${releaseIdentity.qualifiedSystemBuild}.`,
   'Other builds keep protection off.',
-  'Plugged in, On battery, or both under Power sources and turn on Keep Mac awake',
+  'Plugged in, On battery, or Both below the switch and turn on Keep Mac awake',
   'Wait for Awake before closing the lid.',
 ]) {
   if (!downloadCopy.includes(phrase)) {
