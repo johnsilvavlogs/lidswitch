@@ -7,6 +7,17 @@ import LidSwitchCore
 /// still reached only through this held root-state directory capability.
 /// There is no pathname reopen after the capability is constructed.
 enum HelperStatusStore {
+    static let maximumBytes = 4_096
+
+    /// Startup inventory and the publication writer must agree on exactly
+    /// which interrupted status file can be retired, even before its first byte.
+    static func validTemporaryMetadata(_ metadata: stat, owner: uid_t, group: gid_t) -> Bool {
+        (metadata.st_mode & S_IFMT) == S_IFREG
+            && metadata.st_uid == owner && metadata.st_gid == group
+            && metadata.st_nlink == 1 && metadata.st_mode & 0o7777 == 0o644
+            && metadata.st_size >= 0 && metadata.st_size <= off_t(maximumBytes)
+    }
+
     enum WriteStage: CaseIterable, Equatable { case open, write, fsync, fullSync, rename, reopen, close }
     /// Fault seam for the only fixed crash-transaction leaf. It is threaded
     /// through the production writer so fixtures exercise the held lock and
@@ -187,7 +198,7 @@ fileprivate final class StatusDirectoryCapability {
     /// One closed, descriptor-relative recovery name. A random prefix would
     /// turn a crash into an unclassifiable authority-root leaf.
     private let temporaryLeaf = "helper-status.projection-temp"
-    private static let maximumBytes = 4_096
+    private static let maximumBytes = HelperStatusStore.maximumBytes
 
     init?(path: String) {
         guard let (parent, leaf) = Self.checkedParentAndLeaf(path), leaf == "helper-status" else { return nil }
@@ -548,10 +559,7 @@ fileprivate final class StatusDirectoryCapability {
     /// empty before its first write. This accepts no alternate name, type,
     /// owner, group, mode, hardlink, or oversized inode.
     private func validTemporary(_ metadata: stat) -> Bool {
-        (metadata.st_mode & S_IFMT) == S_IFREG
-            && metadata.st_uid == owner && metadata.st_gid == group
-            && metadata.st_nlink == 1 && metadata.st_mode & 0o7777 == 0o644
-            && metadata.st_size >= 0 && metadata.st_size <= off_t(Self.maximumBytes)
+        HelperStatusStore.validTemporaryMetadata(metadata, owner: owner, group: group)
     }
 
     private static func checkedParentAndLeaf(_ path: String) -> (String, String)? {

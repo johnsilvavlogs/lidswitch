@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import LidSwitchCore
 import LidSwitchXPCBridge
 import XCTest
 @testable import LidSwitch
@@ -50,6 +52,271 @@ private func heartbeatRawReply(
 }
 
 final class HeartbeatLivenessFixtureTests: XCTestCase {
+    func testFreshRestartHintRebindsOnceWithoutChangingRenewalCadence() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-rebind").url
+        let session = UUID(), client = heartbeatRawClient()
+        let base = MonotonicClock.seconds()
+        let boot = try XCTUnwrap(BootIdentity.current())
+        let hint = HelperStatusRecord(state: "active", reason: "reconnect-pending", sessionID: session,
+                                      updatedAt: Date(), bootID: boot, updatedMonotonic: base)
+        let clock = HeartbeatLivenessBox(base)
+        let observed = HeartbeatLivenessBox<HelperStatusRecord?>(nil)
+        let wire = HeartbeatLivenessBox([UInt32]())
+        XCTAssertThrowsError(try client.reconnectAfterRestartForTesting(sessionID: session) { _, _ in
+            XCTFail("Unowned sessions cannot create a binding")
+            throw HelperControlError.unavailable
+        })
+        _ = try client.resolveBeginWithTransportStateForTesting(sessionID: session) { operation, id in
+            XCTAssertEqual(operation, UInt32(LS_OPERATION_BEGIN.rawValue))
+            return .accepted(heartbeatRawReply(reason: "verified", sessionID: id, expiry: base + 30))
+        }
+        let coordinator = SessionHeartbeatCoordinator(
+            observationInterval: 3_600, monotonicNow: { clock.read { $0 } },
+            observe: { _ in .init(power: .ac, authority: .verified, helperStatus: observed.read { $0 }) },
+            renew: { id, mode, commit in
+                guard commit() else { throw HelperControlError.unavailable }
+                XCTAssertEqual(id, session)
+                if mode == .rebindAfterRestart {
+                    let advance = try client.reconnectAfterRestartForTesting(sessionID: id) { operation, boundID in
+                        XCTAssertEqual(boundID, session)
+                        wire.mutate { $0.append(operation) }
+                        return .accepted(heartbeatRawReply(reason: "reconnected", sessionID: boundID, expiry: base + 30))
+                    }
+                    XCTAssertEqual(advance, .reconnected(originalExpiryMonotonic: base + 30))
+                    return .reconnected(originalExpiryMonotonic: base + 30)
+                }
+                XCTAssertEqual(mode, .recoverTransportOnce)
+                _ = try client.renewForTesting(sessionID: id) { operation, boundID in
+                    XCTAssertEqual(boundID, session)
+                    wire.mutate { $0.append(operation) }
+                    return .accepted(heartbeatRawReply(reason: "verified", sessionID: boundID, expiry: base + 38))
+                }
+                return .renewed(expiryMonotonic: base + 38)
+            }, revoke: {}, diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onAcknowledged: { _ in }, onEnded: { _, _ in XCTFail("Rebind must not end the session") }
+        )
+        coordinator.start(sessionID: session, initialLeaseExpiresMonotonic: base + 30, initiallyAcknowledged: true)
+        defer { coordinator.stop(reason: "finished") }
+        for invalid in [
+            HelperStatusRecord(state: "active", reason: hint.reason, sessionID: UUID(), updatedAt: Date(),
+                               bootID: boot, updatedMonotonic: base),
+            HelperStatusRecord(state: "active", reason: hint.reason, sessionID: session, updatedAt: Date(),
+                               bootID: "prior-boot", updatedMonotonic: base),
+            HelperStatusRecord(state: "active", reason: hint.reason, sessionID: session, updatedAt: Date(),
+                               bootID: boot, updatedMonotonic: base - 20)
+        ] {
+            observed.mutate { $0 = invalid }
+            coordinator.evaluateForTesting()
+        }
+        XCTAssertTrue(wire.read { $0.isEmpty })
+        observed.mutate { $0 = hint }
+        for t in [0.1, 0.2, 7.9] {
+            clock.mutate { $0 = base + t }
+            coordinator.evaluateForTesting()
+            XCTAssertEqual(wire.read { $0 }, [UInt32(LS_OPERATION_RECONNECT.rawValue)])
+        }
+        clock.mutate { $0 = base + 8 }
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(wire.read { $0 }, [UInt32(LS_OPERATION_RECONNECT.rawValue), UInt32(LS_OPERATION_RENEW.rawValue)])
+    }
+
+    func testEarlyRebindCannotExtendHardDeadlineOrCommitAfterHintIsReplaced() throws {
+        for replaced in [false, true] {
+            let root = try TestSandbox.makeDirectory(label: "heartbeat-hint-boundary").url
+            let session = UUID(), base = MonotonicClock.seconds()
+            let hint = HelperStatusRecord(state: "active", reason: "reconnect-pending", sessionID: session,
+                                          updatedAt: Date(), bootID: try XCTUnwrap(BootIdentity.current()),
+                                          updatedMonotonic: base)
+            let clock = HeartbeatLivenessBox(base)
+            let current = HeartbeatLivenessBox<HelperStatusRecord?>(hint)
+            let ended = HeartbeatLivenessBox([String]())
+            let attempts = HeartbeatLivenessBox(0)
+            let coordinator = SessionHeartbeatCoordinator(
+                observationInterval: 3_600, monotonicNow: { clock.read { $0 } },
+                observe: { _ in .init(power: .ac, authority: .verified, helperStatus: current.read { $0 }) },
+                renew: { _, mode, commit in
+                    attempts.mutate { $0 += 1 }
+                    XCTAssertEqual(mode, .rebindAfterRestart)
+                    if replaced { current.mutate { $0 = nil } }
+                    XCTAssertEqual(commit(), !replaced)
+                    if replaced { throw HelperControlError.unavailable }
+                    return .reconnected(originalExpiryMonotonic: base + 30)
+                }, revoke: { XCTFail("Expiry must not issue a late restore") },
+                diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+                onAcknowledged: { _ in }, onEnded: { _, reason in ended.mutate { $0.append(reason) } }
+            )
+            coordinator.start(sessionID: session, initialLeaseExpiresMonotonic: base + 4, initiallyAcknowledged: true)
+            for t in [0.1, 1.5, 4.0] {
+                clock.mutate { $0 = base + t }
+                coordinator.evaluateForTesting()
+            }
+            XCTAssertEqual(attempts.read { $0 }, 1)
+            XCTAssertEqual(ended.read { $0 }, ["lease-expired-before-renewal"])
+        }
+    }
+
+    func testEventDrivenHeartbeatObservesPowerHintsAndAtomicTerminalReplacementBeforeTimer() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-events").url
+        let statusFile = root.appendingPathComponent("helper-status")
+        let sessionID = UUID()
+        let fixtureNow = Date(timeIntervalSince1970: 10_000)
+        try writeProjection("active", reason: "verified", sessionID: sessionID, at: fixtureNow, to: statusFile)
+
+        let observed = DispatchSemaphore(value: 0)
+        let terminal = DispatchSemaphore(value: 0)
+        let source = HeartbeatLivenessBox<SessionHeartbeatObservation.Power>(.ac)
+        let restores = HeartbeatLivenessBox(0)
+        let reasons = HeartbeatLivenessBox([String]())
+        let coordinator = SessionHeartbeatCoordinator(
+            observationInterval: 3_600,
+            eventDrivenStatusPath: statusFile.path,
+            eventDrivenStatusOwner: getuid(),
+            now: { fixtureNow },
+            monotonicNow: { 0 },
+            observe: { _ in
+                let power = source.read { $0 }
+                let status = PowerInspector.helperStatus(path: statusFile.path, expectedOwnerUID: getuid())
+                observed.signal()
+                return SessionHeartbeatObservation(
+                    power: power, authority: power == .unknown ? .indeterminate : .verified, helperStatus: status
+                )
+            },
+            renew: { _, _, _ in XCTFail("No renewal is due"); return .renewed(expiryMonotonic: 40) },
+            revoke: { restores.mutate { $0 += 1 } },
+            diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onAcknowledged: { _ in },
+            onEnded: { _, reason in
+                reasons.mutate { $0.append(reason) }
+                terminal.signal()
+            }
+        )
+        coordinator.start(sessionID: sessionID, initialLeaseExpiresMonotonic: 30,
+                          initiallyAcknowledged: true, eventDrivenObservation: true)
+        XCTAssertEqual(observed.wait(timeout: .now() + 2), .success, "start queues an immediate probe")
+        XCTAssertEqual(observed.wait(timeout: .now() + 2), .success, "watch registration closes its initial sampling gap")
+        XCTAssertEqual(coordinator.observationDeadlineForTesting, 8)
+
+        source.mutate { $0 = .unknown }
+        coordinator.requestObservation()
+        XCTAssertEqual(observed.wait(timeout: .now() + 2), .success)
+        XCTAssertNil(coordinator.observationDeadlineForTesting, "indeterminate power restores polling")
+        source.mutate { $0 = .ac }
+        coordinator.requestObservation()
+        XCTAssertEqual(observed.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(coordinator.observationDeadlineForTesting, 8)
+
+        try writeProjection("terminal", reason: "ac-disconnect", sessionID: sessionID, at: fixtureNow, to: statusFile)
+        XCTAssertEqual(terminal.wait(timeout: .now() + 2), .success, "atomic replacement wakes the existing vnode watcher")
+        XCTAssertTrue(coordinator.stop(reason: "user-end"))
+        coordinator.requestObservation()
+        XCTAssertNil(coordinator.observationDeadlineForTesting)
+        XCTAssertEqual(restores.read { $0 }, 1)
+        XCTAssertEqual(reasons.read { $0 }, ["helper-terminal-ac-disconnect"])
+    }
+
+    func testEventDrivenHeartbeatRetriesByPollingAndReportsProjectionLossOnce() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-event-fallback").url
+        let statusFile = root.appendingPathComponent("helper-status")
+        let sessionID = UUID()
+        let fixtureNow = Date(timeIntervalSince1970: 10_000)
+        let clock = HeartbeatLivenessBox<TimeInterval>(0)
+        let observed = DispatchSemaphore(value: 0)
+        let renewed = HeartbeatLivenessBox(0)
+        let lostProjections = HeartbeatLivenessBox([UUID]())
+        try writeProjection("active", reason: "verified", sessionID: sessionID, at: fixtureNow, to: statusFile)
+        let coordinator = SessionHeartbeatCoordinator(
+            eventDrivenStatusPath: statusFile.path,
+            eventDrivenStatusOwner: getuid(),
+            now: { fixtureNow.addingTimeInterval(clock.read { $0 }) },
+            monotonicNow: { clock.read { $0 } },
+            observe: { _ in
+                let status = PowerInspector.helperStatus(path: statusFile.path, expectedOwnerUID: getuid())
+                observed.signal()
+                return SessionHeartbeatObservation(power: .ac, authority: .verified, helperStatus: status)
+            },
+            renew: { _, _, commit in
+                XCTAssertTrue(commit())
+                renewed.mutate { $0 += 1 }
+                if renewed.read({ $0 }) == 1 { return .indeterminateNoAdvance(reason: "native-state-indeterminate") }
+                return .renewed(expiryMonotonic: 39)
+            },
+            revoke: {},
+            diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history.json")),
+            onProjectionUnavailable: { id in lostProjections.mutate { $0.append(id) } },
+            onAcknowledged: { _ in },
+            onEnded: { _, _ in XCTFail("Projection loss cannot end helper authority") }
+        )
+        coordinator.start(sessionID: sessionID, initialLeaseExpiresMonotonic: 30,
+                          initiallyAcknowledged: true, eventDrivenObservation: true)
+        for _ in 0..<2 { XCTAssertEqual(observed.wait(timeout: .now() + 2), .success) }
+        XCTAssertEqual(coordinator.observationDeadlineForTesting, 8)
+
+        clock.mutate { $0 = 8 }
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(renewed.read { $0 }, 1)
+        XCTAssertNil(coordinator.observationDeadlineForTesting, "no-advance retries return to polling even with a fresh projection")
+
+        clock.mutate { $0 = 9 }
+        coordinator.evaluateForTesting()
+        XCTAssertEqual(renewed.read { $0 }, 2)
+        XCTAssertEqual(coordinator.observationDeadlineForTesting, 12, "projection freshness expires before the next renewal")
+
+        clock.mutate { $0 = 13 }
+        coordinator.evaluateForTesting()
+        coordinator.evaluateForTesting()
+        XCTAssertNil(coordinator.observationDeadlineForTesting)
+        XCTAssertEqual(lostProjections.read { $0 }, [sessionID])
+        XCTAssertEqual(renewed.read { $0 }, 2)
+        XCTAssertTrue(coordinator.stop(reason: "user-end"))
+    }
+
+    func testEventDrivenWatchRequiresSafeLeafAndExpectedOwner() throws {
+        let root = try TestSandbox.makeDirectory(label: "heartbeat-event-unsafe-leaf").url
+        let validFile = root.appendingPathComponent("verified-status")
+        let writableFile = root.appendingPathComponent("writable-status")
+        let symlink = root.appendingPathComponent("linked-status")
+        let fixtureNow = Date(timeIntervalSince1970: 10_000)
+        let sessionID = UUID()
+        for file in [validFile, writableFile] {
+            try writeProjection("active", reason: "verified", sessionID: sessionID, at: fixtureNow, to: file)
+        }
+        XCTAssertEqual(chmod(writableFile.path, 0o666), 0)
+        XCTAssertEqual(Darwin.symlink(validFile.path, symlink.path), 0)
+        let wrongOwner: uid_t = getuid() == 0 ? 501 : 0
+        for (file, owner) in [(validFile, wrongOwner), (writableFile, getuid()), (symlink, getuid())] {
+            let observed = DispatchSemaphore(value: 0)
+            let coordinator = SessionHeartbeatCoordinator(
+                observationInterval: 3_600,
+                eventDrivenStatusPath: file.path,
+                eventDrivenStatusOwner: owner,
+                now: { fixtureNow },
+                monotonicNow: { 0 },
+                observe: { _ in
+                    observed.signal()
+                    return SessionHeartbeatObservation(
+                        power: .ac, authority: .verified,
+                        helperStatus: .init(state: "active", reason: "verified", sessionID: sessionID, updatedAt: fixtureNow)
+                    )
+                },
+                renew: { _, _, _ in .renewed(expiryMonotonic: 38) },
+                revoke: {},
+                diagnostics: SessionDiagnosticStore(file: root.appendingPathComponent("history-\(UUID().uuidString).json")),
+                onAcknowledged: { _ in },
+                onEnded: { _, _ in }
+            )
+            coordinator.start(sessionID: sessionID, initialLeaseExpiresMonotonic: 30,
+                              initiallyAcknowledged: true, eventDrivenObservation: true)
+            XCTAssertEqual(observed.wait(timeout: .now() + 2), .success)
+            XCTAssertNil(coordinator.observationDeadlineForTesting, file.lastPathComponent)
+            XCTAssertTrue(coordinator.stop(reason: "user-end"))
+        }
+    }
+
+    private func writeProjection(_ state: String, reason: String, sessionID: UUID, at time: Date, to file: URL) throws {
+        let projection = "state=\(state)\nreason=\(reason)\nsession=\(sessionID)\nupdated=\(time.timeIntervalSince1970)\n"
+        try Data(projection.utf8).write(to: file, options: .atomic)
+    }
+
     func testClosedNoAdvanceReasonMapperNeverClassifiesNativeIndeterminacyAsRenewed() {
         let sessionID = UUID()
         func reply(reason: String) -> HelperControlReply {
@@ -286,6 +553,9 @@ final class HeartbeatLivenessFixtureTests: XCTestCase {
                 }
                 let advance: HelperLeaseAdvance
                 switch mode {
+                case .rebindAfterRestart:
+                    XCTFail("No restart hint was observed")
+                    throw HelperControlError.unavailable
                 case .recoverTransportOnce:
                     advance = try client.renewForTesting(sessionID: requestedSessionID, exchange: exchange)
                 case .directOnly:

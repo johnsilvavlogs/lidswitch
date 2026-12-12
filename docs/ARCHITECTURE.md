@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.4.0` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.4.1` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -9,15 +9,15 @@ LidSwitch `0.4.0` is a SwiftPM menu bar app with four targets:
 
 ## Session flow
 
-1. The user prepares helper version `16` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `17` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. The master switch starts a session for the selected **Plugged in** or **On battery** sources. The selection persists across launches. Activation requires a new request.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
 5. The helper verifies the enrolled caller, process identity, session UUID, power source and settings. It saves both selected timer baselines, including zero, before applying an override.
-6. The app observes current power, the helper acknowledgement and the lease on a serial heartbeat queue. An interrupted transport may reconnect to that same generation, with its original expiry. Reconnecting cannot extend a lease.
-7. The app renews every eight seconds with monotonic deadlines. A fresh check gates each write. Stop invalidates pending renewals before beginning cleanup.
-8. The helper parks its one-second timer outside a session. The app refreshes on launch, panel open, wake, source notifications and explicit Refresh. Its periodic presentation timer runs only with the panel open. During recovery a directory notification can request a fresh inspection. The event itself carries no authority.
-9. The root-owned private `0600` `terminal-generations` ledger retains the latest 64 terminal session UUIDs. A replay of a listed session cannot reactivate the helper.
+6. The app saves preferences and negotiates BEGIN off the main thread. Cancellation invalidates the request and waits for the pending exchange before claiming its single cleanup operation. A cancelled start that acquired no authority can confirm idle through an authenticated SNAPSHOT and an independent native read, even when the old status is stale. The serial heartbeat queue owns power observations and renewal. A fresh, same-boot restart notice for the exact session can prompt a single authenticated reconnect before the next renewal. The client checks the notice again at send time. Early reconnect leaves the original expiry and renewal schedule intact. Reconnecting cannot extend a lease.
+7. The app renews every eight seconds with monotonic deadlines. A stable session observes the current status file and native power notifications. It arms the next timer for the earliest renewal, status freshness limit or hard expiry. Loss of the watch or uncertain evidence restores one-second checks. A fresh check gates each write. Stop invalidates pending renewals before beginning cleanup.
+8. The helper parks its one-second timer outside a session. The app refreshes on launch, panel open, wake, source notifications and explicit Refresh. A closed panel stops observing view updates. Active background refreshes read power directly and leave expired installation inventory pending. Panel open and authorization still run ordinary inspection. Its periodic presentation timer runs only with the panel open. During recovery a directory notification can request a fresh inspection. The event itself carries no authority.
+9. The root-owned private `0600` `terminal-generations` ledger retains the latest 64 terminal session UUIDs. A replay of a listed session cannot reactivate the helper. After verifying metadata and reading the entire file again, the helper reuses only the decoded values of byte-identical applied and ledger records. On startup, unpublished status temporaries can be retired under the exclusive root lock after validating the committed sequence, complete directory inventory, session evidence and native power. Startup then repeats normal recovery checks.
 10. Uninstall keeps `recovery-reservations` as a verified empty private ledger so its pair with `terminal-generations` remains structurally complete for reinstall. Builds that previously deleted that inode are repaired only by an explicit install one-shot, only with no runtime or mutable authority present, and only when a canonical terminal `safe-idle` uninstall receipt exactly reconstructs the retained proof and terminal lineage. That receipt is a migration anchor, never session or power-mutation authority.
 11. Ordinary Restore and Quit use authenticated XPC. Installation, repair and removal use one staged, verified helper to
     provision the fixed root lock, run one typed recovery intent, require exact
@@ -146,6 +146,6 @@ claim is made.
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.0`, `CFBundleVersion=16`, and helper version `16` under `Contents/Library/LaunchServices`; the installed helper is exposed through the authenticated raw-XPC Mach service, never a lease `WatchPaths` trigger.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.4.1`, `CFBundleVersion=17`, and helper version `17` under `Contents/Library/LaunchServices`; the installed helper is exposed through the authenticated raw-XPC Mach service, never a lease `WatchPaths` trigger.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.

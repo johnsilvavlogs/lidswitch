@@ -349,10 +349,12 @@ private final class SnapshotProviderBox: @unchecked Sendable {
     ) -> Void
     let invalidateInventory: @Sendable () -> Void
     let detachedSnapshot: @Sendable () -> PowerSnapshot
+    let activePresentationSnapshot: (@Sendable (UUID) -> PowerSnapshot?)?
 
     init(
         cached: @escaping @Sendable (UUID?) -> PowerSnapshot,
         forceFresh: @escaping @Sendable (UUID?) -> PowerSnapshot,
+        activePresentation: (@Sendable (UUID) -> PowerSnapshot?)? = nil,
         invalidateInventory: @escaping @Sendable () -> Void = {}
     ) {
         loader = { ownedSessionID, force, fastCompletion, inventoryCompletion in
@@ -364,6 +366,7 @@ private final class SnapshotProviderBox: @unchecked Sendable {
             }
         }
         detachedSnapshot = { cached(nil) }
+        activePresentationSnapshot = activePresentation
         self.invalidateInventory = invalidateInventory
     }
 
@@ -383,10 +386,12 @@ private final class SnapshotProviderBox: @unchecked Sendable {
             }
         }
         detachedSnapshot = { resultProvider(nil, false).snapshot }
+        activePresentationSnapshot = nil
         self.invalidateInventory = invalidateInventory
     }
 
     init() {
+        activePresentationSnapshot = { PowerInspector.activePresentationSnapshot($0) }
         loader = { ownedSessionID, force, fastCompletion, inventoryCompletion in
             if force {
                 // Force-fresh callers must never observe a prior valid
@@ -417,9 +422,20 @@ private final class SnapshotProviderBox: @unchecked Sendable {
     func load(
         ownedSessionID: UUID?,
         forceFresh: Bool,
+        projectionOnly: Bool,
         fastCompletion: @escaping FastCompletion,
         inventoryCompletion: @escaping InventoryCompletion
     ) {
+        if projectionOnly, !forceFresh, let id = ownedSessionID, let activePresentationSnapshot {
+            Task.detached(priority: .userInitiated) { [loader] in
+                if let next = activePresentationSnapshot(id) {
+                    inventoryCompletion(next, nil)
+                } else {
+                    loader(id, false, fastCompletion, inventoryCompletion)
+                }
+            }
+            return
+        }
         loader(ownedSessionID, forceFresh, fastCompletion, inventoryCompletion)
     }
 
@@ -463,6 +479,11 @@ final class ActiveSessionProjectionRefreshGate: @unchecked Sendable {
     init(sessionID: UUID, powerPolicy: SessionPowerPolicy) {
         self.sessionID = sessionID
         self.powerPolicy = powerPolicy
+    }
+
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        lastProjection = nil
     }
 
     func shouldRefresh(_ observation: SessionHeartbeatObservation, at date: Date) -> Bool {
@@ -519,6 +540,7 @@ struct PowerControllerSideEffects: @unchecked Sendable {
     var writePowerPreferences: (@Sendable (PowerPreferences) throws -> Void)? = nil
     var issueLeaseWithPolicy: (@Sendable (UUID, SessionPowerPolicy) throws -> PowerControllerLeaseIssueResolution)? = nil
     var makeHeartbeatWithPolicy: PolicyHeartbeatFactory? = nil
+    var inspectDetachedIdle: (@Sendable (UUID) -> HelperControlReply?)? = nil
 
     // Production composition must inject the authenticated raw-XPC client.
     // The nil default exists only so fixture tests can prove the mutation guard;
@@ -597,6 +619,10 @@ struct PowerControllerSideEffects: @unchecked Sendable {
             Self.productionHeartbeat(client: client, powerPolicy: powerPolicy,
                                      testRuntimeDetector: testRuntimeDetector, sessionID: sessionID,
                                      onAcknowledged: onAcknowledged, onEnded: onEnded, claimCleanup: claimCleanup)
+        },
+        inspectDetachedIdle: { challenge in
+            guard !testRuntimeDetector(), let client else { return nil }
+            return try? client.inspectDetachedIdle(challenge: challenge)
         }
         )
     }
@@ -633,8 +659,9 @@ struct PowerControllerSideEffects: @unchecked Sendable {
         let projectionRefresh = ActiveSessionProjectionRefreshGate(sessionID: sessionID, powerPolicy: powerPolicy)
         return SessionHeartbeatCoordinator(
             powerPolicy: powerPolicy,
+            eventDrivenStatusPath: AppPaths.rootHelperStatusPath,
             observe: { sessionID in
-                // One-second heartbeat ticks intentionally avoid XPC
+                // Ordinary heartbeat observations intentionally avoid XPC
                 // SNAPSHOT. Known power and durable terminal status are the
                 // observation surface; BEGIN and eight-second RENEW are
                 // the authenticated authority exchanges.
@@ -657,6 +684,8 @@ struct PowerControllerSideEffects: @unchecked Sendable {
                         guard commitGuard() else { throw HelperControlError.rejected("stale-renewal") }
                         let advance: HelperLeaseAdvance
                         switch mode {
+                        case .rebindAfterRestart:
+                            advance = try client.reconnectAfterRestart(sessionID: sessionID)
                         case .recoverTransportOnce:
                             advance = try client.renew(sessionID: sessionID)
                         case .directOnly:
@@ -691,6 +720,10 @@ struct PowerControllerSideEffects: @unchecked Sendable {
                     terminate: { client.terminateGeneration(sessionID: endedSessionID, intent: intent) }
                 )
                 HeartbeatTerminalProofHandoff.record(sessionID: endedSessionID, resolution: resolution)
+            },
+            onProjectionUnavailable: { id in
+                projectionRefresh.invalidate()
+                onAcknowledged(id)
             },
             onAcknowledged: onAcknowledged,
             onEnded: onEnded
@@ -1082,7 +1115,7 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
         return true
     }
 
-    private func selectedBaselinesMatch(ac: Int?, battery: Int?) -> Bool {
+    func selectedBaselinesMatch(ac: Int?, battery: Int?) -> Bool {
         (!powerPolicy.pluggedIn || (originalACIdleSleepMinutes.map { $0 >= 0 } == true && ac == originalACIdleSleepMinutes))
             && (!powerPolicy.onBattery || (originalBatteryIdleSleepMinutes.map { $0 >= 0 } == true && battery == originalBatteryIdleSleepMinutes))
     }
@@ -1095,6 +1128,14 @@ private final class RemoteAuthorityCleanupOwnership: @unchecked Sendable {
     var hasIssuedAuthority: Bool {
         lock.lock(); defer { lock.unlock() }
         if case .authorityIssued = state { return true }
+        return false
+    }
+
+    /// BEGIN did not run or the exact reply ruled out authority. Cancellation
+    /// still needs an independent idle observation before it can succeed.
+    var beginExcludedAuthority: Bool {
+        lock.lock(); defer { lock.unlock() }
+        if case .protocolTerminal = state { return true }
         return false
     }
 
@@ -1220,6 +1261,7 @@ final class PowerController: ObservableObject {
     private var heartbeat: SessionHeartbeatCoordinator?
     private var activeSessionID: UUID?
     private var cleanupOwnership: RemoteAuthorityCleanupOwnership?
+    private var pendingStartWork: Task<Void, Never>?
     private var terminalCleanup: Task<Void, Never>?
     private var sessionWasAcknowledged = false
     private var sessionWasPresentedActive = false
@@ -1260,6 +1302,7 @@ final class PowerController: ObservableObject {
         bootstrap: Bool = true,
         snapshotProvider: (@Sendable (UUID?) -> PowerSnapshot)? = nil,
         forceFreshSnapshotProvider: (@Sendable (UUID?) -> PowerSnapshot)? = nil,
+        activePresentationProvider: (@Sendable (UUID) -> PowerSnapshot?)? = nil,
         inventoryResultProvider: (@Sendable (
             UUID?,
             Bool
@@ -1300,6 +1343,7 @@ final class PowerController: ObservableObject {
             snapshotProviders = SnapshotProviderBox(
                 cached: snapshotProvider,
                 forceFresh: forceFreshSnapshotProvider ?? snapshotProvider,
+                activePresentation: activePresentationProvider,
                 invalidateInventory: inventoryInvalidator ?? {}
             )
         } else {
@@ -1324,7 +1368,10 @@ final class PowerController: ObservableObject {
             refreshTimer = nil
             return
         }
-        if !refreshInFlight { refresh() }
+        // A hidden heartbeat observation has no progress indicator and may
+        // carry pending inventory. Opening the panel supersedes it, while
+        // ordinary in-flight inspections can still serve the visible panel.
+        if !refreshInFlight || !isChecking { refresh() }
         guard refreshTimer == nil else { return }
         refreshTimer = Timer.scheduledTimer(
             withTimeInterval: Self.refreshInterval,
@@ -1506,7 +1553,8 @@ final class PowerController: ObservableObject {
     private func launchRefresh(
         generation: Int,
         forceFresh: Bool,
-        purpose: RefreshPurpose?
+        purpose: RefreshPurpose?,
+        projectionOnly: Bool = false
     ) {
         refreshAttempt &+= 1
         let attempt = refreshAttempt
@@ -1519,6 +1567,7 @@ final class PowerController: ObservableObject {
         snapshotProviders.load(
             ownedSessionID: ownedSessionID,
             forceFresh: forceFresh,
+            projectionOnly: projectionOnly,
             fastCompletion: { next in
                 Task { @MainActor in
                     self.publishFastRefresh(
@@ -1628,7 +1677,7 @@ final class PowerController: ObservableObject {
         }
         let previousStatus = snapshot.statusTitle
         snapshot = terminalSnapshot
-        isChecking = false
+        if isChecking { isChecking = false }
         reconcileRollbackVerificationFailure(after: terminalSnapshot)
         reconcileAcknowledgedSessionPresentation()
         let purpose = activeRefreshPurpose
@@ -1895,26 +1944,9 @@ final class PowerController: ObservableObject {
         let sessionID = UUID()
         sessionEpoch &+= 1
         let generation = sessionEpoch
-        activeSessionID = sessionID
         sessionWasAcknowledged = false
         sessionWasPresentedActive = false
 
-        do {
-            try sideEffects.writeDesiredStateDisabled()
-        } catch {
-            let detail = errorMessage(for: error, fallback: "Nothing was enabled.")
-            beginFailedStartResolution(
-                sessionID: sessionID,
-                cleanupOwner: nil,
-                detail: detail
-            )
-            return
-        }
-
-        // Install the exact generation owner immediately before crossing the
-        // only authority-creating boundary. A thrown/indeterminate exchange is
-        // not safe-idle proof; it leaves this owner eligible for one terminal
-        // claim and then enters detached verification below.
         let cleanupOwner = RemoteAuthorityCleanupOwnership(
             sessionID: sessionID,
             generation: generation,
@@ -1922,26 +1954,85 @@ final class PowerController: ObservableObject {
             powerPolicy: powerPolicy,
             originalBatteryIdleSleepMinutes: freshSnapshot.batteryIdleSleepMinutes
         )
-        cleanupOwnership = cleanupOwner
 
-        let resolution: PowerControllerLeaseIssueResolution
-        do {
-            if let issue = sideEffects.issueLeaseWithPolicy {
-                resolution = try issue(sessionID, powerPolicy)
-            } else {
-                resolution = try sideEffects.issueLease(sessionID)
+        // Both the durable write and authenticated BEGIN can block. Keep the
+        // controls responsive and let cancellation join this work before
+        // restoring or verifying idle. A queued write cannot outlive its owner.
+        let effects = sideEffects
+        pendingStartWork = Task.detached(priority: .userInitiated) { [self] in
+            guard !Task.isCancelled else { return }
+            do {
+                try effects.writeDesiredStateDisabled()
+            } catch {
+                await MainActor.run {
+                    guard canContinueStart(requestID, generation: generation) else { return }
+                    pendingStartWork = nil
+                    activeSessionID = sessionID
+                    beginFailedStartResolution(
+                        sessionID: sessionID, cleanupOwner: nil,
+                        detail: errorMessage(for: error, fallback: "Nothing was enabled.")
+                    )
+                }
+                return
             }
-        } catch {
-            beginFailedStartResolution(
-                sessionID: sessionID,
-                cleanupOwner: cleanupOwner,
-                detail: errorMessage(for: error, fallback: "The helper did not resolve the Start request.")
-            )
-            return
-        }
 
-        switch resolution {
-        case let .issued(lease), let .reconnected(lease):
+            // Register ownership on the main actor immediately before BEGIN.
+            // A cancellation during the preference write never reaches XPC.
+            let authorized = await MainActor.run {
+                guard canContinueStart(requestID, generation: generation) else { return false }
+                guard keepAwakeRequested else {
+                    cancelPendingStart()
+                    return false
+                }
+                activeSessionID = sessionID
+                cleanupOwnership = cleanupOwner
+                return true
+            }
+            guard authorized else { return }
+            guard !Task.isCancelled else {
+                cleanupOwner.markProtocolTerminal()
+                return
+            }
+            let result = Result {
+                if let issue = effects.issueLeaseWithPolicy { return try issue(sessionID, powerPolicy) }
+                return try effects.issueLease(sessionID)
+            }
+            // Even after cancellation an exact no-authority reply matters:
+            // never issue a speculative RESTORE for a generation that did not
+            // start. Ambiguous delivery retains the single cleanup claim.
+            switch result {
+            case .success(.idle(let reply)), .success(.terminal(let reply)):
+                if reply.sessionID == sessionID && (reply.state == .idle || reply.state == .terminal) {
+                    cleanupOwner.markProtocolTerminal()
+                }
+            default: break
+            }
+            await completeStart(requestID: requestID, cleanupOwner: cleanupOwner, result: result)
+        }
+    }
+
+    private func canContinueStart(_ requestID: UUID, generation: Int) -> Bool {
+        !terminationInvalidated && startRequestID == requestID && isStarting && sessionEpoch == generation
+    }
+
+    private func completeStart(
+        requestID: UUID,
+        cleanupOwner: RemoteAuthorityCleanupOwnership,
+        result: Result<PowerControllerLeaseIssueResolution, Error>
+    ) {
+        let sessionID = cleanupOwner.sessionID
+        guard canContinueStart(requestID, generation: cleanupOwner.generation),
+              activeSessionID == sessionID, cleanupOwnership === cleanupOwner else { return }
+        pendingStartWork = nil
+        guard keepAwakeRequested else { cancelPendingStart(); return }
+        switch result {
+        case .success(.issued(let lease)), .success(.reconnected(let lease)):
+            guard lease.sessionID == sessionID, lease.expiresMonotonic.isFinite,
+                  lease.expiresMonotonic > MonotonicClock.seconds() else {
+                beginFailedStartResolution(sessionID: sessionID, cleanupOwner: cleanupOwner,
+                    detail: "The helper did not return a current lease for this session.")
+                return
+            }
             cleanupOwner.markAuthorityIssued()
             beginActivity()
             scheduleHeartbeat(
@@ -1949,27 +2040,30 @@ final class PowerController: ObservableObject {
                 initialLeaseExpiresMonotonic: lease.expiresMonotonic,
                 cleanupOwner: cleanupOwner
             )
-        case let .idle(reply):
-            cleanupOwner.markProtocolTerminal()
+        case .success(.idle(let reply)), .success(.terminal(let reply)):
+            guard cleanupOwner.beginExcludedAuthority else {
+                beginFailedStartResolution(sessionID: sessionID, cleanupOwner: cleanupOwner,
+                    detail: "The helper could not verify the requested session.")
+                return
+            }
             resolveNoAuthorityBegin(
                 sessionID: sessionID,
                 cleanupOwner: cleanupOwner,
                 reply: reply,
-                detail: "The helper proved the requested generation remained idle (\(reply.reason))."
+                detail: reply.state == .idle
+                    ? "The helper proved the requested generation remained idle (\(reply.reason))."
+                    : "The helper proved the requested generation terminal (\(reply.reason))."
             )
-        case let .terminal(reply):
-            cleanupOwner.markProtocolTerminal()
-            resolveNoAuthorityBegin(
-                sessionID: sessionID,
-                cleanupOwner: cleanupOwner,
-                reply: reply,
-                detail: "The helper proved the requested generation terminal (\(reply.reason))."
-            )
-        case let .authorityMayRemain(reason):
+        case .success(.authorityMayRemain(let reason)):
             beginFailedStartResolution(
                 sessionID: sessionID,
                 cleanupOwner: cleanupOwner,
                 detail: "The helper could not prove that the requested generation was idle (\(reason))."
+            )
+        case .failure(let error):
+            beginFailedStartResolution(
+                sessionID: sessionID, cleanupOwner: cleanupOwner,
+                detail: errorMessage(for: error, fallback: "The helper did not resolve the Start request.")
             )
         }
 
@@ -2053,17 +2147,21 @@ final class PowerController: ObservableObject {
         snapshotProviders.invalidateInventory()
         let safeRollbackWaiter = safeRollbackWaiter
         let terminalCleanup = terminalCleanup
+        let providers = snapshotProviders
+        let inspect = sideEffects.inspectDetachedIdle
 
         Task.detached {
             await terminalCleanup?.value
-            let next = safeRollbackWaiter()
+            let (next, confirmedIdle) = Self.checkStartRollback(
+                owner: expectedOwner, providers: providers, inspect: inspect, waiter: safeRollbackWaiter
+            )
             await MainActor.run {
                 guard self.sessionEpoch == operationEpoch,
                       self.operationPhase == .cancelRestoring,
                       self.activeSessionID == nil
                 else { return }
                 self.snapshot = next
-                let restored = self.provesCompleteRollback(next, for: expectedOwner)
+                let restored = confirmedIdle || self.provesCompleteRollback(next, for: expectedOwner)
                 guard restored else {
                     self.alert = .operationFailure(message: "Session did not start, and LidSwitch could not prove safe idle at the end of its bounded check. \(detail) Use Restore Sleep or Refresh before trying again.")
                     self.announce(self.errorMessage ?? "Session failed. Restore required before continuing.")
@@ -2119,9 +2217,13 @@ final class PowerController: ObservableObject {
         let operationEpoch = sessionEpoch
         let safeRollbackWaiter = safeRollbackWaiter
         let terminalCleanup = terminalCleanup
+        let providers = snapshotProviders
+        let inspect = sideEffects.inspectDetachedIdle
         Task.detached {
             await terminalCleanup?.value
-            let next = safeRollbackWaiter()
+            let (next, confirmedIdle) = Self.checkStartRollback(
+                owner: expectedOwner, providers: providers, inspect: inspect, waiter: safeRollbackWaiter
+            )
             await MainActor.run {
                 guard self.sessionEpoch == operationEpoch,
                       self.operationPhase == .cancelRestoring,
@@ -2136,7 +2238,7 @@ final class PowerController: ObservableObject {
                     self.resolveRestorationTerminationReply(false, expectedID: terminationReplyID)
                     return
                 }
-                let restored = self.provesCompleteRollback(next, for: expectedOwner)
+                let restored = confirmedIdle || self.provesCompleteRollback(next, for: expectedOwner)
                 if restored {
                     self.releaseCleanupOwnership(expectedOwner, afterSafeSnapshot: next)
                     self.alert = nil
@@ -2574,6 +2676,7 @@ final class PowerController: ObservableObject {
     }
 
     var activeSessionIDForTesting: UUID? { activeSessionID }
+    var startWorkPendingForTesting: Bool { pendingStartWork != nil }
     var sessionEpochForTesting: Int { sessionEpoch }
     var cleanupOwnerSessionIDForTesting: UUID? { cleanupOwnership?.sessionID }
     var cleanupOwnerGenerationForTesting: Int? { cleanupOwnership?.generation }
@@ -2691,7 +2794,8 @@ final class PowerController: ObservableObject {
         coordinator.start(
             sessionID: sessionID,
             initialLeaseExpiresMonotonic: initialLeaseExpiresMonotonic,
-            initiallyAcknowledged: true
+            initiallyAcknowledged: true,
+            eventDrivenObservation: powerSourceRunLoopSource != nil
         )
     }
 
@@ -2718,7 +2822,19 @@ final class PowerController: ObservableObject {
             startRequestID = nil
         }
         reconcileAcknowledgedSessionPresentation()
-        refresh()
+        // Only a healthy, already presented generation can skip an inventory
+        // request. A real refresh, panel open or authority change supersedes
+        // the observation through the usual attempt, generation and epoch.
+        if !firstAcknowledgement, sessionWasPresentedActive,
+           authenticatedOwnedSessionID == sessionID,
+           refreshTimer == nil, !refreshInFlight, !isChecking, !isBusy,
+           operationPhase == .idle, snapshot.sessionActive, !snapshot.hasCriticalSafetyIssue,
+           snapshotProviders.activePresentationSnapshot != nil {
+            refreshGeneration &+= 1
+            launchRefresh(generation: refreshGeneration, forceFresh: false, purpose: nil, projectionOnly: true)
+        } else {
+            refresh()
+        }
     }
 
     private func reconcileAcknowledgedSessionPresentation() {
@@ -2727,7 +2843,7 @@ final class PowerController: ObservableObject {
         else { return }
         if snapshot.ownedSessionID == authenticatedOwnedSessionID,
            snapshot.sessionActive, !snapshot.hasCriticalSafetyIssue {
-            operationPhase = .idle
+            if operationPhase != .idle { operationPhase = .idle }
             if !sessionWasPresentedActive {
                 sessionWasPresentedActive = true
                 announce(snapshot.source.isAC ? "Keep Mac awake on while plugged in." : "Keep Mac awake on battery.")
@@ -2748,8 +2864,16 @@ final class PowerController: ObservableObject {
             activeSessionID: activeSessionID,
             currentEpoch: sessionEpoch
         ) else { return }
-        let preserveIntent = keepAwakeRequested
-            && (reason == "power-disconnected" || reason == "power-source-excluded")
+        // Either process can see the same excluded source first. Only these
+        // complete reasons represent a pause. Faults and expiry stay off.
+        let sourceChanged: Bool
+        switch reason {
+        case "power-disconnected", "power-source-excluded",
+             "helper-terminal-ac-disconnect", "helper-terminal-power-source-excluded":
+            sourceChanged = true
+        default: sourceChanged = false
+        }
+        let preserveIntent = keepAwakeRequested && sourceChanged
             && !terminationInvalidated && pendingTerminationReply == nil
         if !preserveIntent { keepAwakeRequested = false }
         // Invalidate every detached inspection and restoration waiter before
@@ -2833,10 +2957,11 @@ final class PowerController: ObservableObject {
     ) {
         sessionEpoch &+= 1
         let cleanupOwner = cleanupOwnership
+        let starting = pendingStartWork
+        pendingStartWork = nil
+        starting?.cancel()
         let heartbeatOwnedCleanup = heartbeat != nil
-        let directCleanupOwned = revokeLease
-            && !heartbeatOwnedCleanup
-            && cleanupOwner?.claimTerminalEffect() == true
+        let needsDirectCleanup = revokeLease && !heartbeatOwnedCleanup && cleanupOwner != nil
         // The coordinator uses the same owner claim inside its serial terminal
         // latch. Direct and heartbeat paths therefore compete for one exact
         // generation token rather than separately deciding to END/RESTORE.
@@ -2847,13 +2972,14 @@ final class PowerController: ObservableObject {
         sessionWasPresentedActive = false
         operationPhase = operationPhaseAfterEnd
         startRequestID = nil
-        if heartbeatCleanup != nil || directCleanupOwned {
+        if starting != nil || heartbeatCleanup != nil || needsDirectCleanup {
             let previousCleanup = terminalCleanup
             let sideEffects = sideEffects
             terminalCleanup = Task.detached {
                 await previousCleanup?.value
+                await starting?.value
                 _ = await heartbeatCleanup?.value
-                if directCleanupOwned, let cleanupOwner {
+                if needsDirectCleanup, let cleanupOwner, cleanupOwner.claimTerminalEffect() {
                     let intent: HelperGenerationTerminationIntent = reason == "user-end" ? .end : .restore
                     cleanupOwner.recordAuthenticatedTerminalProof(
                         sideEffects.terminateLease(cleanupOwner.sessionID, intent)
@@ -2877,9 +3003,7 @@ final class PowerController: ObservableObject {
             return
         }
         guard cleanupOwnership === expectedOwner else { return }
-        guard expectedOwner.provesFullRollback(snapshot)
-                || expectedOwner.hasAuthenticatedTerminalProof
-        else { return }
+        guard provesCompleteRollback(snapshot, for: expectedOwner) else { return }
         expectedOwner.markSafeIdleProven()
         cleanupOwnership = nil
     }
@@ -2889,10 +3013,51 @@ final class PowerController: ObservableObject {
         for expectedOwner: RemoteAuthorityCleanupOwnership?
     ) -> Bool {
         if let expectedOwner {
+            if expectedOwner.beginExcludedAuthority {
+                return expectedOwner.hasAuthenticatedTerminalProof || (
+                    Self.isVerifiedSafeIdle(snapshot) && expectedOwner.selectedBaselinesMatch(
+                        ac: snapshot.acIdleSleepMinutes, battery: snapshot.batteryIdleSleepMinutes
+                    )
+                )
+            }
             return expectedOwner.provesFullRollback(snapshot)
                 || expectedOwner.hasAuthenticatedTerminalProof
         }
         return Self.isVerifiedSafeIdle(snapshot)
+    }
+
+    /// Only a start known to have acquired no authority can use this path.
+    /// A parked helper may have an old idle record. Require its live reply
+    /// and a subsequent, independent native read to agree. Never refresh the
+    /// timestamp or treat this reply as proof for an issued generation.
+    nonisolated private static func checkStartRollback(
+        owner: RemoteAuthorityCleanupOwnership?,
+        providers: SnapshotProviderBox,
+        inspect: (@Sendable (UUID) -> HelperControlReply?)?,
+        waiter: @Sendable () -> PowerSnapshot
+    ) -> (snapshot: PowerSnapshot, confirmedIdle: Bool) {
+        guard let inspect, owner == nil || owner?.beginExcludedAuthority == true else {
+            return (waiter(), false)
+        }
+        let challenge = owner?.sessionID ?? UUID()
+        guard let reply = inspect(challenge), reply.sessionID == challenge,
+              reply.state == .idle || reply.state == .terminal, reply.expiryMonotonic == 0,
+              reply.power != .unknown, !reply.sleepDisabled, let ac = reply.acSleepMinutes,
+              (0...1_440).contains(ac)
+        else { return (waiter(), false) }
+        let next = providers.detachedSnapshot()
+        guard next.ownedSessionID == nil, next.source.isKnown,
+              next.source.isAC == (reply.power == .ac),
+              next.sleepDisabledVerified, !next.sleepDisabled, next.acIdleSleepMinutes == ac,
+              next.batteryIdleSleepMinutes == reply.batterySleepMinutes,
+              next.helperStatus?.state == "inactive" || next.helperStatus?.state == "terminal",
+              !next.helperRecoveryRequired
+        else { return (waiter(), false) }
+        if let owner {
+            owner.recordAuthenticatedTerminalProof(.alreadyIdle(reply))
+            guard owner.hasAuthenticatedTerminalProof else { return (waiter(), false) }
+        }
+        return (next, true)
     }
 
     nonisolated private static func rollbackSnapshot(
@@ -2946,13 +3111,18 @@ final class PowerController: ObservableObject {
         }
     }
 
+    func powerEnvironmentChanged() {
+        heartbeat?.requestObservation()
+        refresh()
+    }
+
     private func installPowerSourceObserver() {
         let context = Unmanaged.passUnretained(self).toOpaque()
         guard let unmanagedSource = IOPSNotificationCreateRunLoopSource({ context in
             guard let context else { return }
             let controller = Unmanaged<PowerController>.fromOpaque(context).takeUnretainedValue()
             MainActor.assumeIsolated {
-                controller.refresh()
+                controller.powerEnvironmentChanged()
             }
         }, context) else { return }
         let source = unmanagedSource.takeRetainedValue()

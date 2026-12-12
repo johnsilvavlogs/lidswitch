@@ -42,12 +42,49 @@ enum SessionHeartbeatAdvance: Equatable, Sendable {
 /// The immediate post-reconnect renewal is direct-only so it cannot rebind
 /// transport a second time for the same logical heartbeat recovery.
 enum SessionHeartbeatRenewalMode: Equatable, Sendable {
+    case rebindAfterRestart
     case recoverTransportOnce
     case directOnly
 }
 
 final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private enum Phase { case starting(deadlineMonotonic: TimeInterval), active, terminal }
+    private enum ObservationSchedule: Equatable {
+        case polling
+        case deadline(TimeInterval)
+    }
+
+    private struct StatusFileRevision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init(_ status: stat) {
+            device = status.st_dev
+            inode = status.st_ino
+            size = status.st_size
+            modifiedSeconds = status.st_mtimespec.tv_sec
+            modifiedNanoseconds = status.st_mtimespec.tv_nsec
+            changedSeconds = status.st_ctimespec.tv_sec
+            changedNanoseconds = status.st_ctimespec.tv_nsec
+        }
+
+        func namesSameFile(as other: Self) -> Bool {
+            device == other.device && inode == other.inode
+        }
+    }
+
+    private struct StatusWatch {
+        let generation: UInt64
+        let file: StatusFileRevision
+        let source: DispatchSourceFileSystemObject
+        var registered = false
+    }
+
     /// Captures the exact in-memory generation and hard deadline selected by a
     /// tick. The write-boundary observation must still match it before RENEW.
     private struct RenewalWritePermit: Sendable {
@@ -55,6 +92,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         let generationVersion: UInt64
         let leaseExpiresMonotonic: TimeInterval
         let attempt: UInt64
+        let restartHint: HelperStatusRecord?
     }
 
     private let queue: DispatchQueue
@@ -63,6 +101,9 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private let renewalInterval: TimeInterval
     private let acknowledgementTimeout: TimeInterval
     private let powerPolicy: SessionPowerPolicy
+    private let eventDrivenStatusPath: String?
+    private let eventDrivenStatusDirectory: String?
+    private let eventDrivenStatusOwner: uid_t
     private let now: @Sendable () -> Date
     private let monotonicNow: @Sendable () -> TimeInterval
     private let observe: @Sendable (UUID) -> SessionHeartbeatObservation
@@ -70,14 +111,22 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private let revoke: @Sendable () -> Void
     private let endRemote: @Sendable (UUID, String) -> Void
     private let diagnostics: SessionDiagnosticStore
+    private let onProjectionUnavailable: @Sendable (UUID) -> Void
     private let onAcknowledged: @Sendable (UUID) -> Void
     private let onEnded: @Sendable (UUID, String) -> Void
     // The serial queue can be inside a bounded helper exchange. Cancellation
     // must invalidate its write permits without waiting for that exchange.
     private let authorityLock = NSLock()
     private var renewalAuthorityInvalidated = true
+    private var observationSignal: DispatchSourceUserDataAdd?
 
     private var timer: DispatchSourceTimer?
+    private var observationSchedule: ObservationSchedule?
+    private var eventDrivenObservation = false
+    private var statusWatch: StatusWatch?
+    private var statusWatchGeneration: UInt64 = 0
+    private var lastObservedStatusFile: StatusFileRevision?
+    private var hadStableProjection = false
     private var sessionID: UUID?
     private var phase: Phase = .terminal
     private var nextRenewalMonotonic = TimeInterval.greatestFiniteMagnitude
@@ -85,6 +134,8 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private var generationVersion: UInt64 = 0
     private var renewalAttempt: UInt64 = 0
     private var pendingRenewalAttempt: UInt64?
+    private var renewalRetryPending = false
+    private var lastRestartHint: TimeInterval?
     private var lastRecoveryAcknowledgement: Date?
     private var projectionUnavailableIsRecorded = false
 
@@ -93,6 +144,8 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         renewalInterval: TimeInterval = 8,
         acknowledgementTimeout: TimeInterval = 20,
         powerPolicy: SessionPowerPolicy = .pluggedInOnly,
+        eventDrivenStatusPath: String? = nil,
+        eventDrivenStatusOwner: uid_t = 0,
         queueLabel: String = "com.johnsilva.lidswitch.session-heartbeat",
         now: @escaping @Sendable () -> Date = Date.init,
         monotonicNow: @escaping @Sendable () -> TimeInterval = MonotonicClock.seconds,
@@ -101,6 +154,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         revoke: @escaping @Sendable () -> Void,
         endRemote: @escaping @Sendable (UUID, String) -> Void = { _, _ in },
         diagnostics: SessionDiagnosticStore = .shared,
+        onProjectionUnavailable: @escaping @Sendable (UUID) -> Void = { _ in },
         onAcknowledged: @escaping @Sendable (UUID) -> Void,
         onEnded: @escaping @Sendable (UUID, String) -> Void
     ) {
@@ -108,6 +162,15 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         self.renewalInterval = renewalInterval
         self.acknowledgementTimeout = acknowledgementTimeout
         self.powerPolicy = powerPolicy
+        if let path = eventDrivenStatusPath, path.hasPrefix("/"), !path.contains("\0"),
+           path != "/", URL(fileURLWithPath: path).standardizedFileURL.path == path {
+            self.eventDrivenStatusPath = path
+            eventDrivenStatusDirectory = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        } else {
+            self.eventDrivenStatusPath = nil
+            eventDrivenStatusDirectory = nil
+        }
+        self.eventDrivenStatusOwner = eventDrivenStatusOwner
         queue = DispatchQueue(label: queueLabel, qos: .userInitiated)
         self.now = now
         self.monotonicNow = monotonicNow
@@ -116,6 +179,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         self.revoke = revoke
         self.endRemote = endRemote
         self.diagnostics = diagnostics
+        self.onProjectionUnavailable = onProjectionUnavailable
         self.onAcknowledged = onAcknowledged
         self.onEnded = onEnded
         queue.setSpecific(key: queueIdentity, value: 1)
@@ -186,30 +250,63 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
                   onAcknowledged: onAcknowledged, onEnded: onEnded)
     }
 
-    func start(sessionID: UUID, initialLeaseExpiresMonotonic: TimeInterval, initiallyAcknowledged: Bool = false) {
+    deinit { cancelObservationSources() }
+
+    func start(
+        sessionID: UUID,
+        initialLeaseExpiresMonotonic: TimeInterval,
+        initiallyAcknowledged: Bool = false,
+        eventDrivenObservation: Bool = false
+    ) {
         queue.sync {
-            cancelTimer()
+            cancelObservationSources()
             let startedMonotonic = monotonicNow()
             generationVersion &+= 1
             setRenewalAuthorityInvalidated(false)
             self.sessionID = sessionID
             lastRecoveryAcknowledgement = nil
             projectionUnavailableIsRecorded = false
+            hadStableProjection = false
+            renewalRetryPending = false
+            lastRestartHint = nil
+            self.eventDrivenObservation = eventDrivenObservation && eventDrivenStatusPath != nil
             phase = initiallyAcknowledged ? .active : .starting(deadlineMonotonic: startedMonotonic + acknowledgementTimeout)
             nextRenewalMonotonic = startedMonotonic + renewalInterval
             leaseExpiresMonotonic = initialLeaseExpiresMonotonic
             diagnostics.record(event: "start", reason: "lease-issued", sessionID: sessionID)
             if initiallyAcknowledged { onAcknowledged(sessionID) }
 
+            let generation = generationVersion
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(
-                deadline: .now() + observationInterval,
-                repeating: observationInterval,
-                leeway: .milliseconds(100)
-            )
-            timer.setEventHandler { [weak self] in self?.evaluate() }
+            timer.setEventHandler { [weak self] in
+                guard let self, self.generationVersion == generation else { return }
+                if case .deadline? = self.observationSchedule { self.observationSchedule = nil }
+                self.evaluate()
+            }
             self.timer = timer
-            timer.resume()
+            schedulePolling()
+            timer.activate()
+
+            if self.eventDrivenObservation {
+                let signal = DispatchSource.makeUserDataAddSource(queue: queue)
+                signal.setEventHandler { [weak self] in
+                    guard let self, self.generationVersion == generation else { return }
+                    self.evaluate()
+                }
+                signal.activate()
+                authorityLock.withLock { observationSignal = signal }
+                // The caller's queue never opens the status file or waits for a probe.
+                requestObservation()
+            }
+        }
+    }
+
+    /// A native power-change or wake hint. Dispatch coalesces requests while
+    /// an observation or a bounded helper exchange owns the heartbeat queue.
+    func requestObservation() {
+        authorityLock.withLock {
+            guard !renewalAuthorityInvalidated else { return }
+            observationSignal?.add(data: 1)
         }
     }
 
@@ -259,6 +356,15 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         queue.sync { evaluate() }
     }
 
+    #if DEBUG
+    var observationDeadlineForTesting: TimeInterval? {
+        queue.sync {
+            if case let .deadline(deadline)? = observationSchedule { return deadline }
+            return nil
+        }
+    }
+    #endif
+
     private var isTerminal: Bool {
         if case .terminal = phase { return true }
         return false
@@ -266,6 +372,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
 
     private func evaluate() {
         guard let sessionID, !isTerminal, renewalAuthorityIsValid else { return }
+        let fileBefore = eventDrivenObservation ? prepareStatusWatch() : nil
         let observation = observe(sessionID)
         guard renewalAuthorityIsValid else { return }
         if finishIfTerminalObservation(observation, sessionID: sessionID) {
@@ -276,8 +383,21 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         let checkedMonotonic = monotonicNow()
         let matchingStatus = matchingStatus(in: observation, sessionID: sessionID)
 
-        let hasFreshActiveProjection = matchingStatus?.state == "active"
-            && matchingStatus?.isFresh(at: now()) == true
+        let wallSample = matchingStatus?.state == "active" ? now() : nil
+        let hasFreshActiveProjection = wallSample.map { matchingStatus?.isFresh(at: $0) == true } == true
+        if eventDrivenObservation, !hasFreshActiveProjection, hadStableProjection {
+            hadStableProjection = false
+            onProjectionUnavailable(sessionID)
+        }
+        defer {
+            if eventDrivenObservation, !isTerminal, renewalAuthorityIsValid {
+                updateObservationSchedule(
+                    fileBefore: fileBefore, observation: observation,
+                    projection: hasFreshActiveProjection ? matchingStatus : nil,
+                    monotonicSample: checkedMonotonic, wallSample: wallSample
+                )
+            }
+        }
         if !hasFreshActiveProjection, !projectionUnavailableIsRecorded {
             // Projection loss is useful operator context, not renewal or
             // terminal authority. Record it once per in-memory generation so
@@ -323,7 +443,21 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             return
         }
 
-        guard checkedMonotonic >= nextRenewalMonotonic else { return }
+        // A restarted helper has a bounded reconnect grace period. Waiting
+        // for the next scheduled RENEW and a failed transport would spend
+        // most of it. A fresh, exact-boot hint may request one RECONNECT.
+        // It cannot create authority or move any deadline.
+        var restartHint: HelperStatusRecord?
+        if hasFreshActiveProjection, !renewalRetryPending,
+           let matchingStatus, matchingStatus.reason == "reconnect-pending",
+           let boot = matchingStatus.bootID, boot == BootIdentity.current(),
+           let updated = matchingStatus.updatedMonotonic, updated.isFinite, updated >= 0,
+           updated <= checkedMonotonic, updated > (lastRestartHint ?? -1),
+           case .verified = observation.authority {
+            restartHint = matchingStatus
+        }
+        let renewalDue = checkedMonotonic >= nextRenewalMonotonic
+        guard renewalDue || restartHint != nil else { return }
         // Indeterminate transport/power truth never renews. It remains inside
         // the helper-chosen expiry instead of converting one missed probe into
         // a local RESTORE.
@@ -332,14 +466,32 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             return
         }
         do {
-            guard let advance = try attemptRenewal(sessionID: sessionID, mode: .recoverTransportOnce) else { return }
+            if let restartHint { lastRestartHint = restartHint.updatedMonotonic }
+            let mode: SessionHeartbeatRenewalMode = restartHint == nil ? .recoverTransportOnce : .rebindAfterRestart
+            guard let advance = try attemptRenewal(sessionID: sessionID, mode: mode, restartHint: restartHint),
+                  renewalAuthorityIsValid, !isTerminal else { return }
+            if restartHint != nil {
+                guard case let .reconnected(originalExpiry) = advance,
+                      originalExpiry.isFinite, originalExpiry >= leaseExpiresMonotonic else {
+                    if renewalDue { scheduleRenewalRetry(attemptedAt: checkedMonotonic) }
+                    else { renewalRetryPending = true }
+                    return
+                }
+                if !renewalDue {
+                    // Rebinding early does not send RENEW. Preserve both the
+                    // original local expiry and the ordinary renewal cadence.
+                    _ = finishIfHardExpiry(sessionID: sessionID, at: monotonicNow())
+                    return
+                }
+            }
             try applyLeaseAdvance(advance, sessionID: sessionID, attemptedAt: checkedMonotonic)
         } catch {
             // The client validates rejection binding before exposing its
             // reason; nevertheless a rejected transport response is not a
             // terminal fact until durable helper status or expiry confirms it.
             guard renewalAuthorityIsValid, !isTerminal else { return }
-            scheduleRenewalRetry(attemptedAt: checkedMonotonic)
+            if renewalDue { scheduleRenewalRetry(attemptedAt: checkedMonotonic) }
+            else { renewalRetryPending = true }
         }
     }
 
@@ -399,6 +551,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         // A slow exchange already spent its retry interval. Recover on the
         // next observation instead of subtracting another interval from the
         // helper's reconnect grace or the hard lease deadline.
+        renewalRetryPending = true
         nextRenewalMonotonic = min(attemptedAt + observationInterval, leaseExpiresMonotonic)
     }
 
@@ -409,12 +562,17 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         }
         // Keep the normal renewal cadence anchored to the attempt. Time
         // spent authenticating a reply cannot eat into the next lease window.
+        renewalRetryPending = false
         nextRenewalMonotonic = attemptedAt + renewalInterval
         leaseExpiresMonotonic = expiryMonotonic
         diagnostics.recordRenewal(reason: "safety-probes-valid", sessionID: sessionID)
     }
 
-    private func attemptRenewal(sessionID: UUID, mode: SessionHeartbeatRenewalMode) throws -> SessionHeartbeatAdvance? {
+    private func attemptRenewal(
+        sessionID: UUID,
+        mode: SessionHeartbeatRenewalMode,
+        restartHint: HelperStatusRecord? = nil
+    ) throws -> SessionHeartbeatAdvance? {
         guard renewalAuthorityIsValid,
               self.sessionID == sessionID,
               !isTerminal
@@ -424,7 +582,8 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             sessionID: sessionID,
             generationVersion: generationVersion,
             leaseExpiresMonotonic: leaseExpiresMonotonic,
-            attempt: renewalAttempt
+            attempt: renewalAttempt,
+            restartHint: restartHint
         )
         pendingRenewalAttempt = permit.attempt
         defer { pendingRenewalAttempt = nil }
@@ -458,6 +617,9 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         let finalBoundaryMonotonic = monotonicNow()
         if finishIfHardExpiry(sessionID: permit.sessionID, at: finalBoundaryMonotonic) {
             return false
+        }
+        if let hint = permit.restartHint {
+            guard observation.helperStatus == hint, hint.isFresh(at: now()) else { return false }
         }
         return renewalAuthorityIsValid
     }
@@ -552,7 +714,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         guard mayFinish else { return true }
         phase = .terminal
         generationVersion &+= 1
-        cancelTimer()
+        cancelObservationSources()
         // There is one authoritative remote termination per generation. END is
         // reserved for an explicit user stop; every safety-driven termination
         // is one RESTORE. Calling both overwrote terminal truth and could send a
@@ -576,10 +738,132 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         return diagnosticsFlushed
     }
 
-    private func cancelTimer() {
-        timer?.setEventHandler {}
+    private func schedulePolling() {
+        guard let timer, observationSchedule != .polling else { return }
+        observationSchedule = .polling
+        timer.schedule(
+            deadline: .now() + observationInterval,
+            repeating: observationInterval,
+            leeway: .milliseconds(100)
+        )
+    }
+
+    private func updateObservationSchedule(
+        fileBefore: StatusFileRevision?, observation: SessionHeartbeatObservation,
+        projection: HelperStatusRecord?, monotonicSample: TimeInterval, wallSample: Date?
+    ) {
+        let fileAfter = trustedStatusFileRevision()
+        lastObservedStatusFile = fileBefore == fileAfter ? fileAfter : nil
+        guard let timer, let statusWatch, statusWatch.registered,
+              let lastObservedStatusFile, statusWatch.file.namesSameFile(as: lastObservedStatusFile),
+              case .active = phase, !renewalRetryPending,
+              allows(observation.power), case .verified = observation.authority,
+              let projection, let wallSample
+        else {
+            schedulePolling()
+            return
+        }
+        let projectedFreshnessEnd: TimeInterval
+        if let bootID = projection.bootID, let updated = projection.updatedMonotonic,
+           bootID == BootIdentity.current() {
+            projectedFreshnessEnd = updated + HelperStatusRecord.maximumFreshnessAge
+        } else {
+            let age = wallSample.timeIntervalSince(projection.updatedAt)
+            projectedFreshnessEnd = monotonicSample + HelperStatusRecord.maximumFreshnessAge - age
+        }
+        let current = monotonicNow()
+        guard projectedFreshnessEnd.isFinite, projectedFreshnessEnd > current else {
+            schedulePolling()
+            return
+        }
+        let deadline = min(nextRenewalMonotonic, leaseExpiresMonotonic, projectedFreshnessEnd)
+        hadStableProjection = true
+        guard observationSchedule != .deadline(deadline) else { return }
+        observationSchedule = .deadline(deadline)
+        timer.schedule(deadline: .now() + max(0, deadline - current), leeway: .nanoseconds(0))
+    }
+
+    private func trustedStatusFileRevision() -> StatusFileRevision? {
+        guard let path = eventDrivenStatusPath, let directory = eventDrivenStatusDirectory else { return nil }
+        var parent = stat()
+        guard lstat(directory, &parent) == 0,
+              parent.st_mode & S_IFMT == S_IFDIR, parent.st_uid == eventDrivenStatusOwner,
+              parent.st_mode & 0o022 == 0 else { return nil }
+        var file = stat()
+        guard lstat(path, &file) == 0 else { return nil }
+        return trustedStatusFileRevision(file)
+    }
+
+    private func trustedStatusFileRevision(_ file: stat) -> StatusFileRevision? {
+        guard file.st_mode & S_IFMT == S_IFREG, file.st_uid == eventDrivenStatusOwner,
+              file.st_mode & 0o022 == 0, file.st_nlink == 1, (1...4_096).contains(file.st_size)
+        else { return nil }
+        return StatusFileRevision(file)
+    }
+
+    private func prepareStatusWatch() -> StatusFileRevision? {
+        guard let path = eventDrivenStatusPath, let file = trustedStatusFileRevision() else {
+            cancelStatusWatch()
+            return nil
+        }
+        if statusWatch?.file.namesSameFile(as: file) == true { return file }
+        cancelStatusWatch()
+
+        let descriptor = open(path, O_EVTONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        var opened = stat()
+        guard fstat(descriptor, &opened) == 0, trustedStatusFileRevision(opened) == file else {
+            close(descriptor)
+            return nil
+        }
+        // The old leaf reports deletion when a rename replaces it. Reopen the
+        // current leaf on notification, preserving normal polling across gaps.
+        // Status changes themselves are always sampled through `observe`.
+        let invalidationEvents: DispatchSource.FileSystemEvent = [.delete, .rename, .revoke]
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: invalidationEvents.union([.write, .extend, .attrib, .link]),
+            queue: queue
+        )
+        statusWatchGeneration &+= 1
+        let generation = statusWatchGeneration
+        source.setRegistrationHandler { [weak self] in
+            guard let self, self.statusWatch?.generation == generation else { return }
+            self.statusWatch?.registered = true
+            // Reread after registration closes the open-to-registration gap.
+            self.evaluate()
+        }
+        source.setEventHandler { [weak self] in
+            guard let self, let watch = self.statusWatch, watch.generation == generation else { return }
+            if !watch.source.data.intersection(invalidationEvents).isEmpty {
+                self.cancelStatusWatch()
+            } else if let last = self.lastObservedStatusFile, self.trustedStatusFileRevision() == last {
+                // The timer or a power notification already read this revision.
+                return
+            }
+            self.evaluate()
+        }
+        source.setCancelHandler { close(descriptor) }
+        statusWatch = StatusWatch(generation: generation, file: file, source: source)
+        source.activate()
+        return file
+    }
+
+    private func cancelStatusWatch() {
+        statusWatch?.source.cancel()
+        statusWatch = nil
+        lastObservedStatusFile = nil
+    }
+
+    private func cancelObservationSources() {
         timer?.cancel()
         timer = nil
+        observationSchedule = nil
+        cancelStatusWatch()
+        authorityLock.withLock {
+            observationSignal?.cancel()
+            observationSignal = nil
+        }
     }
 
     private func normalized(_ raw: String) -> String {
@@ -825,7 +1109,7 @@ final class SessionDiagnosticStore: @unchecked Sendable {
         if materializingPendingRenewals {
             materializePendingRenewalsUnlocked(at: now())
         }
-        var events = structuralEvents
+        let events = structuralEvents
         structuralEvents.removeAll(keepingCapacity: true)
         writeScheduled = false
         lock.unlock()

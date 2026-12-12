@@ -402,6 +402,38 @@ struct RecoveryAuthorityFileOperations: @unchecked Sendable {
     )
 }
 
+/// Cache only the pure decoding step for the last valid byte sequence.
+/// Never cache a file decision, proof, transaction, or metadata. The caller
+/// reopens and classifies the entire bounded file before every lookup.
+private final class RecoveryRecordDecoder<Value: Sendable>: @unchecked Sendable {
+    private let decode: @Sendable (String) -> Value?
+    private let lock = NSLock()
+    private var last: (raw: String, value: Value)?
+
+    init(_ decode: @escaping @Sendable (String) -> Value?) { self.decode = decode }
+
+    func parse(_ raw: String) -> Value? {
+        lock.lock(); defer { lock.unlock() }
+        if let last, Self.identicalBytes(last.raw, raw) { return last.value }
+        guard let value = decode(raw) else { return nil }
+        last = (raw, value)
+        return value
+    }
+
+    // String equality permits Unicode equivalence. Compare the exact bytes
+    // in contiguous storage, including any embedded NUL.
+    private static func identicalBytes(_ previous: String, _ current: String) -> Bool {
+        guard previous.utf8.count == current.utf8.count else { return false }
+        var previous = previous, current = current
+        return previous.withUTF8 { a in
+            current.withUTF8 { b in
+                guard let src = a.baseAddress, let dest = b.baseAddress else { return a.isEmpty }
+                return memcmp(src, dest, a.count) == 0
+            }
+        }
+    }
+}
+
 /// Root-only authority stores. All mutations share the one fixed root-state
 /// lock and the held support-directory capability. Historical root-owned
 /// 0600/0640/0644 entries are accepted only by strict migration/legacy-rollback
@@ -447,6 +479,11 @@ final class RecoveryAuthorityStore {
     private let lockTimeout: TimeInterval
     private let lockNow: () -> TimeInterval
     private let fileOperations: RecoveryAuthorityFileOperations
+    // Stores and directory capabilities are intentionally short-lived. Only
+    // these three bounded, byte-keyed value decoders outlive a transaction.
+    private static let terminalDecoder = RecoveryRecordDecoder { TerminalGenerationLedger.parse($0) }
+    private static let reservationDecoder = RecoveryRecordDecoder { TerminalGenerationLedger.parse($0) }
+    private static let appliedDecoder = RecoveryRecordDecoder { AppliedState.parse($0) }
 
     init?(
         supportDirectory: String,
@@ -1281,7 +1318,7 @@ final class RecoveryAuthorityStore {
     /// root is independently classifiable. Unknown evidence remains immutable.
     func reconcileAbandonedPublicationTemporaries(
         _ transaction: VerifiedRootStateDirectory.Transaction,
-        limitedTo allowedBasename: String? = nil
+        limitedTo allowedBasenames: Set<String>? = nil
     ) -> Bool {
         guard let names = directory.boundedEntryNames() else { return false }
         var candidates: [(name: String, basename: String, maximumBytes: Int)] = []
@@ -1292,7 +1329,7 @@ final class RecoveryAuthorityStore {
             case .malformed:
                 return false
             case let .canonical(basename, maximumBytes):
-                guard allowedBasename == nil || allowedBasename == basename else { return false }
+                if let allowedBasenames, !allowedBasenames.contains(basename) { return false }
                 candidates.append((name, basename, maximumBytes))
             }
         }
@@ -1322,6 +1359,23 @@ final class RecoveryAuthorityStore {
             }
         }
         return true
+    }
+
+    /// Preserve the committed diagnostic sequence and retire only unpublished
+    /// status writes. The whole inventory and every candidate must be safe
+    /// before the first unlink under the fixed root lock.
+    func reconcileAbandonedStatusProjectionPublications(
+        _ transaction: VerifiedRootStateDirectory.Transaction
+    ) -> Bool {
+        guard let watermark = statusProjectionWatermark() else { return false }
+        switch statusProjectionTaskRecord() {
+        case .absent: break
+        case let .valid(task) where task.generation <= watermark: break
+        case .valid, .invalid: return false
+        }
+        return reconcileAbandonedPublicationTemporaries(
+            transaction, limitedTo: [Self.statusProjectionBasename, Self.statusProjectionGenerationBasename]
+        )
     }
 
     private func classifiedDirectoryInventory(
@@ -1584,10 +1638,7 @@ final class RecoveryAuthorityStore {
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
         func isSafe(_ value: stat) -> Bool {
-            (value.st_mode & S_IFMT) == S_IFREG
-                && value.st_uid == expectedOwnerUID && value.st_gid == expectedGroupID
-                && value.st_nlink == 1 && value.st_mode & 0o7777 == 0o644
-                && value.st_size >= 0 && value.st_size <= 4_096
+            HelperStatusStore.validTemporaryMetadata(value, owner: expectedOwnerUID, group: expectedGroupID)
         }
         var before = stat(); var after = stat(); var bound = stat()
         guard fstat(fd, &before) == 0, isSafe(before),
@@ -1692,7 +1743,8 @@ final class RecoveryAuthorityStore {
         case .present:
             switch classifiedText(basename, maximumBytes: TerminalGenerationLedger.maximumBytes) {
             case let .privateMode(raw):
-                guard let entries = TerminalGenerationLedger.parse(raw) else { return .invalid }
+                let decoder = basename == Self.terminalBasename ? Self.terminalDecoder : Self.reservationDecoder
+                guard let entries = decoder.parse(raw) else { return .invalid }
                 return .privateAuthority(entries: entries, bytes: raw)
             case let .legacyMode(raw):
                 guard let entries = TerminalGenerationLedger.parse(raw) else { return .invalid }
@@ -1818,7 +1870,7 @@ final class RecoveryAuthorityStore {
         case let .bound(name):
             switch classifiedText(name, maximumBytes: 4_096) {
             case let .privateMode(raw):
-                guard let state = AppliedState.parse(raw) else {
+                guard let state = Self.appliedDecoder.parse(raw) else {
                     return .init(record: .invalid, storage: .invalid)
                 }
                 if name != Self.appliedBasename {
@@ -2134,6 +2186,18 @@ final class RecoveryAuthorityStore {
         }
     }
 
+    private func statusProjectionWatermark() -> UInt64? {
+        switch directory.entryState(Self.statusProjectionGenerationBasename) {
+        case .absent: return 0
+        case .unknown: return nil
+        case .present:
+            guard case let .privateMode(raw) = classifiedText(Self.statusProjectionGenerationBasename, maximumBytes: 32),
+                  let parsed = UInt64(raw.trimmingCharacters(in: .newlines)), raw == "\(parsed)\n"
+            else { return nil }
+            return parsed
+        }
+    }
+
     /// The dirty intent is written in the same authority transaction as the
     /// state change. Matching targets coalesce; different targets obtain a
     /// newer generation so an old worker cannot clear newer intent.
@@ -2154,16 +2218,7 @@ final class RecoveryAuthorityStore {
             prior = task
         case .invalid: return nil
         }
-        let watermark: UInt64
-        switch directory.entryState(Self.statusProjectionGenerationBasename) {
-        case .absent: watermark = 0
-        case .unknown: return nil
-        case .present:
-            guard case let .privateMode(raw) = classifiedText(Self.statusProjectionGenerationBasename, maximumBytes: 32),
-                  let parsed = UInt64(raw.trimmingCharacters(in: .newlines)),
-                  raw == "\(parsed)\n" else { return nil }
-            watermark = parsed
-        }
+        guard let watermark = statusProjectionWatermark() else { return nil }
         let highestGeneration = max(watermark, max(prior?.generation ?? 0, generationFloor))
         guard highestGeneration < UInt64.max else { return nil }
         let nextGeneration = highestGeneration + 1

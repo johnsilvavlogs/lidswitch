@@ -1600,6 +1600,179 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         XCTAssertGreaterThan(second.generation, first.generation)
     }
 
+    func testDaemonRestartRetiresStatusPublicationTemporariesFromTerminalIdle() throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        let session = UUID()
+        let proof = RecoveryProof(kind: .terminal, sessionID: session, reason: "user-end")
+        XCTAssertTrue(fixture.record(session, in: RecoveryAuthorityStore.terminalBasename))
+        XCTAssertTrue(fixture.publishProof(proof))
+        let committedTask = try XCTUnwrap(try XCTUnwrap(fixture.store.withTransaction {
+            fixture.store.enqueueStatusProjection(state: "terminal", reason: proof.reason, sessionID: session, $0)
+        }))
+        let taskTemp = statusPublicationTemporary(RecoveryAuthorityStore.statusProjectionBasename)
+        let watermarkTemp = statusPublicationTemporary(RecoveryAuthorityStore.statusProjectionGenerationBasename)
+        try fixture.createPrivateFile(taskTemp, bytes: "partial task")
+        try fixture.createPrivateFile(watermarkTemp, bytes: "\(UInt64.max)\n")
+
+        XCTAssertEqual(statusRestartAuthority(fixture).prepareBeforeListening(), .ready)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        XCTAssertEqual(fixture.store.evidenceState(for: taskTemp), .absent)
+        XCTAssertEqual(fixture.store.evidenceState(for: watermarkTemp), .absent)
+        XCTAssertTrue(fixture.store.authorityRootInventoryIsSafe)
+        XCTAssertEqual(fixture.store.proofRecord(), .valid(proof))
+        XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename), [session])
+        XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+        XCTAssertEqual(try fixture.readBytes(RecoveryAuthorityStore.statusProjectionGenerationBasename), "\(committedTask.generation)\n")
+        XCTAssertEqual(try fixture.readBytes("helper-status"), committedTask.statusPayload)
+        XCTAssertEqual(fixture.power.setCalls, [])
+    }
+
+    func testDaemonRestartReconnectsWithAbandonedStatusPublicationTemporary() throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        var peer = ls_peer_identity_t()
+        XCTAssertTrue(ls_peer_identity_for_current_process(&peer))
+        let active = statusRestartAuthority(fixture)
+        XCTAssertEqual(active.prepareBeforeListening(), .ready)
+        let session = UUID()
+        let begin = active.handle(connection: 1, peer: peer, operation: UInt32(LS_OPERATION_BEGIN.rawValue), sessionID: session)
+        XCTAssertEqual(begin.result, 0, begin.reason)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        let applied = fixture.store.appliedRecord()
+        let proof = fixture.store.proofRecord()
+        let setters = fixture.power.setCalls
+        let taskTemp = statusPublicationTemporary(RecoveryAuthorityStore.statusProjectionBasename)
+        try fixture.createPrivateFile(taskTemp, bytes: "")
+
+        let restarted = statusRestartAuthority(fixture)
+        XCTAssertEqual(restarted.prepareBeforeListening(), .ready)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        let reconnect = restarted.handle(connection: 2, peer: peer, operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+        XCTAssertEqual(reconnect.result, 0, reconnect.reason)
+        XCTAssertEqual(reconnect.expiryMonotonic, begin.expiryMonotonic)
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        XCTAssertEqual(fixture.store.evidenceState(for: taskTemp), .absent)
+        XCTAssertEqual(fixture.store.appliedRecord(), applied)
+        XCTAssertEqual(fixture.store.proofRecord(), proof)
+        XCTAssertEqual(fixture.power.setCalls, setters)
+    }
+
+    func testAbandonedStatusWriteDoesNotStrandOverrideAfterSourceChange() throws {
+        for policy in [SessionPowerPolicy.pluggedInOnly, .batteryOnly] {
+            let fixture = try Fixture()
+            defer { fixture.dispose() }
+            fixture.power.source = policy.pluggedIn ? .ac : .battery
+            var peer = ls_peer_identity_t()
+            XCTAssertTrue(ls_peer_identity_for_current_process(&peer))
+            let session = UUID()
+            let active = statusRestartAuthority(fixture)
+            XCTAssertEqual(active.prepareBeforeListening(), .ready)
+            let begin = active.handle(connection: 1, peer: peer, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                      sessionID: session, powerPolicy: policy)
+            XCTAssertEqual(begin.result, 0, begin.reason)
+            XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+            let temp = statusPublicationTemporary(RecoveryAuthorityStore.statusProjectionGenerationBasename)
+            try fixture.createPrivateFile(temp, bytes: "unfinished")
+            fixture.power.source = policy.pluggedIn ? .battery : .ac
+            let restart = statusRestartAuthority(fixture)
+            XCTAssertEqual(restart.prepareBeforeListening(), .ready)
+            XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+            XCTAssertEqual(fixture.power.disabled, false)
+            XCTAssertEqual(fixture.power.ac, 10)
+            XCTAssertEqual(fixture.power.battery, 10)
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+            XCTAssertEqual(fixture.store.privateLedger(RecoveryAuthorityStore.terminalBasename)?.last, session)
+            XCTAssertEqual(fixture.store.evidenceState(for: temp), .absent)
+        }
+    }
+
+    func testAbandonedStatusWriteResumesOnlyMatchingTerminalCleanup() throws {
+        for matches in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.dispose() }
+            let state = try seedFinishedRollback(in: fixture, interruptedWrites: false)
+            let id = state.sessionID
+            let proof = RecoveryProof(kind: .terminal, sessionID: id, reason: "user-end")
+            XCTAssertTrue(fixture.publishProof(proof))
+            let temp = statusPublicationTemporary(RecoveryAuthorityStore.statusProjectionBasename)
+            try fixture.createPrivateFile(temp, bytes: "partial")
+            fixture.power.ac = matches ? 0 : 9
+            let outcome = fixture.coordinator.recover(intent: .startup, allowReconnect: true)
+            XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+            if matches {
+                XCTAssertEqual(outcome, .terminalIdle(id, "user-end"))
+                XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+                XCTAssertEqual(fixture.store.evidenceState(for: temp), .absent)
+            } else {
+                XCTAssertEqual(outcome, .recoveryRequired("unsafe-authority-root-inventory"))
+                XCTAssertEqual(fixture.store.appliedRecord(), .privateAuthority(state))
+                XCTAssertEqual(try fixture.readBytes(temp), "partial")
+            }
+            XCTAssertEqual(fixture.store.proofRecord(), .valid(proof))
+            XCTAssertEqual(fixture.power.setCalls, [])
+        }
+    }
+
+    func testDaemonRestartPreservesStatusTemporariesWithConflictingEvidence() throws {
+        enum Conflict: CaseIterable { case otherPublication, unknown, malformedName, unsafeMode, committedTask, watermark, proof, power }
+        for conflict in Conflict.allCases {
+            let fixture = try Fixture()
+            defer { fixture.dispose() }
+            let taskTemp = statusPublicationTemporary(RecoveryAuthorityStore.statusProjectionBasename)
+            try fixture.createPrivateFile(taskTemp, bytes: "unpublished")
+            let blockedLeaf: String?
+            switch conflict {
+            case .otherPublication:
+                blockedLeaf = statusPublicationTemporary(RecoveryAuthorityStore.appliedBasename)
+                try fixture.createPrivateFile(try XCTUnwrap(blockedLeaf), bytes: "unpublished authority")
+            case .unknown:
+                blockedLeaf = "unknown-authority-leaf"
+                try fixture.createPrivateFile(try XCTUnwrap(blockedLeaf), bytes: "foreign")
+            case .malformedName:
+                blockedLeaf = ".status-projection-generation.new.invalid"
+                try fixture.createPrivateFile(try XCTUnwrap(blockedLeaf), bytes: "unpublished generation")
+            case .unsafeMode:
+                blockedLeaf = statusPublicationTemporary(RecoveryAuthorityStore.statusProjectionGenerationBasename)
+                try fixture.createLegacyFile(try XCTUnwrap(blockedLeaf), bytes: "2\n")
+            case .committedTask:
+                blockedLeaf = RecoveryAuthorityStore.statusProjectionBasename
+                try fixture.createPrivateFile(try XCTUnwrap(blockedLeaf), bytes: "malformed committed task")
+            case .watermark:
+                blockedLeaf = RecoveryAuthorityStore.statusProjectionGenerationBasename
+                try fixture.replacePrivateFile(try XCTUnwrap(blockedLeaf), payload: "unsafe watermark")
+            case .proof:
+                blockedLeaf = RecoveryAuthorityStore.proofBasename
+                XCTAssertTrue(fixture.publishProof(.init(kind: .terminal, sessionID: UUID(), reason: "user-end")))
+            case .power:
+                blockedLeaf = nil
+                fixture.power.disabled = true
+            }
+            let blockedBytes = try blockedLeaf.map(fixture.readBytes)
+            let proof = fixture.store.proofRecord()
+            XCTAssertEqual(fixture.coordinator.recover(intent: .startup, allowReconnect: true, hydrateStatusProjection: false),
+                           .recoveryRequired("unsafe-authority-root-inventory"), "\(conflict)")
+            XCTAssertEqual(try fixture.readBytes(taskTemp), "unpublished", "\(conflict)")
+            XCTAssertEqual(try blockedLeaf.map(fixture.readBytes), blockedBytes, "\(conflict)")
+            XCTAssertEqual(fixture.store.proofRecord(), proof, "\(conflict)")
+            XCTAssertEqual(fixture.power.setCalls, [], "\(conflict)")
+        }
+    }
+
+    private func statusPublicationTemporary(_ basename: String) -> String {
+        ".\(basename).new.\(UUID().uuidString.lowercased())"
+    }
+
+    private func statusRestartAuthority(_ fixture: Fixture) -> HelperSessionAuthority {
+        HelperSessionAuthority(
+            configuration: fixture.configuration, power: fixture.power,
+            recoveryStoreFactory: { _ in fixture.store },
+            statusProjectionWriter: { task, _ in fixture.statusWriteOutcome(task: task) },
+            monotonicNow: { 100 }, peerIsLive: { _ in true }, bootIdentity: { Self.boot },
+            timerStarter: { _ in NSObject() }, recoveryCoordinatorFactory: { fixture.coordinator }
+        )
+    }
+
     func testCompletedProjectionQuarantineResumesAfterInterruptedAcknowledgement() throws {
         for recovery in ["startup", "prepare", "enqueue"] {
             let fixture = try Fixture()
@@ -1859,6 +2032,20 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         try fixture.createLegacyFile("helper-status.projection-temp", bytes: "partial\n", mode: 0o600)
         XCTAssertEqual(fixture.statusWriteOutcome(task: task), .unsafeExisting)
         XCTAssertEqual(fixture.power.setCalls, [])
+    }
+
+    func testProjectionWriterAndStartupRejectWrongOwnerWithoutNeedingChown() throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        let leaf = "helper-status.projection-temp"
+        try fixture.createLegacyFile(leaf, bytes: "")
+        var metadata = stat()
+        XCTAssertEqual(lstat(fixture.sandbox.url.appendingPathComponent(leaf).path, &metadata), 0)
+        XCTAssertTrue(HelperStatusStore.validTemporaryMetadata(metadata, owner: getuid(), group: getgid()))
+        XCTAssertFalse(HelperStatusStore.validTemporaryMetadata(metadata, owner: getuid() ^ 1, group: getgid()))
+        XCTAssertFalse(HelperStatusStore.validTemporaryMetadata(metadata, owner: getuid(), group: getgid() ^ 1))
+        metadata.st_nlink = 2
+        XCTAssertFalse(HelperStatusStore.validTemporaryMetadata(metadata, owner: getuid(), group: getgid()))
     }
 
     func testProjectionTempWrongOwnerIsFailClosedWhenFixturePrivilegesPermitIt() throws {
@@ -2891,6 +3078,32 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
             XCTAssertEqual(lane == "ac" ? fixture.power.ac : fixture.power.battery, lane == "ac" ? 23 : 24)
             XCTAssertFalse(fixture.power.setCalls.contains(lane == "ac" ? "ac=10" : "battery=12"))
         }
+    }
+
+    func testRepeatedLedgerDecodingStillValidatesFreshBytesAndPermissions() throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        let first = UUID(), second = UUID()
+        let name = RecoveryAuthorityStore.terminalBasename
+        let other = RecoveryAuthorityStore.reservationBasename
+        try fixture.replacePrivateLedger(name, payload: first.uuidString + "\n")
+        try fixture.replacePrivateLedger(other, payload: second.uuidString + "\n")
+        for _ in 0..<2 {
+            XCTAssertEqual(fixture.store.privateLedger(name), [first])
+            XCTAssertEqual(fixture.store.privateLedger(other), [second])
+        }
+        try fixture.replacePrivateLedger(name, payload: second.uuidString + "\n")
+        XCTAssertEqual(fixture.store.privateLedger(name), [second])
+        try fixture.replacePrivateLedger(name, payload: "!" + second.uuidString.dropFirst() + "\n")
+        XCTAssertNil(fixture.store.privateLedger(name))
+        try fixture.replacePrivateLedger(name, payload: second.uuidString + "\n")
+        XCTAssertEqual(fixture.store.privateLedger(name), [second])
+        let path = fixture.sandbox.url.appendingPathComponent(name).path
+        XCTAssertEqual(chmod(path, 0o644), 0)
+        XCTAssertNil(fixture.store.privateLedger(name))
+        XCTAssertEqual(chmod(path, 0o622), 0)
+        XCTAssertNil(fixture.store.privateLedger(name))
+        XCTAssertEqual(fixture.power.setCalls, [])
     }
 
     func testMalformedDuplicateAndOversizedPrivateLedgersFailClosedWithoutPowerMutation() throws {

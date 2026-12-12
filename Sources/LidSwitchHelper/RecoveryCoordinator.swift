@@ -182,7 +182,7 @@ final class RecoveryCoordinator {
               // independent proof and validate the whole inventory first.
               store.authorityRootInventoryIsSafe || (proof == .containmentExtinguished
                   && store.reconcileAbandonedPublicationTemporaries(
-                    transaction, limitedTo: RecoveryAuthorityStore.containmentReceiptBasename
+                    transaction, limitedTo: [RecoveryAuthorityStore.containmentReceiptBasename]
                   ) && store.authorityRootInventoryIsSafe)
         else { return unverified }
 
@@ -281,13 +281,14 @@ final class RecoveryCoordinator {
             }
         } else {
             legacyWritersStopped = false
-            // Normal daemon startup is observation-only until an administrator
-            // transaction has stopped every historical writer. In particular,
-            // it must not bootstrap ledgers, publish a failure proof, migrate a
-            // legacy record, or rewrite status merely because old authority is
-            // incomplete. A complete current authority shape is the only state
-            // the daemon may inspect further.
-            guard store.authorityRootInventoryIsSafe else {
+            // Recover only publication debris from a provable state. Rejoin
+            // the ordinary startup path so source, expiry and replay checks
+            // also run after a crash during diagnostic publication.
+            guard store.authorityRootInventoryIsSafe || (
+                execution == .daemonStartup
+                && retireAbandonedStatusWritesIfVerified(store, transaction)
+                && store.authorityRootInventoryIsSafe
+            ) else {
                 return .recoveryRequired("unsafe-authority-root-inventory")
             }
             let startupTerminal = store.ledger(RecoveryAuthorityStore.terminalBasename)
@@ -357,9 +358,9 @@ final class RecoveryCoordinator {
         case .missing:
             let idle = assessIdle(
                 store,
-                transaction,
                 permitDetachedContainmentRecovery: permitRecoveryRequiredRetry
-                    && execution == .currentHelperTransaction
+                    && execution == .currentHelperTransaction,
+                onUnverified: { required(store, transaction, $0) }
             )
             // An administrator one-shot is the only path allowed to quiesce
             // and migrate historical writers. Once that transaction has
@@ -532,6 +533,50 @@ final class RecoveryCoordinator {
                 reason: terminalReason ?? "\(intent.rawValue)-recovery"
             )
         }
+    }
+
+    private func retireAbandonedStatusWritesIfVerified(
+        _ store: RecoveryAuthorityStore,
+        _ transaction: VerifiedRootStateDirectory.Transaction
+    ) -> Bool {
+        guard store.journalRecord() == .absent, store.recoveryBudgetRecord() != .invalid,
+              case let .privateAuthority(terminal, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
+              case let .privateAuthority(reservations, _) = store.ledger(RecoveryAuthorityStore.reservationBasename)
+        else { return false }
+
+        let applied = store.appliedRecord()
+        switch applied {
+        case .missing:
+            let idle = assessIdle(store, onUnverified: { .recoveryRequired($0) })
+            switch idle {
+            case .pristineIdle, .migratedIdle, .detachedIdle, .terminalIdle: break
+            case .legacyRestoreOnly, .reconnectCandidate, .recoveryRequired: return false
+            }
+        case let .privateAuthority(state), let .quarantinedApplied(state):
+            guard state.isReconnectable, state.owner?.euid == configuration.expectedOwnerUID,
+                  let snapshot = strictSnapshot(), case let .valid(proof) = store.proofRecord()
+            else { return false }
+            if proof.kind == .terminal, proof.sessionID == state.sessionID {
+                guard terminal.last == state.sessionID, !snapshot.sleepDisabled,
+                      state.originalACSleep == nil || snapshot.acSleepMinutes == state.originalACSleep,
+                      state.originalBatterySleep == nil || snapshot.batterySleepMinutes == state.originalBatterySleep
+                else { return false }
+            } else {
+                // The power source itself may have changed during the crash.
+                // Require intact owned settings. Only the normal recovery path
+                // may then decide whether to restore or consider a reconnect.
+                guard case .privateAuthority = applied, state.owner?.bootID == bootIdentity(),
+                      priorProofAllowsActiveState(.valid(proof), state: state, terminalEntries: terminal),
+                      recoveryBudgetAllowsReconnect(state, reservationEntries: reservations, store: store),
+                      state.changedSleepDisabled, snapshot.sleepDisabled,
+                      !state.powerPolicy.pluggedIn || snapshot.acSleepMinutes == 0,
+                      !state.powerPolicy.onBattery || snapshot.batterySleepMinutes == 0
+                else { return false }
+            }
+        case .legacyRestoreOnly, .invalid:
+            return false
+        }
+        return store.reconcileAbandonedStatusProjectionPublications(transaction)
     }
 
     /// A reservation is normally a one-way reconnect veto. The sole exception
@@ -1150,26 +1195,26 @@ final class RecoveryCoordinator {
 
     private func assessIdle(
         _ store: RecoveryAuthorityStore,
-        _ transaction: VerifiedRootStateDirectory.Transaction,
-        permitDetachedContainmentRecovery: Bool = false
+        permitDetachedContainmentRecovery: Bool = false,
+        onUnverified: (String) -> RecoveryAssessment
     ) -> RecoveryAssessment {
         guard case let .privateAuthority(terminalEntries, _) = store.ledger(RecoveryAuthorityStore.terminalBasename),
               case let .privateAuthority(reservationEntries, _) = store.ledger(RecoveryAuthorityStore.reservationBasename)
-        else { return required(store, transaction, "invalid-private-ledger") }
+        else { return onUnverified("invalid-private-ledger") }
         guard store.appliedRecord() == .missing else {
-            return required(store, transaction, "applied-state-ambiguous")
+            return onUnverified("applied-state-ambiguous")
         }
         guard let snapshot = strictSnapshot() else {
-            return required(store, transaction, "idle-power-state-unknown")
+            return onUnverified("idle-power-state-unknown")
         }
         guard snapshot.sleepDisabled == false else {
             // No applied authority means LidSwitch cannot prove ownership of a
             // live global override. Never clear it from an idle assessment,
             // and never call that state pristine or terminal-safe.
-            return required(store, transaction, "idle-sleep-override-active")
+            return onUnverified("idle-sleep-override-active")
         }
         guard let proof = store.proof() else {
-            return required(store, transaction, "missing-recovery-proof")
+            return onUnverified("missing-recovery-proof")
         }
 
         switch proof.kind {
@@ -1177,22 +1222,22 @@ final class RecoveryCoordinator {
             // Bootstrap is safe only while both history ledgers are exactly
             // empty and no applied authority exists.
             guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                return required(store, transaction, "pristine-history-conflict")
+                return onUnverified("pristine-history-conflict")
             }
             return .pristineIdle
         case .terminal:
             guard let session = proof.sessionID, terminalEntries.last == session else {
-                return required(store, transaction, "terminal-proof-ledger-mismatch")
+                return onUnverified("terminal-proof-ledger-mismatch")
             }
             return .terminalIdle(session, proof.reason)
         case .migrated:
             guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                return required(store, transaction, "migrated-history-conflict")
+                return onUnverified("migrated-history-conflict")
             }
             return .migratedIdle(proof.reason)
         case .detachedSafeIdle:
             guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                return required(store, transaction, "detached-history-conflict")
+                return onUnverified("detached-history-conflict")
             }
             return .detachedIdle(proof.reason)
         case .detachedTransitionPending:
@@ -1209,22 +1254,22 @@ final class RecoveryCoordinator {
             switch disposition {
             case .pristine:
                 guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                    return required(store, transaction, "detached-transition-pristine-history-conflict")
+                    return onUnverified("detached-transition-pristine-history-conflict")
                 }
                 assessment = .pristineIdle
             case .migrated:
                 guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                    return required(store, transaction, "detached-transition-migrated-history-conflict")
+                    return onUnverified("detached-transition-migrated-history-conflict")
                 }
                 assessment = .migratedIdle("legacy-transition-retry")
             case .detached:
                 guard terminalEntries.isEmpty, reservationEntries.isEmpty else {
-                    return required(store, transaction, "detached-transition-detached-history-conflict")
+                    return onUnverified("detached-transition-detached-history-conflict")
                 }
                 assessment = .detachedIdle("containment-extinguished-detached-safe-idle")
             case .terminal:
                 guard let session = proof.sessionID, terminalEntries.last == session else {
-                    return required(store, transaction, "detached-transition-terminal-ledger-mismatch")
+                    return onUnverified("detached-transition-terminal-ledger-mismatch")
                 }
                 assessment = .terminalIdle(session, "detached-transition-retry")
             }
@@ -1615,14 +1660,15 @@ final class RecoveryCoordinator {
     private func strictSnapshot() -> Snapshot? {
         let source = power.powerSource()
         guard source == .ac || source == .battery,
-              let disabled = power.sleepDisabled(),
-              let ac = power.acSleepMinutes()
+              let disabled = power.sleepDisabled()
         else { return nil }
+        let timers = power.sleepTimers()
+        guard let ac = timers.ac else { return nil }
         return Snapshot(
             source: source,
             sleepDisabled: disabled,
             acSleepMinutes: ac,
-            batterySleepMinutes: power.batterySleepMinutes()
+            batterySleepMinutes: timers.battery
         )
     }
 
@@ -1630,8 +1676,11 @@ final class RecoveryCoordinator {
         let source = power.powerSource()
         guard source == .ac || source == .battery else { return false }
         let selectedSource = source == .ac ? policy.pluggedIn : policy.onBattery
-        return selectedSource && power.sleepDisabled() == true
-            && (!policy.pluggedIn || power.acSleepMinutes() == 0)
-            && (!policy.onBattery || power.batterySleepMinutes() == 0)
+        guard selectedSource, power.sleepDisabled() == true else { return false }
+        if policy.pluggedIn && policy.onBattery {
+            let timers = power.sleepTimers()
+            return timers.ac == 0 && timers.battery == 0
+        }
+        return policy.pluggedIn ? power.acSleepMinutes() == 0 : power.batterySleepMinutes() == 0
     }
 }

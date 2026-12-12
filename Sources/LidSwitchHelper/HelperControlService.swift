@@ -183,7 +183,6 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private let timerStarter: HelperTimerStarter
     private let recoveryCoordinatorFactory: () -> RecoveryCoordinator
     private var recoveryRequired = false
-    private var consecutiveUnknownPowerReads = 0
     private var lastTerminalSession: UUID?
     private var lastTerminalReason = "idle"
     private enum RollbackRetryKind {
@@ -203,7 +202,19 @@ final class HelperSessionAuthority: @unchecked Sendable {
     private var lastPreparationStage = "not-started"
 #endif
     private var tickStoreAttempts = 0
-    private enum NativePowerObservation { case intact, confirmedDrift, indeterminate }
+    private enum NativePowerObservation: Equatable {
+        case intact
+        case overrideLost
+        case timerDrift
+        case excludedSource(HelperPowerSource)
+        case indeterminate
+    }
+    private enum OverrideRecoveryResult {
+        case intact
+        case excludedSource(HelperPowerSource)
+        case indeterminateBeforeMutation
+        case unverified
+    }
     private enum StartupBinding {
         case bind(Peer, TimeInterval, Bool)
         case pristineIdle
@@ -566,7 +577,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 peer: activePeer,
                 expiry: expiry,
                 store: store
-            ), ownedStateIsIntact() else {
+            ) else {
                 return restoreActive(
                     reason: "snapshot-authority-mismatch",
                     result: 75,
@@ -574,7 +585,16 @@ final class HelperSessionAuthority: @unchecked Sendable {
                     transaction: transaction
                 )
             }
-            return snapshot(result: 0, reason: "verified", requested: sessionID)
+            switch nativePowerObservation() {
+            case .intact:
+                return snapshot(result: 0, reason: "verified", requested: sessionID)
+            case .excludedSource(let source):
+                return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
+            case .indeterminate:
+                return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
+            case .overrideLost, .timerDrift:
+                return restoreActive(reason: "snapshot-authority-mismatch", result: 75, store: store, transaction: transaction)
+            }
         case UInt32(LS_OPERATION_RESTORE.rawValue):
             if activeSession == nil {
                 return restoreDetachedState(store: store, transaction: transaction)
@@ -660,9 +680,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         // Recovery requires a readable AC timer before restoring the global
         // override, even when this generation owns only the battery timer.
-        let observedAC = power.acSleepMinutes()
+        let (observedAC, originalBattery) = powerPolicy.onBattery
+            ? power.sleepTimers() : (power.acSleepMinutes(), nil)
         let originalAC = powerPolicy.pluggedIn ? observedAC : nil
-        let originalBattery = powerPolicy.onBattery ? power.batterySleepMinutes() : nil
         guard validTimerBaseline(observedAC),
               (!powerPolicy.onBattery || validTimerBaseline(originalBattery))
         else { return snapshot(result: 74, reason: "preflight-failed", requested: sessionID) }
@@ -776,7 +796,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
         }
         switch nativePowerObservation() {
         case .intact: break
-        case .confirmedDrift:
+        case .excludedSource(let source):
+            return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
+        case .overrideLost, .timerDrift:
             return restoreActive(reason: "reconnect-power-unsafe", result: 75, store: store, transaction: transaction)
         case .indeterminate:
             return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
@@ -800,22 +822,14 @@ final class HelperSessionAuthority: @unchecked Sendable {
         guard privateAuthorityMatches(expectedSession: sessionID, peer: peer, expiry: expiry, store: store) else {
             return restoreActive(reason: "renewal-authority-mismatch", result: 75, store: store, transaction: transaction)
         }
-        let source = power.powerSource()
-        if source == .unknown {
-            consecutiveUnknownPowerReads += 1
-            // Never extend authority while power is uncertain; the existing
-            // helper-chosen expiry remains the hard upper bound.
-            return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
-        }
-        guard policyAllows(source) else {
-            return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
-        }
-        consecutiveUnknownPowerReads = 0
         switch nativePowerObservation() {
         case .intact: break
+        case .excludedSource(let source):
+            return restoreActive(reason: excludedSourceReason(source), result: 75, store: store, transaction: transaction)
         case .indeterminate:
+            // The existing helper-chosen expiry remains the hard upper bound.
             return snapshot(result: 0, reason: "native-state-indeterminate", requested: sessionID)
-        case .confirmedDrift:
+        case .overrideLost, .timerDrift:
             return restoreActive(reason: "drift", result: 75, store: store, transaction: transaction)
         }
         let renewedExpiry = monotonicNow() + Self.leaseLifetime
@@ -1003,49 +1017,33 @@ final class HelperSessionAuthority: @unchecked Sendable {
             _ = restoreActive(reason: "reconnect-expired", store: store, transaction: transaction)
             return
         }
-        let source = power.powerSource()
-        if source == .unknown {
-            consecutiveUnknownPowerReads += 1
-            return
-        }
-        guard policyAllows(source) else {
-            _ = restoreActive(reason: excludedSourceReason(source), store: store, transaction: transaction)
-            return
-        }
-        consecutiveUnknownPowerReads = 0
-        // A disconnected transport may only retain an exact authority and
-        // exact owned power. It never spends the recovery budget or rearms.
-        if activeConnection == nil {
-            switch nativePowerObservation() {
-            case .intact:
-                if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
-            case .confirmedDrift:
-                _ = restoreActive(reason: "reconnect-power-drift", store: store, transaction: transaction)
-                return
-            case .indeterminate:
-                return
-            }
-            return
-        }
         switch nativePowerObservation() {
         case .intact:
             if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
-            return
-        case .confirmedDrift:
-            // This is the one connected production tick that may spend the
-            // owned one-time repair budget. The helper re-reads all native
-            // values and exact private authority inside
-            // `verifyOrRecoverOwnedState`; every other drift is terminal.
-            if verifyOrRecoverOwnedState(
+        case .excludedSource(let source):
+            _ = restoreActive(reason: excludedSourceReason(source), store: store, transaction: transaction)
+        case .overrideLost, .timerDrift:
+            // A disconnected transport never spends the repair budget.
+            guard activeConnection != nil else {
+                _ = restoreActive(reason: "reconnect-power-drift", store: store, transaction: transaction)
+                return
+            }
+            // Verify fresh native state before consuming the repair budget.
+            switch verifyOrRecoverOwnedState(
                 sessionID: session,
                 peer: activePeer,
                 store: store,
                 transaction: transaction
             ) {
+            case .intact:
                 if revalidatingNoMutationRetry { clearNoMutationRetryAfterExactRevalidation() }
+            case .excludedSource(let source):
+                _ = restoreActive(reason: excludedSourceReason(source), store: store, transaction: transaction)
+            case .indeterminateBeforeMutation:
                 return
+            case .unverified:
+                _ = restoreActive(reason: "drift", store: store, transaction: transaction)
             }
-            _ = restoreActive(reason: "drift", store: store, transaction: transaction)
         case .indeterminate:
             return
         }
@@ -1082,20 +1080,24 @@ final class HelperSessionAuthority: @unchecked Sendable {
 
     private func selectedTimersAreZero(policy: SessionPowerPolicy? = nil) -> Bool? {
         let selected = policy ?? activePowerPolicy
-        let ac = selected.pluggedIn ? power.acSleepMinutes() : 0
-        let battery = selected.onBattery ? power.batterySleepMinutes() : 0
-        guard let ac, let battery else { return nil }
-        return ac == 0 && battery == 0
+        if selected.pluggedIn && selected.onBattery {
+            let timers = power.sleepTimers()
+            guard let ac = timers.ac, let battery = timers.battery else { return nil }
+            return ac == 0 && battery == 0
+        }
+        let timer = selected.pluggedIn ? power.acSleepMinutes() : power.batterySleepMinutes()
+        return timer.map { $0 == 0 }
     }
 
     private func nativePowerObservation(policy: SessionPowerPolicy? = nil) -> NativePowerObservation {
         let source = power.powerSource()
         guard source != .unknown else { return .indeterminate }
-        guard policyAllows(source, policy: policy) else { return .confirmedDrift }
+        guard policyAllows(source, policy: policy) else { return .excludedSource(source) }
         guard let disabled = power.sleepDisabled(),
               let timersZero = selectedTimersAreZero(policy: policy)
         else { return .indeterminate }
-        return disabled && timersZero ? .intact : .confirmedDrift
+        guard timersZero else { return .timerDrift }
+        return disabled ? .intact : .overrideLost
     }
 
     private func persistRenewedExpiry(
@@ -1181,10 +1183,14 @@ final class HelperSessionAuthority: @unchecked Sendable {
         peer: Peer,
         store: RecoveryAuthorityStore,
         transaction: VerifiedRootStateDirectory.Transaction
-    ) -> Bool {
-        guard policyAllows(power.powerSource()), let disabled = power.sleepDisabled(),
-              selectedTimersAreZero() == true else { return false }
-        if disabled { return true }
+    ) -> OverrideRecoveryResult {
+        switch nativePowerObservation() {
+        case .intact: return .intact
+        case .excludedSource(let source): return .excludedSource(source)
+        case .indeterminate: return .indeterminateBeforeMutation
+        case .timerDrift: return .unverified
+        case .overrideLost: break
+        }
         guard successfulOverrideRecoveries == 0,
               privateAuthorityMatches(expectedSession: sessionID, peer: peer, expiry: expiry, store: store),
               store.recoveryBudgetRecord() == .absent,
@@ -1204,38 +1210,26 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 store: store,
                 expectsRecoveryReservation: true
               )
-        else { return false }
+        else { return .unverified }
+        let reason: String
         do {
             try withContainmentReceipt(store: store, transaction: transaction) {
                 try power.setSleepDisabled(true)
             }
+            reason = "override-recovered"
         } catch HelperPowerMutationError.containmentPending {
             recoveryRequired = true
-            return false
+            return .unverified
         } catch {
             // A contained runner timeout, truncation, or containment failure
             // cannot prove that pmset did not commit.  Never issue a second
             // setter: accept this one attempt only when a fresh exact native
             // observation proves the requested owned postcondition.
-            guard nativePowerObservation() == .intact,
-                  privateAuthorityMatches(
-                    expectedSession: sessionID,
-                    peer: peer,
-                    expiry: expiry,
-                    store: store,
-                    expectsRecoveryReservation: true
-                  ),
-                  store.publishRecoveryBudget(
-                    RecoveryBudgetState(sessionID: sessionID, phase: .spent),
-                    transaction
-                  ).isVerified
-            else { return false }
-            successfulOverrideRecoveries = 1
-            projectStatus(state: "active", reason: "override-recovered-after-indeterminate-runner",
-                          sessionID: sessionID, store: store, transaction: transaction)
-            return true
+            reason = "override-recovered-after-indeterminate-runner"
         }
-        guard nativePowerObservation() == .intact,
+        let after = nativePowerObservation()
+        if case .excludedSource(let source) = after { return .excludedSource(source) }
+        guard after == .intact,
               privateAuthorityMatches(
                 expectedSession: sessionID,
                 peer: peer,
@@ -1247,11 +1241,11 @@ final class HelperSessionAuthority: @unchecked Sendable {
                 RecoveryBudgetState(sessionID: sessionID, phase: .spent),
                 transaction
               ).isVerified
-        else { return false }
+        else { return .unverified }
         successfulOverrideRecoveries = 1
-        projectStatus(state: "active", reason: "override-recovered", sessionID: sessionID,
+        projectStatus(state: "active", reason: reason, sessionID: sessionID,
                       store: store, transaction: transaction)
-        return true
+        return .intact
     }
 
     private func restoreActive(
@@ -1631,7 +1625,13 @@ final class HelperSessionAuthority: @unchecked Sendable {
     }
 
     private func snapshot(result: Int32, reason: String, requested: UUID) -> AuthorityReply {
-        let source = power.powerSource()
+        let observedSource = power.powerSource()
+        let disabled = power.sleepDisabled()
+        let timers = power.sleepTimers()
+        // The established wire format requires a Boolean. Mark the combined
+        // evidence unknown when the live override is unreadable; terminal
+        // consumers require known power before consulting the Boolean.
+        let source: HelperPowerSource = disabled == nil ? .unknown : observedSource
         let isPriorTerminal = activeSession == nil && lastTerminalSession == requested
         // Only active authority carries a lease. A cached session awaiting
         // recovery must not override the request binding or expiry on the wire.
@@ -1642,9 +1642,9 @@ final class HelperSessionAuthority: @unchecked Sendable {
                               expiryMonotonic: state == 1 ? expiry : 0,
                               state: state,
                               power: source == .ac ? 1 : (source == .battery ? 2 : 0),
-                              sleepDisabled: power.sleepDisabled() ?? false,
-                              acSleepMinutes: power.acSleepMinutes() ?? -1,
-                              batterySleepMinutes: power.batterySleepMinutes() ?? -1)
+                              sleepDisabled: disabled ?? false,
+                              acSleepMinutes: timers.ac ?? -1,
+                              batterySleepMinutes: timers.battery ?? -1)
     }
 
     private static let zeroUUID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))

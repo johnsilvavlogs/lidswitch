@@ -2,16 +2,33 @@ import AppKit
 import Combine
 import SwiftUI
 
-private final class LidSwitchPanelState: ObservableObject {
+/// AppKit retains the window to preserve its position and disclosure state.
+/// Subscribe only while visible so a hidden hosting view does no layout work
+/// when the session is renewed. The menu item observes the controller directly.
+@MainActor
+final class LidSwitchPanelState: ObservableObject {
     @Published var powerSourcesExpanded = false
     @Published var disclosureInitialized = false
+    private var observation: AnyCancellable?
+
+    func appear(controller: PowerController) {
+        guard observation == nil else { return }
+        observation = controller.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
+        objectWillChange.send()
+    }
+
+    func disappear() {
+        observation = nil
+    }
 }
 
 struct LidSwitchPanel: View {
-    @ObservedObject var controller: PowerController
+    let controller: PowerController
     let confirmationPresenter: NativeConfirmationPresenter
+    @ObservedObject var panelState: LidSwitchPanelState
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
-    @StateObject private var panelState = LidSwitchPanelState()
 
     private var presentation: LidSwitchPanelPresentation {
         LidSwitchPanelPresentation(controller: controller)
@@ -32,7 +49,7 @@ struct LidSwitchPanel: View {
                 panelState.disclosureInitialized = true
             }
         }
-        .onChange(of: noPowerSourceSelected) { empty in
+        .onChange(of: noPowerSourceSelected) { _, empty in
             if empty { panelState.powerSourcesExpanded = true }
         }
     }

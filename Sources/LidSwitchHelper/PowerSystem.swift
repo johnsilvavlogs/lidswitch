@@ -23,16 +23,18 @@ protocol HelperPowerSystem {
     func sleepDisabled() -> Bool?
     func acSleepMinutes() -> Int?
     func batterySleepMinutes() -> Int?
+    func sleepTimers() -> (ac: Int?, battery: Int?)
     func setSleepDisabled(_ enabled: Bool) throws
     func setACSleepMinutes(_ minutes: Int) throws
     func setBatterySleepMinutes(_ minutes: Int) throws
 }
 
 extension HelperPowerSystem {
-    // Current sessions do not touch battery sleep. Defaults preserve existing
-    // test/adapter conformers while legacy recovery explicitly requires a real
-    // value only when old battery evidence is present.
+    // Adapters providing only AC evidence retain an unreadable battery value.
     func batterySleepMinutes() -> Int? { nil }
+    func sleepTimers() -> (ac: Int?, battery: Int?) {
+        (acSleepMinutes(), batterySleepMinutes())
+    }
     func setBatterySleepMinutes(_ minutes: Int) throws {
         throw NSError(
             domain: "LidSwitchHelper.PowerSystem",
@@ -44,16 +46,18 @@ extension HelperPowerSystem {
 
 struct SystemPowerSystem: HelperPowerSystem {
     private static let powerManagementDomain = "com.apple.PowerManagement"
+    private static let acPowerKey = "AC Power"
+    private static let batteryPowerKey = "Battery Power"
 
     private let liveSleepDisabledValue: () -> Any?
-    private let preferenceValue: (String) -> Any?
+    private let preferenceValues: ([String]) -> [String: Any]?
 
     init(
         liveSleepDisabledValue: @escaping () -> Any? = SystemPowerSystem.currentLiveSleepDisabledValue,
-        preferenceValue: @escaping (String) -> Any? = SystemPowerSystem.currentPreferenceValue
+        preferenceValues: @escaping ([String]) -> [String: Any]? = SystemPowerSystem.currentPreferenceValues
     ) {
         self.liveSleepDisabledValue = liveSleepDisabledValue
-        self.preferenceValue = preferenceValue
+        self.preferenceValues = preferenceValues
     }
 
     func powerSource() -> HelperPowerSource {
@@ -71,12 +75,20 @@ struct SystemPowerSystem: HelperPowerSystem {
     }
 
     func acSleepMinutes() -> Int? {
-        guard let settings = preferenceValue("AC Power") as? [String: Any] else { return nil }
-        return Self.strictInt(settings["System Sleep Timer"])
+        Self.timer(in: preferenceValues([Self.acPowerKey]), for: Self.acPowerKey)
     }
 
     func batterySleepMinutes() -> Int? {
-        guard let settings = preferenceValue("Battery Power") as? [String: Any] else { return nil }
+        Self.timer(in: preferenceValues([Self.batteryPowerKey]), for: Self.batteryPowerKey)
+    }
+
+    func sleepTimers() -> (ac: Int?, battery: Int?) {
+        let values = preferenceValues([Self.acPowerKey, Self.batteryPowerKey])
+        return (Self.timer(in: values, for: Self.acPowerKey), Self.timer(in: values, for: Self.batteryPowerKey))
+    }
+
+    private static func timer(in values: [String: Any]?, for key: String) -> Int? {
+        guard let settings = values?[key] as? [String: Any] else { return nil }
         return Self.strictInt(settings["System Sleep Timer"])
     }
 
@@ -114,8 +126,8 @@ struct SystemPowerSystem: HelperPowerSystem {
         }
     }
 
-    private static func currentPreferenceValue(_ key: String) -> Any? {
-        // Configured AC sleep is persisted here. SleepDisabled is deliberately
+    private static func currentPreferenceValues(_ keys: [String]) -> [String: Any]? {
+        // Configured sleep timers are persisted here. SleepDisabled is deliberately
         // not read from preferences: it is live override state and must come
         // from IOPMrootDomain so external/powerd drift is observed immediately.
         guard CFPreferencesSynchronize(
@@ -123,12 +135,12 @@ struct SystemPowerSystem: HelperPowerSystem {
             kCFPreferencesAnyUser,
             kCFPreferencesCurrentHost
         ) else { return nil }
-        return CFPreferencesCopyValue(
-            key as CFString,
+        return CFPreferencesCopyMultiple(
+            keys as CFArray,
             powerManagementDomain as CFString,
             kCFPreferencesAnyUser,
             kCFPreferencesCurrentHost
-        )
+        ) as? [String: Any]
     }
 
     private static func currentLiveSleepDisabledValue() -> Any? {

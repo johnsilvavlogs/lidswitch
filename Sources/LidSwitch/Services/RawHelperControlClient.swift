@@ -133,6 +133,26 @@ final class RawHelperControlClient: @unchecked Sendable {
         }
     }
 
+    /// A matching restart notification can save most of the helper's grace
+    /// period. Only rebind a generation this client already owns. The helper
+    /// still authenticates the peer, session, private state and original lease.
+    func reconnectAfterRestart(sessionID: UUID) throws -> HelperLeaseAdvance {
+        lock.lock(); defer { lock.unlock() }
+        return try reconnectAfterRestartLocked(sessionID: sessionID) { operation, id in
+            try self.exchangeLocked(operation, sessionID: id)
+        }
+    }
+
+    private func reconnectAfterRestartLocked(
+        sessionID: UUID,
+        exchange: (UInt32, UUID) throws -> HelperControlExchangeOutcome
+    ) throws -> HelperLeaseAdvance {
+        guard transportBindings[sessionID] != nil else { throw HelperControlError.unavailable }
+        transportBindings[sessionID] = .reconnectRequired
+        invalidateClientLocked()
+        return try reconnectLocked(sessionID: sessionID, exchange: exchange)
+    }
+
     /// Performs one authenticated RENEW exchange and never attempts RECONNECT.
     /// Heartbeat recovery uses this only after its one permitted reconnect, so
     /// an indeterminate immediate renewal cannot create a second wire rebind.
@@ -266,6 +286,14 @@ final class RawHelperControlClient: @unchecked Sendable {
         return try renewLocked(sessionID: sessionID, exchange: exchange)
     }
 
+    func reconnectAfterRestartForTesting(
+        sessionID: UUID,
+        exchange: (UInt32, UUID) throws -> HelperControlExchangeOutcome
+    ) throws -> HelperLeaseAdvance {
+        lock.lock(); defer { lock.unlock() }
+        return try reconnectAfterRestartLocked(sessionID: sessionID, exchange: exchange)
+    }
+
     func renewDirectForTesting(
         sessionID: UUID,
         exchange: (UInt32, UUID) throws -> HelperControlExchangeOutcome
@@ -315,6 +343,18 @@ final class RawHelperControlClient: @unchecked Sendable {
         }
         clearTransportBindingIfTerminal(resolution, sessionID: sessionID)
         return resolution
+    }
+
+    /// A cancelled preflight can outlive the last idle status publication.
+    /// Use a fresh challenge, never an authority-bearing operation, and only
+    /// when there is no bound session for this client to disturb.
+    func inspectDetachedIdle(challenge: UUID) throws -> HelperControlReply {
+        lock.lock(); defer { lock.unlock() }
+        guard transportBindings.isEmpty else { throw HelperControlError.unavailable }
+        invalidateClientLocked()
+        return try Self.acceptedReply(from: exchangeLocked(
+            UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID: challenge, timeout: 1
+        ))
     }
 
     /// Uses the already-enrolled helper to converge a detached recovery state.
@@ -370,7 +410,10 @@ final class RawHelperControlClient: @unchecked Sendable {
                     expectedSessionID: sessionID,
                     acceptedCase: HelperLeaseBeginResolution.reconnected
                 )
-                guard case .idle = reconnectResolution else {
+                // Cancellation can land while the original BEGIN reply is
+                // missing. Resolve ownership, but never start a new session
+                // after the helper has proved the first one stayed idle.
+                guard case .idle = reconnectResolution, !Task.isCancelled else {
                     return reconnectResolution
                 }
 

@@ -953,7 +953,7 @@ final class SessionSafetyTests: XCTestCase {
         ]
         let power = SystemPowerSystem(
             liveSleepDisabledValue: { NSNumber(value: true) },
-            preferenceValue: { values[$0] }
+            preferenceValues: { keys in values.filter { keys.contains($0.key) } }
         )
 
         XCTAssertEqual(power.sleepDisabled(), true)
@@ -966,11 +966,32 @@ final class SessionSafetyTests: XCTestCase {
         ]
         let power = SystemPowerSystem(
             liveSleepDisabledValue: { NSNumber(value: 2) },
-            preferenceValue: { values[$0] }
+            preferenceValues: { keys in values.filter { keys.contains($0.key) } }
         )
 
         XCTAssertNil(power.sleepDisabled())
         XCTAssertNil(power.acSleepMinutes())
+    }
+
+    func testHelperTimerPairUsesOnePreferencesReadAndKeepsIndependentValidity() {
+        var reads: [[String]] = []
+        let power = SystemPowerSystem(preferenceValues: { keys in
+            reads.append(keys)
+            return [
+                "AC Power": ["System Sleep Timer": NSNumber(value: 0)],
+                "Battery Power": ["System Sleep Timer": NSNumber(value: true)],
+            ]
+        })
+        let timers = power.sleepTimers()
+        XCTAssertEqual(timers.ac, 0)
+        XCTAssertNil(timers.battery)
+        XCTAssertEqual(reads, [["AC Power", "Battery Power"]])
+
+        XCTAssertEqual(power.acSleepMinutes(), 0)
+        XCTAssertEqual(reads.last, ["AC Power"])
+        let unreadable = SystemPowerSystem(preferenceValues: { _ in nil }).sleepTimers()
+        XCTAssertNil(unreadable.ac)
+        XCTAssertNil(unreadable.battery)
     }
 
     func testRecurringRuntimeProvidersUseNativeReadsAndReservePMSetForMutations() throws {
@@ -1411,6 +1432,25 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertEqual(freshResult.value?.accepted, true)
         XCTAssertNil(freshResult.value?.rejection)
         XCTAssertTrue(freshResult.value?.inventory.state.isValid == true)
+    }
+
+    func testHiddenActiveRenewalNeverExtendsInventoryOrMasksDrift() throws {
+        let fixture = try InspectionFixture()
+        XCTAssertNil(fixture.engine.activePresentationInventory())
+        let inventory = fixture.engine.inspect(policy: .reuseIfFresh)
+        XCTAssertTrue(inventory.state.isValid)
+        fixture.advance(59)
+        XCTAssertEqual(fixture.engine.activePresentationInventory()?.checkedAt, inventory.checkedAt)
+        fixture.advance(1)
+        XCTAssertTrue(try XCTUnwrap(fixture.engine.activePresentationInventory()).state.isPending)
+        XCTAssertEqual(fixture.clock.value.validationCalls, 1)
+        XCTAssertTrue(fixture.engine.inspect(policy: .reuseIfFresh).state.isValid)
+        XCTAssertEqual(fixture.clock.value.validationCalls, 2)
+        try fixture.mutateStaticArtifact()
+        XCTAssertNil(fixture.engine.activePresentationInventory())
+        XCTAssertTrue(fixture.engine.inspect(policy: .reuseIfFresh).state.isValid)
+        fixture.engine.invalidate()
+        XCTAssertNil(fixture.engine.activePresentationInventory())
     }
 
     func testExpiredInventoryCurrentFailsClosedBeforeAsyncRefreshStarts() throws {

@@ -5,6 +5,25 @@ import XCTest
 @testable import LidSwitch
 
 final class RawXPCBeginRecoveryFixtureTests: XCTestCase {
+    func testCancellationDuringReconnectCannotRetryBeginAfterIdleProof() async throws {
+        let sessionID = UUID()
+        let idle = reply(reason: "reconnect-peer-mismatch", sessionID: sessionID,
+                         expiryMonotonic: 0, state: .idle)
+        let task = Task.detached { () throws -> (HelperLeaseBeginResolution, [UInt32]) in
+            var operations: [UInt32] = []
+            let result = try RawHelperControlClient.resolveBeginForTesting(sessionID: sessionID) { operation, _ in
+                operations.append(operation)
+                if operations.count == 1 { throw HelperControlError.indeterminateTransport(60) }
+                withUnsafeCurrentTask { $0?.cancel() }
+                return .rejected(idle)
+            }
+            return (result, operations)
+        }
+        let (resolution, operations) = try await task.value
+        XCTAssertEqual(resolution, .idle(idle))
+        XCTAssertEqual(operations, [UInt32(LS_OPERATION_BEGIN.rawValue), UInt32(LS_OPERATION_RECONNECT.rawValue)])
+    }
+
     func testIdleProofRetryPreservesExplicitBeginPolicyAndReconnectCannotChangeIt() throws {
         let sessionID = UUID()
         let idle = reply(reason: "reconnect-peer-mismatch", sessionID: sessionID,
