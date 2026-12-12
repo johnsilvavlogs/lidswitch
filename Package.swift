@@ -53,7 +53,11 @@ let package = Package(
         .testTarget(
             name: "LidSwitchTests",
             dependencies: ["LidSwitch", "LidSwitchCore", "LidSwitchHelper"],
-            path: "Tests/LidSwitchTests"
+            path: "Tests/LidSwitchTests",
+            // The complete XCTest bundle links both executables. Omit local
+            // symbol names to stay below the held runner's 16 MiB file cap
+            // without removing test code or disabling debug assertions.
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-x"])]
         )
     ]
 )

@@ -61,8 +61,8 @@
           <h1 id="hero-title">Close the lid. Let the job finish.</h1>
           <p class="hero-lede">
             Keep long builds, downloads, backups, and remote jobs running after
-            the lid closes. Turn on <strong>Keep Mac awake</strong> and choose
-            <strong>Plugged in</strong>, <strong>On battery</strong>, or both.
+            the lid closes. Choose <strong>Plugged in</strong>, <strong>On battery</strong>,
+            or <strong>Both</strong>. Turn on <strong>Keep Mac awake</strong> or pick a timer.
             Quitting, restarting, or a safety timeout ends the session. If
             LidSwitch cannot verify that sleep was restored, it shows
             <strong>Restore required</strong>.
@@ -91,55 +91,43 @@
         </div>
 
         <div class="hero-visual">
-          <div class="desk-scene" aria-hidden="true">
-            <div class="laptop-edge"></div>
-            <div class="cable"></div>
-            <div class="notebook">
-              <span>Build</span>
-              <span>Download</span>
-              <span>Backup</span>
-              <span>Remote job</span>
-            </div>
-          </div>
           <div
             class="app-panel-preview"
             role="img"
-            aria-label="LidSwitch menu panel showing Keep Mac awake switched on and Awake while plugged in. Power sources is expanded with Plugged in on and On battery off."
+            aria-label="LidSwitch menu panel showing Keep Mac awake switched on and Awake while plugged in. Both power sources are selected. Quick timers are available for 15 minutes, 1 hour and 2 hours."
           >
-            <div class="panel-header">
-              <span class="panel-bolt" aria-hidden="true">↯</span>
-              <strong>LidSwitch</strong>
-            </div>
-            <div class="panel-setting panel-setting-main">
-              <strong>Keep Mac awake</strong>
-              <span class="panel-toggle panel-toggle-on" aria-hidden="true"></span>
-            </div>
+            <div class="panel-header"><i></i><i></i><i></i><strong>LidSwitch</strong></div>
             <div class="panel-status">
-              <span class="panel-dot" aria-hidden="true"></span>
               <span>
-                <strong>Awake</strong>
-                <small>Plugged in</small>
+                <svg viewBox="0 0 24 16" aria-hidden="true"><path fill="currentColor" d="M0 6h5l4-4h7v2h6v3h-6v2h6v3h-6v2H9l-4-4H0Z"/></svg>
+                Plugged in
               </span>
+              <strong>Awake</strong>
+              <span>You can close the lid.</span>
             </div>
-            <div class="panel-sources" aria-hidden="true">
-              <div class="panel-setting panel-setting-main">
-                <strong><span aria-hidden="true">⌄</span> Power sources</strong>
-                <span>Plugged in only</span>
-              </div>
-              <div class="panel-setting panel-source">
-                <span>Plugged in</span>
-                <span class="panel-toggle panel-toggle-on"></span>
-              </div>
-              <div class="panel-setting panel-source">
-                <span>On battery</span>
-                <span class="panel-toggle"></span>
-              </div>
-              <small>Choices are saved. Keep Mac awake starts off after launch.</small>
+            <div class="panel-setting-main">
+              <strong>Keep Mac awake</strong>
+              <span class="panel-toggle-on"></span>
             </div>
-            <div class="panel-actions" aria-hidden="true">
-              <span>Options</span>
-              <span>Quit</span>
+            <div class="panel-sources">
+              <span>
+                <svg viewBox="0 0 24 16" aria-hidden="true"><path fill="currentColor" d="M0 6h5l4-4h7v2h6v3h-6v2h6v3h-6v2H9l-4-4H0Z"/></svg>
+                Plugged in
+              </span>
+              <span>
+                <svg viewBox="0 0 24 16" aria-hidden="true"><rect x="1" y="3" width="19" height="10" rx="3" stroke="currentColor" fill="none"/><path fill="currentColor" d="M2 5h14v7H2zm20 1h2v4h-2z"/></svg>
+                On battery
+              </span>
+              <span class="panel-selected">Both</span>
             </div>
+            <div class="panel-timer">
+              <span>
+                <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="11" r="7.4"/><path d="M10 4V1M7 1h6M10 11l-3-3m8-3 2-2"/></svg>
+                Turn off in
+              </span>
+              <span>15 min</span><span>1 hr</span><span>2 hr</span><span>•••</span>
+            </div>
+            <div class="panel-actions"><span>Options</span><span>Quit</span></div>
           </div>
         </div>
       </section>
@@ -207,12 +195,12 @@
           <li>
             <span class="step-number">3</span>
             <h3>Choose your power sources</h3>
-            <p>Open LidSwitch from the menu bar. If offered, choose <strong>Install Helper</strong>, <strong>Update Helper</strong>, or <strong>Repair Helper</strong> and approve the macOS prompt. Under <strong>Power sources</strong>, select plugged in, battery, or both.</p>
+            <p>Open LidSwitch from the menu bar. If offered, choose <strong>Install Helper</strong>, <strong>Update Helper</strong>, or <strong>Repair Helper</strong> and approve the macOS prompt. Select <strong>Plugged in</strong>, <strong>On battery</strong>, or <strong>Both</strong> right below the switch.</p>
           </li>
           <li>
             <span class="step-number">4</span>
             <h3>Turn on Keep Mac awake</h3>
-            <p>First use may ask for administrator approval to install the helper. Wait for <strong>Awake</strong> before closing the lid. Turn the switch off to restore normal sleep.</p>
+            <p>First use may ask for administrator approval to install the helper. Wait for <strong>Awake</strong> before closing the lid. Next time, choose a duration to start and stop automatically, or Option-click the menu bar icon to switch on or off.</p>
           </li>
         </ol>
       </section>
@@ -256,7 +244,7 @@
           <p class="eyebrow">Free manual DMG. Manual approval expected.</p>
           <h2 id="final-title">Use it when sleep would waste the run.</h2>
           <p>
-            This recovery release activates only on macOS build 26B123.
+            LidSwitch activates only on macOS build 26B123.
             Other builds remain off until they pass the same safety qualification.
           </p>
         </div>

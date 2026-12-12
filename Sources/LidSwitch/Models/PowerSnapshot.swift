@@ -97,9 +97,14 @@ struct HelperStatusRecord: Equatable, Sendable {
               let reason = values["reason"],
               let sessionRaw = values["session"],
               let updatedRaw = values["updated"],
-              let updatedSeconds = TimeInterval(updatedRaw)
+              let updatedSeconds = TimeInterval(updatedRaw), updatedSeconds.isFinite
         else {
             return nil
+        }
+        let monotonic = values["updated_monotonic"].flatMap { TimeInterval($0) }
+        if values["boot_id"] != nil || values["updated_monotonic"] != nil {
+            guard let boot = values["boot_id"], !boot.isEmpty,
+                  let monotonic, monotonic.isFinite, monotonic >= 0 else { return nil }
         }
         let sessionID: UUID?
         if sessionRaw == "none" {
@@ -115,12 +120,16 @@ struct HelperStatusRecord: Equatable, Sendable {
             sessionID: sessionID,
             updatedAt: Date(timeIntervalSince1970: updatedSeconds),
             bootID: values["boot_id"],
-            updatedMonotonic: values["updated_monotonic"].flatMap { TimeInterval($0) }
+            updatedMonotonic: monotonic
         )
     }
 
     func isFresh(at date: Date) -> Bool {
-        if let bootID, let updatedMonotonic, bootID == BootIdentity.current() {
+        // A recently written projection from a different boot cannot prove
+        // the current session. Only legacy records lack both clock fields.
+        if bootID != nil || updatedMonotonic != nil {
+            guard let bootID, bootID == BootIdentity.current(), let updatedMonotonic,
+                  updatedMonotonic.isFinite, updatedMonotonic >= 0 else { return false }
             let age = MonotonicClock.seconds() - updatedMonotonic
             return age >= 0 && age <= Self.maximumFreshnessAge
         }

@@ -374,6 +374,57 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         XCTAssertEqual(fixture.power.setCalls, [])
     }
 
+    func testRollbackTickRechecksDelayedChildWithoutRepeatingThePowerCommand() throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        let state = try seedFinishedRollback(in: fixture, previousBoot: false, interruptedWrites: false)
+        try installDetachedRecoveryRequiredContainment(in: fixture)
+        let initial = fixture.store.containmentReceiptRecord()
+        // A delayed observation never authorizes a signal. Startup and
+        // uncertain inventories leave the original claim untouched.
+        fixture.coordinator.verifyTerminalContainment(store: fixture.store, observe: { _ in .exitedDirectChildExact })
+        XCTAssertEqual(fixture.store.containmentReceiptRecord(), initial)
+        for evidence in [ContainedProcessCleanupMachine.Observation.liveExact, .incompleteInventory,
+                         .memberReusedOrUnknown, .groupOrSessionMismatch] {
+            fixture.coordinator.verifyTerminalContainment(
+                store: fixture.store, allowExitedChildReap: true, observe: { _ in evidence }
+            )
+            XCTAssertEqual(fixture.store.containmentReceiptRecord(), initial)
+        }
+        // The first observation sees an exited child. The independent fresh
+        // kernel observations see this fixture's impossible PID as gone.
+        fixture.coordinator.verifyTerminalContainment(
+            store: fixture.store, allowExitedChildReap: true, observe: { _ in .exitedDirectChildExact }
+        )
+        XCTAssertEqual(fixture.store.containmentReceiptRecord(), .absent)
+        XCTAssertEqual(fixture.store.appliedRecord(), .privateAuthority(state))
+        XCTAssertEqual(fixture.coordinator.recover(intent: .startup, allowReconnect: true),
+                       .terminalIdle(state.sessionID, "startup-recovery"))
+        XCTAssertTrue(fixture.waitForStatusProjectionDrain())
+        XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+        XCTAssertEqual(fixture.power.setCalls, [])
+    }
+
+    func testDelayedChildCannotClaimAfterTerminalSessionChangesDuringObservation() throws {
+        let fixture = try Fixture()
+        defer { fixture.dispose() }
+        let state = try seedFinishedRollback(in: fixture, previousBoot: false, interruptedWrites: false)
+        try installDetachedRecoveryRequiredContainment(in: fixture)
+        let initial = fixture.store.containmentReceiptRecord()
+        var observed = false
+        fixture.coordinator.verifyTerminalContainment(
+            store: fixture.store, allowExitedChildReap: true, observe: { _ in
+                observed = true
+                XCTAssertTrue(fixture.record(UUID(), in: RecoveryAuthorityStore.terminalBasename))
+                return .exitedDirectChildExact
+            }
+        )
+        XCTAssertTrue(observed)
+        XCTAssertEqual(fixture.store.containmentReceiptRecord(), initial)
+        XCTAssertEqual(fixture.store.appliedRecord(), .privateAuthority(state))
+        XCTAssertEqual(fixture.power.setCalls, [])
+    }
+
     func testSynchronousDetachedRecoveryKeepsFenceWithoutFreshExtinction() throws {
         let fixture = try Fixture()
         defer { fixture.dispose() }

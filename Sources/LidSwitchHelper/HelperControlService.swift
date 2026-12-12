@@ -1075,7 +1075,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             return
         }
         if case .mutationUncertain? = rollbackRetry?.kind {
-            recoveryCoordinatorFactory().verifyTerminalContainment(store: store)
+            recoveryCoordinatorFactory().verifyTerminalContainment(store: store, allowExitedChildReap: true)
         }
         guard store.withTransaction({ transaction in
             self.tickLocked(session: session, store: store, transaction: transaction)

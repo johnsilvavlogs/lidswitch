@@ -18,8 +18,8 @@ enum PowerControllerAlert: Equatable {
             return "The start was cancelled. LidSwitch still needs to verify your sleep settings. Keep it open while it checks the helper."
         case .rollbackVerificationFailure(reason: "start-unconfirmed"):
             return "LidSwitch lost contact with the helper during startup. Keep LidSwitch open while it checks your sleep settings."
-        case let .rollbackVerificationFailure(reason):
-            return "The safety monitor ended this session (\(reason)), and LidSwitch could not verify a complete rollback. Use Restore Sleep before starting another session or quitting."
+        case .rollbackVerificationFailure:
+            return "Your session ended. Use Restore Sleep to check your Mac’s sleep settings before closing the lid."
         case let .operationFailure(message), let .installedHelperRestoreFailure(message):
             return message
         }
@@ -111,6 +111,7 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
         restoreRequiresRepair: Bool = false,
         requiresExplicitHelperPreparation: Bool = false,
         awaitingStartVerification: Bool = false,
+        checkingSleepAfterSession: Bool = false,
         quitAfterVerification: Bool = false
     ) -> Self {
         if (operationPhase == .idle || operationPhase == .recoveryRequired),
@@ -136,6 +137,18 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
                 title: "Waiting for helper",
                 detail: detail,
                 accessibilityState: "LidSwitch, waiting for helper. " + detail,
+                menuBarSymbol: "clock.badge.checkmark",
+                panelSymbol: "clock",
+                tone: .progress
+            )
+        }
+        if operationPhase == .recoveryRequired, checkingSleepAfterSession,
+           snapshot.helperReady, snapshot.ownedSessionID == nil, !restoreRequiresRepair {
+            let detail = "Keep the lid open. LidSwitch is checking your sleep settings automatically."
+            return Self(
+                title: "Session ended",
+                detail: detail,
+                accessibilityState: "LidSwitch, session ended. " + detail,
                 menuBarSymbol: "clock.badge.checkmark",
                 panelSymbol: "clock",
                 tone: .progress
@@ -281,7 +294,7 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
             panelSymbol = "exclamationmark.triangle.fill"
         } else if snapshot.sessionActive {
             tone = .active
-            menuBarSymbol = "checkmark.shield.fill"
+            menuBarSymbol = "sun.max.fill"
             panelSymbol = "checkmark.circle.fill"
         } else if snapshot.sessionPending {
             tone = .progress
@@ -289,9 +302,7 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
             panelSymbol = "clock.fill"
         } else {
             tone = .neutral
-            menuBarSymbol = snapshot.helperReady
-                ? (snapshot.source.isAC ? "shield" : "powerplug")
-                : "shield.slash"
+            menuBarSymbol = snapshot.helperReady ? "moon.zzz" : "shield.slash"
             panelSymbol = "circle"
         }
 
@@ -353,6 +364,12 @@ struct PowerControllerDisplayContract: Equatable, Sendable {
 struct PowerControllerInventoryFixtureResult: Sendable {
     let snapshot: PowerSnapshot
     let rejection: PowerInspector.InstallationInventoryRejection?
+}
+
+private enum PresentationRead: Sendable {
+    case inspection
+    case visibleRenewal
+    case hiddenRenewal
 }
 
 private final class SnapshotProviderBox: @unchecked Sendable {
@@ -444,13 +461,17 @@ private final class SnapshotProviderBox: @unchecked Sendable {
     func load(
         ownedSessionID: UUID?,
         forceFresh: Bool,
-        projectionOnly: Bool,
+        read: PresentationRead,
         fastCompletion: @escaping FastCompletion,
         inventoryCompletion: @escaping InventoryCompletion
     ) {
-        if projectionOnly, !forceFresh, let id = ownedSessionID, let activePresentationSnapshot {
+        if read != .inspection, !forceFresh, let id = ownedSessionID, let activePresentationSnapshot {
             Task.detached(priority: .userInitiated) { [loader] in
-                if let next = activePresentationSnapshot(id) {
+                // A visible panel must refresh expired installation evidence.
+                // A hidden one can leave it pending until the next inspection.
+                if let next = activePresentationSnapshot(id),
+                   next.ownedSessionID == id, next.sessionActive, !next.hasCriticalSafetyIssue,
+                   next.helperReady || (read == .hiddenRenewal && next.installationInventoryPending) {
                     inventoryCompletion(next, nil)
                 } else {
                     loader(id, false, fastCompletion, inventoryCompletion)
@@ -560,7 +581,7 @@ struct PowerControllerSideEffects: @unchecked Sendable {
     ) -> SessionHeartbeatCoordinator?
     // Optional trailing seams preserve isolated AC-only fixture call sites.
     var writePowerPreferences: (@Sendable (PowerPreferences) throws -> Void)? = nil
-    var issueLeaseWithPolicy: (@Sendable (UUID, SessionPowerPolicy) async throws -> PowerControllerLeaseIssueResolution)? = nil
+    var issueLeaseWithPolicy: (@Sendable (UUID, SessionPowerPolicy, HelperBeginWindow) async throws -> PowerControllerLeaseIssueResolution)? = nil
     var makeHeartbeatWithPolicy: PolicyHeartbeatFactory? = nil
     typealias IdleInspection = @Sendable (UUID, TimeInterval) throws -> HelperControlReply?
     var inspectDetachedIdle: IdleInspection? = nil
@@ -633,10 +654,9 @@ struct PowerControllerSideEffects: @unchecked Sendable {
             guard !testRuntimeDetector() else { throw PowerControllerSideEffectError.productionMutationBlockedInTest }
             try DesiredStateStore.write(preferences.withKeepAwakeEnabled(false))
         },
-        issueLeaseWithPolicy: { sessionID, powerPolicy in
+        issueLeaseWithPolicy: { sessionID, powerPolicy, window in
             guard !testRuntimeDetector() else { throw PowerControllerSideEffectError.productionMutationBlockedInTest }
             guard let client else { throw HelperControlError.unavailable }
-            let window = HelperBeginWindow()
             return try await withTaskCancellationHandler {
                 try Self.resolveLease(client: client, sessionID: sessionID, powerPolicy: powerPolicy, window: window)
             } onCancel: {
@@ -1241,19 +1261,42 @@ final class PowerController: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var operationPhase: PowerControllerOperationPhase = .idle {
         didSet {
-            if operationPhase != .recoveryRequired { stopStartVerification() }
+            if operationPhase != .recoveryRequired {
+                stopStartVerification()
+                stopHeartbeatRollbackVerification()
+            }
         }
     }
     @Published private(set) var isChecking = false
     @Published private(set) var alert: PowerControllerAlert?
     @Published private(set) var powerPreferences: PowerPreferences = .disabled
-    @Published private(set) var keepAwakeRequested = false
+    @Published private(set) var keepAwakeRequested = false {
+        didSet {
+            if !keepAwakeRequested { clearAutoStop() }
+        }
+    }
+    @Published private(set) var autoStopDate: Date?
     /// Set only by a typed ordinary-RESTORE failure; a fresh safe-idle proof
     /// clears it. Merely refreshing a ready installation must not hide it.
     @Published private(set) var restoreRequiresHelperRepair = false
 
     /// Saved source choices never carry activation authority across launches.
     var isKeepAwakeOn: Bool { keepAwakeRequested || isStarting || activeSessionID != nil }
+
+    var canSetAutoStop: Bool {
+        guard !terminationInvalidated, pendingTerminationReply == nil,
+              !isBusy, !isChecking, operationPhase == .idle, alert == nil,
+              snapshot.helperReady, !snapshot.hasCriticalSafetyIssue,
+              !restoreRequiresHelperRepair, powerPreferences.sessionPowerPolicy != nil
+        else { return false }
+        if let activeSessionID {
+            return keepAwakeRequested && activeSessionID == authenticatedOwnedSessionID
+                && snapshot.sessionActive
+                && snapshot.activationLeaseTruth == .missing && snapshot.activationLease == nil
+        }
+        guard cleanupOwnership == nil, snapshot.canStartSessionOnKnownSource else { return false }
+        return keepAwakeRequested || powerPreferences.allows(snapshot.source)
+    }
 
     /// Process-lifetime prompt history, not installation or restoration proof.
     /// Refresh and removal must not reset it. An explicit Install/Repair action
@@ -1262,9 +1305,24 @@ final class PowerController: ObservableObject {
         hasObservedReadyHelper || automaticHelperPreparationAttempted
     }
 
-    var errorMessage: String? { awaitingStartVerification ? nil : alert?.message }
+    var errorMessage: String? { awaitingStartVerification || checkingSleepAfterSession ? nil : alert?.message }
     var awaitingStartVerification: Bool {
         startVerificationTask != nil && canWaitForStartVerification
+    }
+    var awaitingHeartbeatRollbackVerification: Bool {
+        heartbeatRollbackVerificationTask != nil
+    }
+
+    /// A definite failure still needs its own recovery action. Only a pending
+    /// verification can trade the warning for quieter automatic progress.
+    var checkingSleepAfterSession: Bool {
+        guard awaitingHeartbeatRollbackVerification, operationPhase == .recoveryRequired,
+              snapshot.helperReady, snapshot.ownedSessionID == nil, !restoreRequiresHelperRepair else { return false }
+        if snapshot.helperRecoveryRequired {
+            guard let reason = snapshot.helperStatus?.reason else { return false }
+            return reason == "containment-pending" || reason.hasSuffix("-rollback-unverified")
+        }
+        return true
     }
 
     // A successful challenge records proof before the main actor releases
@@ -1340,6 +1398,7 @@ final class PowerController: ObservableObject {
             restoreRequiresRepair: restoreRequiresHelperRepair,
             requiresExplicitHelperPreparation: requiresExplicitHelperPreparation,
             awaitingStartVerification: awaitingStartVerification,
+            checkingSleepAfterSession: checkingSleepAfterSession,
             quitAfterVerification: quitAfterVerification
         )
     }
@@ -1362,6 +1421,10 @@ final class PowerController: ObservableObject {
     // 45-second live acceptance deadline. User-invoked restore/preparation
     // operations retain their existing, shorter bounds.
     nonisolated private static let helperRollbackVerificationTimeout: TimeInterval = 30
+    // A heavily loaded helper can take minutes to publish its terminal state.
+    // Keep reads bounded and faster than the status projection's freshness window.
+    nonisolated private static let heartbeatRollbackWatchDuration: Duration = .seconds(600)
+    nonisolated private static let heartbeatRollbackProbeInterval: Duration = .seconds(5)
 
     private var refreshTimer: Timer?
     private var heartbeat: SessionHeartbeatCoordinator?
@@ -1369,8 +1432,12 @@ final class PowerController: ObservableObject {
     private var cleanupOwnership: RemoteAuthorityCleanupOwnership?
     private var pendingStartWork: Task<Void, Never>?
     private var terminalCleanup: Task<Void, Never>?
+    private var autoStop: Task<Void, Never>?
+    private let timeLimit: SessionAutoStop
+    private let sessionClock: SessionAutoStopClock
     private var startReadbackInFlight = false
     @Published private var startVerificationTask: Task<Void, Never>?
+    @Published private var heartbeatRollbackVerificationTask: Task<Void, Never>?
     @Published private var deferredQuit: (owner: RemoteAuthorityCleanupOwnership, epoch: Int)?
     private var sessionWasAcknowledged = false
     private var sessionWasPresentedActive = false
@@ -1384,9 +1451,11 @@ final class PowerController: ObservableObject {
     }
     private var pendingTerminationReply: PendingTerminationReply?
     private var startRequestID: UUID?
+    private var immediateStartID: UUID?
     private let snapshotProviders: SnapshotProviderBox
     private let sideEffects: PowerControllerSideEffects
     private let safeRollbackWaiter: @Sendable () -> PowerSnapshot
+    private let heartbeatRollbackWaiter: @Sendable (RemoteAuthorityCleanupOwnership?) -> PowerSnapshot
     private let restoreVerificationWaiter: @Sendable () -> PowerSnapshot
     private let announcementHandler: (String) -> Void
     private var refreshInFlight = false
@@ -1419,13 +1488,7 @@ final class PowerController: ObservableObject {
         ) -> PowerControllerInventoryFixtureResult)? = nil,
         inventoryInvalidator: (@Sendable () -> Void)? = nil,
         sideEffects: PowerControllerSideEffects,
-        safeRollbackWaiter: @escaping @Sendable () -> PowerSnapshot = {
-            PowerController.waitForSnapshot(
-                timeout: PowerController.helperRollbackVerificationTimeout,
-                ownedSessionID: nil,
-                condition: PowerController.isVerifiedSafeIdle
-            )
-        },
+        safeRollbackWaiter: (@Sendable () -> PowerSnapshot)? = nil,
         restoreVerificationWaiter: @escaping @Sendable () -> PowerSnapshot = {
             PowerController.waitForSnapshot(
                 timeout: PowerController.restoreTimeout,
@@ -1433,6 +1496,7 @@ final class PowerController: ObservableObject {
                 condition: PowerController.isVerifiedSafeIdle
             )
         },
+        autoStopClock: SessionAutoStopClock = .continuous,
         announcementHandler: @escaping (String) -> Void = { message in
             NSAccessibility.post(
                 element: NSApplication.shared,
@@ -1461,8 +1525,11 @@ final class PowerController: ObservableObject {
             snapshotProviders = SnapshotProviderBox()
         }
         self.sideEffects = sideEffects
-        self.safeRollbackWaiter = safeRollbackWaiter
+        self.safeRollbackWaiter = safeRollbackWaiter ?? { Self.waitForRollback(owner: nil) }
+        self.heartbeatRollbackWaiter = { owner in safeRollbackWaiter?() ?? Self.waitForRollback(owner: owner) }
         self.restoreVerificationWaiter = restoreVerificationWaiter
+        self.sessionClock = autoStopClock
+        self.timeLimit = SessionAutoStop(clock: autoStopClock)
         self.announcementHandler = announcementHandler
         // The helper restores on restart and never resumes a prior session.
         // Merely launching the GUI must not send a privileged restore request.
@@ -1479,9 +1546,8 @@ final class PowerController: ObservableObject {
             refreshTimer = nil
             return
         }
-        // A hidden heartbeat observation has no progress indicator and may
-        // carry pending inventory. Opening the panel supersedes it, while
-        // ordinary in-flight inspections can still serve the visible panel.
+        // A background observation may carry pending inventory. Opening the
+        // panel supersedes it. Ordinary in-flight inspections can be reused.
         if !refreshInFlight || !isChecking { refresh() }
         guard refreshTimer == nil else { return }
         refreshTimer = Timer.scheduledTimer(
@@ -1490,7 +1556,7 @@ final class PowerController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.refreshTimer != nil, !self.isBusy, !self.refreshInFlight else { return }
-                self.refresh()
+                self.refreshPresentation()
             }
         }
         refreshTimer?.tolerance = 3
@@ -1565,7 +1631,7 @@ final class PowerController: ObservableObject {
         refresh(forceFresh: true)
     }
 
-    func setKeepAwakeEnabled(_ enabled: Bool) {
+    func setKeepAwakeEnabled(_ enabled: Bool, requireCurrentSource: Bool = false) {
         if !enabled {
             keepAwakeRequested = false
             startAfterHelperPreparation = false
@@ -1587,7 +1653,56 @@ final class PowerController: ObservableObject {
             return
         }
         keepAwakeRequested = true
-        startSession()
+        startSession(requireCurrentSource: requireCurrentSource)
+    }
+
+    func setAutoStop(after seconds: TimeInterval?) {
+        guard !expireAutoStopIfNeeded() else { return }
+        guard let seconds else {
+            if timeLimit.replace(with: nil) {
+                clearAutoStop()
+            } else {
+                expireAutoStopIfNeeded()
+            }
+            return
+        }
+        guard seconds.isFinite, seconds > 0, seconds <= 4 * 60 * 60, canSetAutoStop else { return }
+        let alarm = SessionAutoStop.Alarm(deadline: sessionClock.now().advanced(by: .seconds(seconds)))
+        guard timeLimit.replace(with: alarm) else { expireAutoStopIfNeeded(); return }
+        // The wall clock only supplies a display time. The continuous deadline
+        // spans pauses, sleep, and changes of the active helper generation.
+        autoStop?.cancel()
+        autoStopDate = Date().addingTimeInterval(seconds)
+        autoStop = Task.detached { [weak self, timeLimit] in
+            guard await timeLimit.wait(for: alarm) else { return }
+            await self?.expireAutoStopIfNeeded()
+        }
+        if !keepAwakeRequested {
+            setKeepAwakeEnabled(true, requireCurrentSource: true)
+            if !keepAwakeRequested { clearAutoStop() }
+        }
+    }
+
+    private func clearAutoStop() {
+        guard let autoStop else { return }
+        timeLimit.disarm()
+        self.autoStop = nil
+        autoStop.cancel()
+        autoStopDate = nil
+    }
+
+    @discardableResult
+    private func expireAutoStopIfNeeded() -> Bool {
+        guard autoStop != nil, timeLimit.isDue else { return false }
+        setKeepAwakeEnabled(false)
+        return true
+    }
+
+    func setPowerPolicy(_ policy: SessionPowerPolicy) {
+        var preferences = powerPreferences
+        preferences.allowPluggedInKeepAwake = policy.pluggedIn
+        preferences.allowBatteryKeepAwake = policy.onBattery
+        saveSourcePreferences(preferences)
     }
 
     func setAllowPluggedInKeepAwake(_ enabled: Bool) {
@@ -1651,6 +1766,7 @@ final class PowerController: ObservableObject {
               operationPhase == .idle, cleanupOwnership == nil,
               activeRefreshPurpose == nil, pendingRefresh?.purpose == nil
         else { return }
+        guard !expireAutoStopIfNeeded() else { return }
         // An unavailable source or failed check cancels intent. A later good
         // reading must never silently restart a faulted request.
         guard next.source.isKnown, next.canStartSessionOnKnownSource,
@@ -1665,7 +1781,7 @@ final class PowerController: ObservableObject {
         generation: Int,
         forceFresh: Bool,
         purpose: RefreshPurpose?,
-        projectionOnly: Bool = false
+        read: PresentationRead = .inspection
     ) {
         refreshAttempt &+= 1
         let attempt = refreshAttempt
@@ -1678,7 +1794,7 @@ final class PowerController: ObservableObject {
         snapshotProviders.load(
             ownedSessionID: ownedSessionID,
             forceFresh: forceFresh,
-            projectionOnly: projectionOnly,
+            read: read,
             fastCompletion: { next in
                 Task { @MainActor in
                     self.publishFastRefresh(
@@ -1714,6 +1830,9 @@ final class PowerController: ObservableObject {
               epoch == sessionEpoch,
               generation == refreshGeneration
         else { return }
+        // A quiet observation fell back to an ordinary inspection. Lock edits
+        // while the remaining checks resolve. Stop stays available.
+        if !isChecking { isChecking = true }
         snapshot = applySavedPreferences(from: next)
         reconcileRollbackVerificationFailure(after: snapshot)
         reconcileAcknowledgedSessionPresentation()
@@ -1781,9 +1900,11 @@ final class PowerController: ObservableObject {
             && terminalSnapshot.desiredStateTruth == .valid
             && terminalSnapshot.activationLeaseTruth == .missing
             && terminalSnapshot.activationLease == nil
-        if !terminalSnapshot.source.isKnown || !terminalSnapshot.sleepDisabledVerified
+        let withdrawsIntent = !terminalSnapshot.source.isKnown || !terminalSnapshot.sleepDisabledVerified
             || (terminalSnapshot.installationInventoryIndeterminate && !pendingInitialPreparation)
-            || terminalSnapshot.helperRecoveryRequired {
+            || terminalSnapshot.helperRecoveryRequired
+        let stopTimedSession = withdrawsIntent && autoStop != nil && activeSessionID != nil
+        if withdrawsIntent && !stopTimedSession {
             keepAwakeRequested = false
         }
         let previousStatus = snapshot.statusTitle
@@ -1794,6 +1915,12 @@ final class PowerController: ObservableObject {
         reconcileAcknowledgedSessionPresentation()
         let purpose = activeRefreshPurpose
         activeRefreshPurpose = nil
+        // A withdrawn timed request must stop its owned generation before
+        // clearing the deadline. Otherwise it could keep renewing untimed.
+        if stopTimedSession {
+            setKeepAwakeEnabled(false)
+            return
+        }
         switch purpose {
         case let .some(.start(requestID)):
             continueStart(requestID: requestID, freshSnapshot: terminalSnapshot)
@@ -1973,16 +2100,18 @@ final class PowerController: ObservableObject {
         if shouldStart { startSession() }
     }
 
-    func startSession() {
+    func startSession(requireCurrentSource: Bool = false) {
         guard !terminationInvalidated,
               !isBusy,
               !isChecking,
               operationPhase == .idle,
               cleanupOwnership == nil
         else { return }
+        guard !expireAutoStopIfNeeded() else { return }
         keepAwakeRequested = true
         let requestID = UUID()
         startRequestID = requestID
+        immediateStartID = requireCurrentSource ? requestID : nil
         isBusy = true
         operationPhase = .starting
         alert = nil
@@ -1998,14 +2127,21 @@ final class PowerController: ObservableObject {
               startRequestID == requestID,
               isStarting
         else { return }
+        guard !expireAutoStopIfNeeded() else { return }
         guard let powerPolicy = powerPreferences.sessionPowerPolicy,
               freshSnapshot.source.isKnown else {
             finishRejectedStart("Keep Mac awake could not verify a selected power source. Protection remains off.")
             return
         }
 
+        // A hidden shortcut or timed start must either start immediately or
+        // explain why it cannot. Only the visible switch opts into waiting.
+        if immediateStartID == requestID && !powerPreferences.allows(freshSnapshot.source) {
+            finishRejectedStart("Power changed. Select the current source or Both to start now.")
+            return
+        }
         if !freshSnapshot.helperReady || freshSnapshot.legacyResiduePresent {
-            guard !requiresExplicitHelperPreparation,
+            guard immediateStartID != requestID, autoStop == nil, !requiresExplicitHelperPreparation,
                   freshSnapshot.canPrepareHelper, freshSnapshot.sleepDisabledVerified,
                   Self.hasNoOwnedSession(freshSnapshot) else {
                 finishRejectedStart(PowerControllerDisplayContract.setupDetail(
@@ -2071,6 +2207,8 @@ final class PowerController: ObservableObject {
         // controls responsive and let cancellation join this work before
         // restoring or verifying idle. A queued write cannot outlive its owner.
         let effects = sideEffects
+        let window = HelperBeginWindow(timeLimit: timeLimit)
+        timeLimit.bind { [weak window] in window?.cancel() }
         pendingStartWork = Task.detached(priority: .userInitiated) { [self] in
             guard !Task.isCancelled else { return }
             do {
@@ -2092,6 +2230,7 @@ final class PowerController: ObservableObject {
             // A cancellation during the preference write never reaches XPC.
             let authorized = await MainActor.run {
                 guard canContinueStart(requestID, generation: generation) else { return false }
+                guard !expireAutoStopIfNeeded() else { return false }
                 guard keepAwakeRequested else {
                     cancelPendingStart()
                     return false
@@ -2108,7 +2247,7 @@ final class PowerController: ObservableObject {
             let result: Result<PowerControllerLeaseIssueResolution, Error>
             do {
                 if let issue = effects.issueLeaseWithPolicy {
-                    result = .success(try await issue(sessionID, powerPolicy))
+                    result = .success(try await issue(sessionID, powerPolicy, window))
                 } else {
                     result = .success(try effects.issueLease(sessionID))
                 }
@@ -2144,6 +2283,7 @@ final class PowerController: ObservableObject {
         let sessionID = cleanupOwner.sessionID
         guard canContinueStart(requestID, generation: cleanupOwner.generation),
               activeSessionID == sessionID, cleanupOwnership === cleanupOwner else { return }
+        guard !expireAutoStopIfNeeded() else { return }
         pendingStartWork = nil
         guard keepAwakeRequested else { cancelPendingStart(); return }
         switch result {
@@ -2970,8 +3110,12 @@ final class PowerController: ObservableObject {
             sessionID: sessionID,
             initialLeaseExpiresMonotonic: initialLeaseExpiresMonotonic,
             initiallyAcknowledged: true,
-            eventDrivenObservation: powerSourceRunLoopSource != nil
+            eventDrivenObservation: powerSourceRunLoopSource != nil,
+            timeLimit: timeLimit
         )
+        timeLimit.bind { [weak coordinator] in
+            _ = coordinator?.stopInBackground(reason: "user-end")
+        }
     }
 
     nonisolated private static func acceptsHeartbeatCallback(
@@ -2990,6 +3134,7 @@ final class PowerController: ObservableObject {
             activeSessionID: activeSessionID,
             currentEpoch: sessionEpoch
         ) else { return }
+        guard !expireAutoStopIfNeeded() else { return }
         let firstAcknowledgement = !sessionWasAcknowledged
         sessionWasAcknowledged = true
         if firstAcknowledgement {
@@ -2997,19 +3142,23 @@ final class PowerController: ObservableObject {
             startRequestID = nil
         }
         reconcileAcknowledgedSessionPresentation()
-        // Only a healthy, already presented generation can skip an inventory
-        // request. A real refresh, panel open or authority change supersedes
-        // the observation through the usual attempt, generation and epoch.
-        if !firstAcknowledgement, sessionWasPresentedActive,
-           authenticatedOwnedSessionID == sessionID,
-           refreshTimer == nil, !refreshInFlight, !isChecking, !isBusy,
-           operationPhase == .idle, snapshot.sessionActive, !snapshot.hasCriticalSafetyIssue,
-           snapshotProviders.activePresentationSnapshot != nil {
-            refreshGeneration &+= 1
-            launchRefresh(generation: refreshGeneration, forceFresh: false, purpose: nil, projectionOnly: true)
-        } else {
+        if firstAcknowledgement { refresh() } else { refreshPresentation() }
+    }
+
+    /// A healthy renewal needs one fresh native read. Do not disable editing
+    /// or reload installation data twice just because the panel is visible.
+    /// A user action still supersedes this read by generation or session epoch.
+    private func refreshPresentation() {
+        guard sessionWasPresentedActive, let id = authenticatedOwnedSessionID,
+              snapshot.ownedSessionID == id, !refreshInFlight, !isChecking, !isBusy,
+              operationPhase == .idle, snapshot.sessionActive, !snapshot.hasCriticalSafetyIssue,
+              snapshotProviders.activePresentationSnapshot != nil else {
             refresh()
+            return
         }
+        refreshGeneration &+= 1
+        launchRefresh(generation: refreshGeneration, forceFresh: false, purpose: nil,
+                      read: refreshTimer == nil ? .hiddenRenewal : .visibleRenewal)
     }
 
     private func reconcileAcknowledgedSessionPresentation() {
@@ -3075,49 +3224,49 @@ final class PowerController: ObservableObject {
                 ? "Power source changed. Restoring normal sleep before pausing Keep Mac awake."
                 : "Keep Mac awake ended. Restoring normal sleep."
         )
-        let safeRollbackWaiter = safeRollbackWaiter
+        let heartbeatRollbackWaiter = heartbeatRollbackWaiter
         let snapshotProviders = snapshotProviders
         Task.detached {
             let next = await Self.rollbackSnapshot(
-                for: expectedOwner, snapshotProviders: snapshotProviders, waiter: safeRollbackWaiter
+                for: expectedOwner, snapshotProviders: snapshotProviders,
+                waiter: { heartbeatRollbackWaiter(expectedOwner) }
             )
             await MainActor.run {
                 guard self.sessionEpoch == terminationEpoch, self.activeSessionID == nil else { return }
-                self.snapshot = self.applySavedPreferences(from: next)
-                if !next.source.isKnown || !next.sleepDisabledVerified {
+                // A concurrent refresh may already have accepted this owner's
+                // proof. The older waiter must not reopen that resolved error.
+                let verifiedByRefresh = expectedOwner?.requiresSafetyResolution == false
+                    && self.cleanupOwnership == nil
+                let observed = verifiedByRefresh ? self.snapshot : next
+                self.snapshot = self.applySavedPreferences(from: observed)
+                if !observed.source.isKnown || !observed.sleepDisabledVerified {
                     self.keepAwakeRequested = false
                 }
-                guard Self.hasNoOwnedSession(next) else {
-                    self.keepAwakeRequested = false
-                    self.alert = .rollbackVerificationFailure(reason: reason)
-                    self.announce(self.errorMessage ?? "Restore required before continuing.")
-                    self.operationPhase = .recoveryRequired
-                    self.isBusy = false
-                    self.resolveRestorationTerminationReply(false, expectedID: nil)
-                    return
-                }
-                let restored = self.provesCompleteRollback(next, for: expectedOwner)
+                let detached = Self.hasNoOwnedSession(observed)
+                let restored = detached && (verifiedByRefresh || self.provesCompleteRollback(observed, for: expectedOwner))
                 if restored {
-                    self.releaseCleanupOwnership(expectedOwner, afterSafeSnapshot: next)
+                    self.releaseCleanupOwnership(expectedOwner, afterSafeSnapshot: observed)
                     self.alert = nil
                     self.announce("Protection off. System sleep has been restored.")
                     self.operationPhase = .idle
                 } else {
                     self.keepAwakeRequested = false
                     self.alert = .rollbackVerificationFailure(reason: reason)
-                    self.announce(self.errorMessage ?? "Restore required before continuing.")
                     // Keep the primary action aligned with the retained cleanup
                     // owner. Publishing Start here creates a silent no-op because
                     // startSession must reject while cleanup ownership remains.
                     self.operationPhase = .recoveryRequired
+                    if let expectedOwner { self.scheduleHeartbeatRollbackVerification(for: expectedOwner) }
+                    self.announce(self.errorMessage ?? self.displayedStatus.accessibilityState)
                 }
                 self.isBusy = false
                 self.resolveRestorationTerminationReply(restored, expectedID: nil)
+                guard detached else { return }
                 if preserveIntent && self.keepAwakeRequested {
                     // The rollback waiter supplies dynamic proof only. A fresh
                     // installation check must authorize the next generation.
                     self.refresh(forceFresh: true)
-                } else if next.installationInventoryPending {
+                } else if observed.installationInventoryPending {
                     self.refresh()
                 }
             }
@@ -3403,17 +3552,61 @@ final class PowerController: ObservableObject {
         return waiter()
     }
 
+    private func scheduleHeartbeatRollbackVerification(for owner: RemoteAuthorityCleanupOwnership) {
+        guard heartbeatRollbackVerificationTask == nil, cleanupOwnership === owner else { return }
+        let epoch = sessionEpoch
+        let clock = sessionClock
+        let deadline = clock.now().advanced(by: Self.heartbeatRollbackWatchDuration)
+        let providers = snapshotProviders
+        heartbeatRollbackVerificationTask = Task { [weak self, weak owner] in
+            while !Task.isCancelled {
+                let nextCheck = min(clock.now().advanced(by: Self.heartbeatRollbackProbeInterval), deadline)
+                do { try await clock.sleepUntil(nextCheck) } catch { break }
+                guard !Task.isCancelled, let self, let owner, self.sessionEpoch == epoch,
+                      self.cleanupOwnership === owner, self.operationPhase == .recoveryRequired else { return }
+
+                let generation = self.refreshGeneration
+                let previousObservation = self.snapshot.checkedAt
+                let next = await Task.detached { providers.detachedSnapshot() }.value
+                guard !Task.isCancelled, self.sessionEpoch == epoch, self.cleanupOwnership === owner else { return }
+                if self.refreshGeneration == generation, self.snapshot.checkedAt == previousObservation,
+                   owner.provesFullRollback(next) {
+                    self.snapshot = self.applySavedPreferences(from: next)
+                    self.reconcileRollbackVerificationFailure(after: self.snapshot)
+                    if self.cleanupOwnership == nil {
+                        if next.installationInventoryPending || self.refreshInFlight { self.refresh() }
+                        return
+                    }
+                }
+                if clock.now() >= deadline { break }
+            }
+            guard !Task.isCancelled, let self, self.sessionEpoch == epoch else { return }
+            self.stopHeartbeatRollbackVerification()
+            self.announce(self.errorMessage ?? "Restore required before continuing.")
+        }
+    }
+
+    private func stopHeartbeatRollbackVerification() {
+        guard let task = heartbeatRollbackVerificationTask else { return }
+        task.cancel()
+        heartbeatRollbackVerificationTask = nil
+    }
+
     // All authoritative refresh callers (bootstrap, the 30-second timer,
     // power-source notifications, and manual Refresh) converge through this
     // one reconciliation point. It deliberately clears no generic operation
     // error and refuses to act while any newer local session exists.
     private func reconcileRollbackVerificationFailure(after snapshot: PowerSnapshot) {
+        let owner = cleanupOwnership
         guard activeSessionID == nil,
-              provesCompleteRollback(snapshot, for: cleanupOwnership)
+              provesCompleteRollback(snapshot, for: owner)
         else { return }
 
         let shouldQuit = quitAfterVerification && operationPhase == .recoveryRequired
-        releaseCleanupOwnership(cleanupOwnership, afterSafeSnapshot: snapshot)
+        if let owner {
+            owner.markSafeIdleProven()
+            cleanupOwnership = nil
+        }
         restoreRequiresHelperRepair = false
 
         switch alert {
@@ -3444,7 +3637,7 @@ final class PowerController: ObservableObject {
     }
 
     func powerEnvironmentChanged() {
-        heartbeat?.requestObservation()
+        if !expireAutoStopIfNeeded() { heartbeat?.requestObservation() }
         refresh()
     }
 
@@ -3601,6 +3794,12 @@ final class PowerController: ObservableObject {
 
     nonisolated private static func hasNoOwnedSession(_ candidate: PowerSnapshot) -> Bool {
         candidate.ownedSessionID == nil
+    }
+
+    nonisolated private static func waitForRollback(owner: RemoteAuthorityCleanupOwnership?) -> PowerSnapshot {
+        waitForSnapshot(timeout: helperRollbackVerificationTimeout, ownedSessionID: nil) { snapshot in
+            owner?.provesFullRollback(snapshot) ?? isVerifiedSafeIdle(snapshot)
+        }
     }
 
     nonisolated private static func waitForSnapshot(

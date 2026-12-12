@@ -596,7 +596,9 @@ public extension ContainedProcessRunner {
         case failed(Int32)
     }
 
-    private static func cleanupObservation(_ receipt: ContainedProcessReceipt) -> ContainedProcessCleanupMachine.Observation {
+    /// Non-consuming kernel evidence. An exited child is still present until
+    /// its parent reaps it. Only a fresh empty inventory can prove extinction.
+    static func cleanupObservation(_ receipt: ContainedProcessReceipt) -> ContainedProcessCleanupMachine.Observation {
         cleanupObservation(
             receipt,
             inspectProcess: cleanupProcessEvidence,

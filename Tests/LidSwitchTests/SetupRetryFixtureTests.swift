@@ -194,7 +194,7 @@ final class SetupRetryFixtureTests: XCTestCase {
             { fixture.record($0) }, administratorResult: { fixture.administer($0) }
         )
         effects.writePowerPreferences = { fixture.savePreferences($0) }
-        effects.issueLeaseWithPolicy = { _, _ in
+        effects.issueLeaseWithPolicy = { _, _, _ in
             fixture.record("begin")
             return .authorityMayRemain("unexpected-setup-activation")
         }
