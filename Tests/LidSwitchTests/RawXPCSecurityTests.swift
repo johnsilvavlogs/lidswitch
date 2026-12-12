@@ -369,6 +369,118 @@ final class RawXPCSecurityTests: XCTestCase {
         XCTAssertNotEqual(authority.handle(connection: 1, operation: 1, sessionID: userSession).result, 0)
     }
 
+    func testDeadlineReachedDuringNativeReadCannotRenewReconnectReportActiveOrRearm() throws {
+        enum Action: CaseIterable { case renew, reconnect, snapshot, repair, repairRecheck, finalReply }
+        for action in Action.allCases {
+            let fixture = try AuthorityFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            let clock = SecurityBox<TimeInterval>(100)
+            let authority = HelperSessionAuthority(
+                configuration: fixture.configuration, power: fixture.power,
+                recoveryStoreFactory: fixture.recoveryStoreFactory,
+                statusProjectionWriter: fixture.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let session = UUID()
+            let started = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue),
+                                           sessionID: session, powerPolicy: .all)
+            XCTAssertEqual(started.result, 0)
+            XCTAssertEqual(started.expiryMonotonic, 130)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+            if action == .reconnect { authority.connectionInvalidated(1) }
+            if action == .repair || action == .repairRecheck { fixture.power.disabled = false }
+            fixture.power.setCalls.removeAll()
+            // Advance during the power read, after the first deadline check.
+            // For an unbound owner the shorter reconnect grace wins.
+            let cutoff = action == .reconnect ? 112.0 : started.expiryMonotonic
+            clock.withValue { $0 = cutoff - 0.001 }
+            var reads = 0
+            fixture.power.afterReadingOverride = { _ in
+                reads += 1
+                if reads == (action == .repairRecheck || action == .finalReply ? 2 : 1) {
+                    clock.withValue { $0 = cutoff }
+                }
+            }
+            let reply: AuthorityReply
+            switch action {
+            case .renew, .finalReply:
+                reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_RENEW.rawValue), sessionID: session)
+            case .reconnect:
+                reply = authority.handle(connection: 2, operation: UInt32(LS_OPERATION_RECONNECT.rawValue), sessionID: session)
+            case .snapshot:
+                reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID: session)
+            case .repair, .repairRecheck:
+                authority.reconcileForTesting()
+                XCTAssertFalse(fixture.power.setCalls.contains("sleep=1"))
+                XCTAssertFalse(fixture.store.privateLedger(RecoveryAuthorityStore.reservationBasename)?.contains(session) == true)
+                reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_SNAPSHOT.rawValue), sessionID: session)
+            }
+            XCTAssertEqual(reply.state, 2, "\(action)")
+            XCTAssertEqual(reply.expiryMonotonic, 0, "\(action)")
+            XCTAssertEqual(reply.reason, action == .reconnect ? "reconnect-expired" : "expired", "\(action)")
+            XCTAssertEqual(fixture.power.disabled, false, "\(action)")
+            XCTAssertEqual(fixture.power.ac, 10, "\(action)")
+            XCTAssertEqual(fixture.power.battery, 12, "\(action)")
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing, "\(action)")
+            XCTAssertEqual(fixture.store.proof()?.sessionID, session, "\(action)")
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        }
+    }
+
+    func testRenewalCrossingExpiryDuringPublicationRestoresTheSameSession() throws {
+        for expireBeforeRename in [true, false] {
+            let fixture = try AuthorityFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            let clock = SecurityBox<TimeInterval>(100)
+            var publications = 0
+            var checkedCommit = false
+            let authority = HelperSessionAuthority(
+                configuration: fixture.configuration, power: fixture.power,
+                appliedStatePublish: { state, store, transaction, mayCommit in
+                    publications += 1
+                    guard publications == 2 else {
+                        return store.publishApplied(state, transaction, mayCommit: mayCommit)
+                    }
+                    let previous = store.appliedRecord()
+                    let outcome = store.publishApplied(state, transaction) {
+                        checkedCommit = true
+                        if expireBeforeRename { clock.withValue { $0 = 130 } }
+                        return mayCommit()
+                    }
+                    if expireBeforeRename {
+                        XCTAssertEqual(outcome, .notPublished(.withdrawn))
+                        XCTAssertEqual(store.appliedRecord(), previous)
+                    } else {
+                        XCTAssertTrue(outcome.isVerified)
+                        clock.withValue { $0 = 130 }
+                    }
+                    return outcome
+                },
+                recoveryStoreFactory: fixture.recoveryStoreFactory,
+                statusProjectionWriter: fixture.statusProjectionWriter,
+                monotonicNow: { clock.value }, peerIsLive: { _ in true },
+                bootIdentity: { Self.fixtureBootID }, timerStarter: { _ in NSObject() }
+            )
+            XCTAssertEqual(authority.prepareBeforeListening(), .ready)
+            let session = UUID()
+            let started = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_BEGIN.rawValue), sessionID: session)
+            XCTAssertEqual(started.expiryMonotonic, 130)
+            clock.withValue { $0 = 108 }
+            let reply = authority.handle(connection: 1, operation: UInt32(LS_OPERATION_RENEW.rawValue), sessionID: session)
+            XCTAssertTrue(checkedCommit)
+            XCTAssertEqual(reply.reason, "expired")
+            XCTAssertEqual(reply.state, 2)
+            XCTAssertEqual(reply.expiryMonotonic, 0)
+            XCTAssertEqual(fixture.store.appliedRecord(), .missing)
+            XCTAssertEqual(fixture.store.proof()?.sessionID, session)
+            XCTAssertEqual(fixture.power.disabled, false)
+            XCTAssertEqual(fixture.power.ac, 10)
+            XCTAssertTrue(StatusProjectionDispatcher.waitForIdleForTesting())
+        }
+    }
+
     func testRenewalPublishesExactReconnectExpiry() throws {
         let fixture = try AuthorityFixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
@@ -392,9 +504,9 @@ final class RawXPCSecurityTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let writes = SecurityBox(0)
         let authority = HelperSessionAuthority(configuration: fixture.configuration, power: fixture.power,
-                                               appliedStatePublish: { state, store, transaction in
+                                               appliedStatePublish: { state, store, transaction, mayCommit in
             let shouldFail = writes.withValue { count -> Bool in count += 1; return count > 1 }
-            return shouldFail ? .notPublished(.finalMetadata) : store.publishApplied(state, transaction)
+            return shouldFail ? .notPublished(.finalMetadata) : store.publishApplied(state, transaction, mayCommit: mayCommit)
         }, recoveryStoreFactory: fixture.recoveryStoreFactory,
            statusProjectionWriter: fixture.statusProjectionWriter)
         XCTAssertEqual(authority.prepareBeforeListening(), .ready)
@@ -1020,8 +1132,8 @@ final class RawXPCSecurityTests: XCTestCase {
         let authority = HelperSessionAuthority(
             configuration: fixture.configuration,
             power: fixture.power,
-            appliedStatePublish: { state, store, transaction in
-                let durable = store.publishApplied(state, transaction)
+            appliedStatePublish: { state, store, transaction, mayCommit in
+                let durable = store.publishApplied(state, transaction, mayCommit: mayCommit)
                 return durable.isVerified ? .publishedButUnverified(.finalMetadata) : durable
             },
             recoveryStoreFactory: fixture.recoveryStoreFactory,
@@ -1172,9 +1284,9 @@ final class RawXPCSecurityTests: XCTestCase {
         let authority = HelperSessionAuthority(
             configuration: fixture.configuration,
             power: fixture.power,
-            appliedStatePublish: { state, store, transaction in
+            appliedStatePublish: { state, store, transaction, mayCommit in
                 publicationCalls += 1
-                return store.publishApplied(state, transaction)
+                return store.publishApplied(state, transaction, mayCommit: mayCommit)
             },
             recoveryStoreFactory: { _ in selectedStore },
             statusProjectionWriter: fixture.statusProjectionWriter,
@@ -1231,7 +1343,7 @@ final class RawXPCSecurityTests: XCTestCase {
         let authority = HelperSessionAuthority(
             configuration: fixture.configuration,
             power: fixture.power,
-            appliedStatePublish: { _, _, _ in
+            appliedStatePublish: { _, _, _, _ in
                 XCTFail("withdrawn BEGIN reached publication")
                 return .notPublished(.parser)
             },
@@ -1280,8 +1392,8 @@ final class RawXPCSecurityTests: XCTestCase {
             let authority = HelperSessionAuthority(
                 configuration: fixture.configuration,
                 power: fixture.power,
-                appliedStatePublish: { state, store, transaction in
-                    let result = store.publishApplied(state, transaction)
+                appliedStatePublish: { state, store, transaction, mayCommit in
+                    let result = store.publishApplied(state, transaction, mayCommit: mayCommit)
                     if stage.withdrawAfter == "publication" { permitted = false }
                     return result
                 },

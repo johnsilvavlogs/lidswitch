@@ -2050,9 +2050,12 @@ final class RecoveryAuthorityStore {
 
     func publishApplied(
         _ state: AppliedState,
-        _ transaction: VerifiedRootStateDirectory.Transaction
+        _ transaction: VerifiedRootStateDirectory.Transaction,
+        mayCommit: () -> Bool = { true }
     ) -> RecoveryPublicationOutcome {
-        publish(state.storagePayload, Self.appliedBasename, transaction) { AppliedState.parse($0) == state }
+        publish(state.storagePayload, Self.appliedBasename, transaction, mayCommit: mayCommit) {
+            AppliedState.parse($0) == state
+        }
     }
 
     func removeApplied(
@@ -2468,9 +2471,10 @@ final class RecoveryAuthorityStore {
         _ raw: String,
         _ basename: String,
         _ transaction: VerifiedRootStateDirectory.Transaction,
+        mayCommit: () -> Bool = { true },
         parser: @escaping (String) -> Bool
     ) -> RecoveryPublicationOutcome {
-        let result = transaction.publish(Data(raw.utf8), to: basename) { data in
+        let result = transaction.publish(Data(raw.utf8), to: basename, mayCommit: mayCommit) { data in
             guard let candidate = String(data: data, encoding: .utf8) else { return false }
             return parser(candidate)
         }

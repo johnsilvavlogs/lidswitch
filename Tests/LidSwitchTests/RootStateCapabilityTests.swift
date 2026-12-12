@@ -206,6 +206,31 @@ final class RootStateCapabilityTests: XCTestCase {
         XCTAssertEqual(BoundedFileReader.readUTF8(path: file.path, policy: policy, controls: earlyEOF), .failure(.changedDuringRead))
     }
 
+    func testCommitVetoAfterTemporaryBarrierPreservesOriginalAndRemovesTemporary() throws {
+        let fixture = try stateFixture(label: "commit-veto")
+        let original = Data("original".utf8)
+        let prior = lockedDirectory(fixture)
+        XCTAssertEqual(transact(prior) { $0.publish(original, to: "state") }, .published)
+        var events: [String] = []
+        let directory = lockedDirectory(fixture, operations: .init(
+            fileBarrier: { _ in events.append("flush"); return true },
+            directoryEntryBarrier: { _ in true },
+            rename: { _, _, _, _ in XCTFail("late rename"); return -1 },
+            unlink: { fd, name in Darwin.unlinkat(fd, name, 0) }, beforeQuarantineUnlink: { _, _ in }
+        ))
+        let before = try FileManager.default.contentsOfDirectory(atPath: fixture.path).sorted()
+        let result = transact(directory) {
+            $0.publish(Data("late".utf8), to: "state", mayCommit: {
+                events.append("veto")
+                return false
+            }, parser: { _ in XCTFail("unpublished bytes"); return false })
+        }
+        XCTAssertEqual(result, .notPublished(.withdrawn))
+        XCTAssertEqual(events, ["flush", "veto"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.path).sorted(), before)
+        XCTAssertEqual(try Data(contentsOf: fixture.appendingPathComponent("state")), original)
+    }
+
     func testPublicationStageMatrixMarksEveryPostRenameFailureUnverified() throws {
         let fixture = try stateFixture(label: "publish-stages")
         let payload = Data("payload".utf8)
