@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.5.1` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.6.0` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -15,10 +15,54 @@ A direct Option-click can turn a verified session off, cancel a paused request, 
 
 A timer uses a single cancellable sleep on a continuous clock. It belongs to the current request, including time paused, across source changes. Changing the timer replaces its deadline. Canceling removes the deadline while keeping the request on. Expiry takes priority over a late edit. A background task closes the pending start or stops the current heartbeat. Both the start and renewal paths check the deadline independently, even if the main thread or timer wake is delayed. Ordinary cleanup verifies restoration. The helper still enforces its own short lease and owner checks independently. Timers never authorize setup, revive a failed start or survive quitting the app.
 
+## Automatic resume
+
+Ordinary launches start off. After setup, an explicit **Resume automatically**
+request registers one bundled user LaunchAgent with ServiceManagement. Its
+label and signed arguments bind the selected power sources. The observer has
+no helper client. It observes termination of the installed GUI instance and
+checks for a replacement before requesting a quiet launch. Workspace-wide
+observation is limited to periods without an owner. Launches require a
+matching registration and user record. Logout cancels pending opens.
+Short-lived crashes have a bounded retry budget. Healthy operation requires
+no polling timer in the observer.
+
+An enabled login item can still fail to launch after an app update. Once
+its event handlers are ready, the observer holds a kernel lock for its
+source policy and build. The GUI verifies the lock owner's executable and
+subscribes to its exit, then rechecks the owner to catch exits during setup.
+The lock conveys no power or registration authority.
+
+The GUI allows 20 seconds for startup or for macOS to replace an exited
+observer. During a user-requested enrollment or source change, it can
+refresh the same enabled job once if the observer never appeared. It
+checks the exact saved request and macOS approval again before removal.
+Registration remains subject to macOS approval. Off cancels the operation.
+A passive launch or an exit after a healthy start cannot register a job.
+If startup still fails, LidSwitch stops future starts and leaves a verified
+current session alone.
+
+The installed app independently checks the approved source mask, private
+`automatic-resume` journal, stored preferences, last helper generation,
+selected timer baselines and current power. A detached authenticated
+`SNAPSHOT` with a new UUID must show idle and agree with the native readings.
+The journal reserves the new UUID before BEGIN and commits it on the first
+verified heartbeat. If the process dies mid-handoff, only the predecessor and
+that candidate can match. An old projection can identify an interruption.
+It cannot prove the helper is idle or replace the live checks.
+
+Explicit Off, Quit, a timer, helper maintenance and Restore withdraw consent.
+An ordinary `user-end` does not qualify for automatic restart. Orderly logout
+can retain the exact closing UUID. A source edit replaces the registration
+only after the old session ends and the new preference is saved. Missing
+readings back off and retry without opening an administrator prompt. An
+unrelated generation, conflicting registration or changed timer prevents a
+new session. The helper never restarts or extends an expired lease.
+
 ## Session flow
 
-1. The user prepares helper version `27` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
-2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only the source policy survives a relaunch.
+1. The user prepares helper version `30` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only an explicit automatic request can start a new session on relaunch.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
 5. The helper verifies the enrolled caller, process identity, session UUID, power source and settings. It saves both selected timer baselines, including zero, before applying an override.
@@ -199,6 +243,6 @@ The app groups routine renewals into five-minute summaries. At the entry limit, 
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.5.1`, `CFBundleVersion=27`, and helper version `27` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.6.0`, `CFBundleVersion=30`, and helper version `30` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.

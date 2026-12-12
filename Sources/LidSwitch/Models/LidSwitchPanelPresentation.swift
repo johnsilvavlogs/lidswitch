@@ -51,7 +51,7 @@ struct LidSwitchPanelPresentation: Equatable {
                 // END or cancellation of a paused request.
                 masterEnabled = !controller.isBusy
             } else {
-                masterEnabled = available && !noSources
+                masterEnabled = available && !noSources && !controller.automaticPhase.changing
                     && snapshot.source.isKnown && snapshot.sleepDisabledVerified
                     && !snapshot.sleepDisabled && !snapshot.restoreRequired
                     && snapshot.ownedSessionID == nil
@@ -68,6 +68,8 @@ struct LidSwitchPanelPresentation: Equatable {
         // In particular, do not render enabled controls whose controller setter
         // will reject the edit while a detached cleanup owner is retained.
         sourceChoicesEnabled = available && phase == .idle
+            && !controller.automaticPhase.changing && controller.automaticPhase != .verifying
+            && controller.automaticPhase != .approval
             && !snapshot.timerCheckPending
             && !snapshot.hasCriticalSafetyIssue && primary != .restoreSleep
             && !controller.restoreRequiresHelperRepair

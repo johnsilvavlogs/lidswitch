@@ -3,8 +3,8 @@
 ## Requirements
 
 - Apple Silicon Mac
-- macOS `27.2` build `26B123` for activation in this recovery release
-- Administrator access to install or remove the helper and to run explicit recovery
+- macOS `27.2` build `26B123` for activation
+- Administrator access to install, update, repair or remove the helper
 
 ## Install the manual build
 
@@ -14,10 +14,10 @@
 4. This build is ad-hoc signed and not notarized. If Gatekeeper blocks it, use **Open Anyway** in System Settings > Privacy & Security.
 5. Open LidSwitch. Protection is off.
 6. Choose **Install Helper**, **Update Helper**, or **Repair Helper** when offered, then approve the administrator prompt.
-7. Choose **Plugged in**, **On battery**, or both. Turn on **Keep Mac awake** and wait for **Awake** before closing the lid.
-8. Turn the switch off, or choose **Quit**, to restore sleep. Ordinary switching and quitting require no administrator prompt.
+7. Choose **Plugged in**, **On battery** or **Both**. For a single session, turn on **Keep Mac awake**. To start now and resume at login or after interruptions, turn on **Resume automatically**. If prompted, allow LidSwitch in Login Items.
+8. Wait for **Awake** before closing the lid. You can close the panel. To end protection and future starts, turn **Keep Mac awake** off or choose **Quit**.
 
-There is no login launch. Opening the app leaves protection off and preserves the source choices. Reconnecting power resumes protection only while the app remains open with Keep Mac awake on and that source selected.
+Automatic resume starts off. It works with the installed app in `/Applications` after helper setup. Choosing a timer cancels automatic resume. A paused session resumes when you return to a selected power source.
 
 ## Remove
 

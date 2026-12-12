@@ -47,11 +47,13 @@ test('safety and public-source trust claims are visible and bounded', async ({ p
   await expect(batteryCard).toBeVisible();
   await expect(batteryCard).toContainText('Protection continues between selected power sources.');
   await expect(batteryCard).toContainText('An unselected source pauses protection and restores normal sleep.');
-  await expect(batteryCard).toContainText('Protection resumes when you return to a selected source while LidSwitch remains open with Keep Mac awake on.');
-  await expect(page.locator('#safety')).toContainText('starts each new app launch with protection off');
+  await expect(batteryCard).toContainText('It resumes when you return to a selected source.');
+  await expect(page.locator('#safety')).toContainText('Automatic resume is off by default.');
+  await expect(page.locator('#install')).toContainText('allow it in Login Items if asked');
   const restoreCard = page.locator('#safety article').filter({ has: page.getByRole('heading', { name: 'Restore normal sleep' }) });
   await expect(restoreCard).toBeVisible();
   await expect(restoreCard).toContainText('Turn off Keep Mac awake or choose Quit to restore normal sleep.');
+  await expect(restoreCard).toContainText('Both actions cancel automatic resume. Setting a timer cancels it too.');
   await expect(restoreCard).toContainText('Remove Helper under Options.');
   await expect(page.getByRole('heading', { name: 'Source is public' })).toBeVisible();
 });
@@ -84,7 +86,8 @@ test('product preview has useful accessible context without bitmap scaling', asy
   await expect(productPreview).toBeVisible();
   await expect(productPreview).toHaveClass(/app-panel-preview/);
   await expect(productPreview).toHaveAccessibleName(/Keep Mac awake switched on and Awake while plugged in/);
-  await expect(productPreview).toHaveAccessibleName(/Both power sources are selected. Quick timers are available/);
+  await expect(productPreview).toHaveAccessibleName(/Both power sources are selected. Resume automatically is on. Quick timers are available/);
+  await expect(productPreview.getByText('Resume automatically', { exact: true })).toBeVisible();
   await expect(productPreview.getByText('Awake', { exact: true })).toBeVisible();
   await expect(productPreview.getByText('You can close the lid.', { exact: true })).toBeVisible();
   await expect(productPreview.getByText('On battery', { exact: true })).toBeVisible();

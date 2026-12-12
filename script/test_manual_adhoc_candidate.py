@@ -232,6 +232,17 @@ class ManualAdhocCandidateContractTests(unittest.TestCase):
             self.assertTrue(info["NSHighResolutionCapable"])
             self.assertEqual(info["NSPrincipalClass"], "NSApplication")
             self.assertEqual((bundle / "Contents" / "Resources" / "LidSwitchReleaseIdentity.json").read_bytes(), identity_bytes)
+            agents = bundle / "Contents" / "Library" / "LaunchAgents"
+            self.assertEqual(len(list(agents.iterdir())), 3)
+            for mask in (1, 2, 3):
+                label = f"com.johnsilva.LidSwitch.automatic.{mask}"
+                contents = plistlib.loads((agents / (label + ".plist")).read_bytes())
+                self.assertEqual(contents, {
+                    "Label": label, "BundleProgram": "Contents/MacOS/LidSwitch",
+                    "ProgramArguments": ["LidSwitch", "--automatic-agent", str(mask)],
+                    "LimitLoadToSessionType": "Aqua", "RunAtLoad": True,
+                    "KeepAlive": {"SuccessfulExit": False}, "ThrottleInterval": 15,
+                })
 
     def test_assembler_requires_prebuilt_held_outputs_and_envelope(self):
         self.assertEqual(manual.main([]), 65)

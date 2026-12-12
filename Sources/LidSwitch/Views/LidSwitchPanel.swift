@@ -16,6 +16,9 @@ struct LidPanelContent: Equatable {
     let selection: SessionPowerPolicy?
     let deadline: Date?
     let canSchedule: Bool
+    let automatic: AutomaticResumePhase
+    let checkingObserver: Bool
+    let canEnableAutomatic: Bool
     let maintenanceDisabled: Bool
     let showsRemoval: Bool
     let awaitingVerification: Bool
@@ -33,6 +36,9 @@ struct LidPanelContent: Equatable {
         selection = controller.powerPreferences.sessionPowerPolicy
         deadline = controller.autoStopDate
         canSchedule = controller.canSetAutoStop
+        automatic = controller.automaticPhase
+        checkingObserver = controller.checkingAutomaticObserver
+        canEnableAutomatic = controller.canEnableAutomaticResume
         maintenanceDisabled = controller.isBusy || controller.isChecking
         showsRemoval = controller.snapshot.helperArtifactsPresent || controller.snapshot.helperLoaded
         awaitingVerification = controller.awaitingStartVerification
@@ -130,11 +136,19 @@ struct LidSwitchPanel: View {
                                select: controller.setPowerPolicy)
                     .disabled(!panel.sourceChoicesEnabled)
 
+                if content.automatic != .unavailable &&
+                    (content.showsRemoval || content.automatic.canCancel) {
+                    automaticControl(content)
+                }
+
                 if summary.showsTimer {
                     LidSessionTimer(isOn: content.isOn,
                                     deadline: content.deadline,
                                     canSchedule: content.canSchedule,
                                     schedule: controller.setAutoStop)
+                        .help(content.automatic.selected
+                            ? "Setting a timer turns off automatic resume."
+                            : "Choose how long to keep your Mac awake.")
                 }
             }
             .padding(.horizontal, 4)
@@ -149,6 +163,57 @@ struct LidSwitchPanel: View {
         .padding(.top, 12)
         .padding(.bottom, 10)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func automaticControl(_ content: LidPanelContent) -> some View {
+        let phase = content.automatic
+        let explanation = content.deadline != nil ? "Off for timed sessions."
+            : content.checkingObserver ? "Checking the login item…" : phase.explanation
+        let hint = phase.selected
+            ? "Turn off to keep just this session. Turning off Keep Mac awake or quitting also stops automatic resume."
+            : "Keeps your Mac awake on the selected sources now, at login and after interruptions. A timer turns this off."
+        return HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 17)
+                .foregroundStyle(phase == .enabled && !content.checkingObserver ? Color.lidAccent : .secondary)
+                .accessibilityHidden(true)
+            if phase == .incomplete {
+                Text("Automatic resume unavailable")
+                    .font(.callout.weight(.medium))
+                Spacer(minLength: 0)
+                Button("Reset") { controller.setAutomaticResume(false) }
+                    .accessibilityHint("Clears the incomplete login item. Your current session continues.")
+            } else {
+                Toggle(isOn: Binding(
+                    get: { controller.automaticPhase.selected },
+                    set: { controller.setAutomaticResume($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Resume automatically").font(.system(size: 13, weight: .medium))
+                        Text(explanation)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .toggleStyle(.switch)
+                .tint(.lidAccent)
+                .controlSize(.small)
+                .disabled(!phase.canCancel && !content.canEnableAutomatic)
+                .accessibilityLabel("Resume automatically")
+                .accessibilityHint(content.deadline == nil ? hint : explanation)
+                .help(content.deadline == nil ? hint : explanation)
+            }
+            if phase == .approval || phase == .incomplete {
+                Button("Login Items…") { AutomaticLaunchRegistration.openSettings() }
+                    .controlSize(.small)
+                    .accessibilityHint("Opens Login Items in System Settings.")
+            }
+        }
+        .frame(minHeight: 36)
     }
 
     private func banner(_ content: LidPanelContent) -> some View {
@@ -298,7 +363,10 @@ struct LidSwitchPanel: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut("q", modifiers: [.command])
                 .accessibilityLabel("Restore and quit LidSwitch")
-                .accessibilityHint("Verifies that system sleep is restored before quitting.")
+                .accessibilityHint(content.automatic.selected
+                    ? "Stops automatic resume and verifies that system sleep is restored before quitting."
+                    : "Verifies that system sleep is restored before quitting.")
+                .help(content.automatic.selected ? "Stop automatic resume, restore sleep and quit" : "Restore sleep and quit")
             }
         }
         .font(.system(size: 12, weight: .medium))
