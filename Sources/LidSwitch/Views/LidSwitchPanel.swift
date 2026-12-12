@@ -1,22 +1,74 @@
 import AppKit
 import Combine
+import LidSwitchCore
 import SwiftUI
 
-/// AppKit retains the window to preserve its position and disclosure state.
-/// Subscribe only while visible so a hidden hosting view does no layout work
-/// when the session is renewed. The menu item observes the controller directly.
+/// A helper renewal updates its timestamp and generation. Neither is visible.
+/// Keep every rendered value (including menu items and VoiceOver) together so
+/// only a real change needs to rebuild the panel.
+struct LidPanelContent: Equatable {
+    let presentation: LidSwitchPanelPresentation
+    let summary: LidPanelSummary
+    let status: PowerControllerDisplayContract
+    let source: PowerSource
+    let systemSummary: String
+    let isOn: Bool
+    let selection: SessionPowerPolicy?
+    let deadline: Date?
+    let canSchedule: Bool
+    let maintenanceDisabled: Bool
+    let showsRemoval: Bool
+    let awaitingVerification: Bool
+    let quitAfterVerification: Bool
+    let progressLabel: String?
+
+    @MainActor
+    init(controller: PowerController) {
+        presentation = LidSwitchPanelPresentation(controller: controller)
+        summary = LidPanelSummary(controller: controller, panel: presentation)
+        status = controller.displayedStatus
+        source = controller.snapshot.source
+        systemSummary = controller.snapshot.systemSummary
+        isOn = controller.isKeepAwakeOn
+        selection = controller.powerPreferences.sessionPowerPolicy
+        deadline = controller.autoStopDate
+        canSchedule = controller.canSetAutoStop
+        maintenanceDisabled = controller.isBusy || controller.isChecking
+        showsRemoval = controller.snapshot.helperArtifactsPresent || controller.snapshot.helperLoaded
+        awaitingVerification = controller.awaitingStartVerification
+            || (controller.checkingSleepAfterSession && presentation.inlineAction == nil)
+        quitAfterVerification = controller.quitAfterVerification
+        progressLabel = summary.showsProgress ? Self.progressLabel(for: controller) : nil
+    }
+
+    @MainActor
+    private static func progressLabel(for controller: PowerController) -> String {
+        if controller.checkingSleepAfterSession { return "Checking sleep settings" }
+        if controller.isCancelRestoring { return "Canceling and restoring LidSwitch session" }
+        if controller.isEndingRestoring { return "Ending and restoring LidSwitch session" }
+        if controller.operationPhase == .preparingHelper { return "Preparing the LidSwitch helper safely" }
+        if controller.operationPhase == .removingHelper { return "Removing the LidSwitch helper safely" }
+        if controller.snapshot.installationInventoryPending { return "Checking LidSwitch installation" }
+        if controller.isChecking { return "Checking current macOS state" }
+        return "LidSwitch operation in progress"
+    }
+}
+
+/// AppKit retains the window to preserve its position. Subscribe only while
+/// visible. Read after @Published has committed the whole controller change.
 @MainActor
-final class LidSwitchPanelState: ObservableObject {
-    @Published var powerSourcesExpanded = false
-    @Published var disclosureInitialized = false
+final class LidSwitchPanelState: @MainActor ObservableObject {
+    @Published private(set) var content: LidPanelContent?
     private var observation: AnyCancellable?
 
     func appear(controller: PowerController) {
         guard observation == nil else { return }
-        observation = controller.objectWillChange.sink { [weak self] in
-            self?.objectWillChange.send()
-        }
-        objectWillChange.send()
+        observation = controller.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .compactMap { [weak controller] _ in controller.map { LidPanelContent(controller: $0) } }
+            .prepend(LidPanelContent(controller: controller))
+            .removeDuplicates()
+            .sink { [weak self] in self?.content = $0 }
     }
 
     func disappear() {
@@ -30,237 +82,127 @@ struct LidSwitchPanel: View {
     @ObservedObject var panelState: LidSwitchPanelState
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
 
-    private var presentation: LidSwitchPanelPresentation {
-        LidSwitchPanelPresentation(controller: controller)
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            masterCard
-            powerSourceDisclosure
+        let content = panelState.content ?? LidPanelContent(controller: controller)
+        let panel = content.presentation
+        let summary = content.summary
+        VStack(alignment: .leading, spacing: 0) {
+            banner(content)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 0) {
+                    Text("Keep Mac awake")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if panel.masterEnabled { controller.setKeepAwakeEnabled(!controller.isKeepAwakeOn) }
+                        }
+                        .accessibilityHidden(true)
+                    Toggle("Keep Mac awake", isOn: Binding(
+                        get: { controller.isKeepAwakeOn },
+                        set: { controller.setKeepAwakeEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(.lidAccent)
+                    .keyboardShortcut(panel.masterEnabled
+                        ? KeyboardShortcut("k", modifiers: [.command]) : nil)
+                    .accessibilityLabel("Keep Mac awake")
+                    .accessibilityHint(panel.masterHint)
+                }
+                .disabled(!panel.masterEnabled)
+                .help(panel.masterHint)
+
+                if let note = summary.note {
+                    Label {
+                        Text(note)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: summary.isWarning ? "exclamationmark.triangle.fill" : "info.circle")
+                            .foregroundStyle(summary.isWarning ? Color.orange : Color.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+
+                inlineAction(panel)
+                LidPowerPicker(selection: content.selection,
+                               select: controller.setPowerPolicy)
+                    .disabled(!panel.sourceChoicesEnabled)
+
+                if summary.showsTimer {
+                    LidSessionTimer(isOn: content.isOn,
+                                    deadline: content.deadline,
+                                    canSchedule: content.canSchedule,
+                                    schedule: controller.setAutoStop)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.top, 16)
+            .padding(.bottom, 14)
             Divider()
-            controls
+            controls(content)
+                .padding(.horizontal, 4)
+                .padding(.top, 9)
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
         .fixedSize(horizontal: false, vertical: true)
-        .onAppear {
-            if !panelState.disclosureInitialized {
-                panelState.powerSourcesExpanded = noPowerSourceSelected
-                panelState.disclosureInitialized = true
+    }
+
+    private func banner(_ content: LidPanelContent) -> some View {
+        let summary = content.summary
+        let source = content.source
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if let progress = content.progressLabel {
+                    ProgressView()
+                        .controlSize(.small)
+                        .environment(\.colorScheme, .dark)
+                        .accessibilityLabel(progress)
+                } else {
+                    Image(systemName: summary.sourceIcon)
+                        .accessibilityHidden(true)
+                }
+                Text(source.title)
             }
-        }
-        .onChange(of: noPowerSourceSelected) { _, empty in
-            if empty { panelState.powerSourcesExpanded = true }
-        }
-    }
-
-    private var masterCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            keepAwakeSwitch
-
-            statusBlock
-                .padding(.leading, 30)
-
-            if let errorMessage = controller.errorMessage {
-                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel("Error. \(errorMessage)")
-            } else if let guidance = presentation.guidance {
-                Text(guidance)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            inlineAction
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardSurface)
-    }
-
-    private var keepAwakeSwitch: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "laptopcomputer")
-                .font(.system(size: 20))
-                .foregroundStyle(.secondary)
-                .frame(width: 20)
-                .accessibilityHidden(true)
-
-            Text("Keep Mac awake")
-                .font(.system(size: 15, weight: .semibold))
-                .accessibilityHidden(true)
-            Spacer(minLength: 8)
-            Toggle("Keep Mac awake", isOn: Binding(
-                get: { controller.isKeepAwakeOn },
-                set: { controller.setKeepAwakeEnabled($0) }
-            ))
-            .labelsHidden()
-            .accessibilityLabel("Keep Mac awake")
-            .toggleStyle(.switch)
-            .controlSize(.regular)
-            .disabled(!presentation.masterEnabled)
-            .keyboardShortcut(presentation.masterEnabled
-                ? KeyboardShortcut("k", modifiers: [.command]) : nil)
-            .accessibilityHint(presentation.masterHint)
-        }
-        .frame(minHeight: 28)
-    }
-
-    private var statusBlock: some View {
-        HStack(alignment: .top, spacing: 6) {
-            statusIndicator
-                .frame(width: 12, height: 16)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(controller.displayedStatus.title)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.white.opacity(0.90))
+            .padding(.bottom, 2)
+            Text(summary.title)
+                .font(.system(size: summary.title.count > 11 ? 21 : 30, weight: .bold, design: .rounded))
+                .fixedSize(horizontal: false, vertical: true)
+            if let caption = summary.caption {
+                Text(caption)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(statusColor)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text(controller.snapshot.source.title)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(controller.displayedStatus.accessibilityState)
-        .accessibilityValue(controller.snapshot.source.title)
+        .foregroundStyle(.white)
+        .frame(width: 191, alignment: .leading)
+        .padding(.vertical, 14)
+        .padding(.leading, 18)
+        .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
+        .background {
+            LidLandscape(sky: summary.sky)
+                .equatable()
+                .overlay {
+                    if accessibilityContrast == .increased {
+                        LinearGradient(colors: [.black.opacity(0.68), .clear],
+                                       startPoint: .leading, endPoint: .trailing)
+                    }
+                }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityLabel(content.status.accessibilityState)
+        .accessibilityValue(source.title)
     }
 
     @ViewBuilder
-    private var statusIndicator: some View {
-        if controller.isBusy || controller.isChecking || controller.awaitingStartVerification {
-            ProgressView()
-                .controlSize(.small)
-                .accessibilityLabel(progressAccessibilityLabel)
-        } else {
-            Image(systemName: controller.displayedStatus.tone == .active
-                  ? "circle.fill" : controller.displayedStatus.panelSymbol)
-                .font(.system(size: 11))
-                .foregroundStyle(statusColor)
-                .accessibilityHidden(true)
-        }
-    }
-
-    private var noPowerSourceSelected: Bool {
-        !controller.powerPreferences.allowPluggedInKeepAwake
-            && !controller.powerPreferences.allowBatteryKeepAwake
-    }
-
-    private var powerSourceSummary: String {
-        switch (controller.powerPreferences.allowPluggedInKeepAwake,
-                controller.powerPreferences.allowBatteryKeepAwake) {
-        case (true, true): "Plugged in and on battery"
-        case (true, false): "Plugged in only"
-        case (false, true): "Battery only"
-        case (false, false): "None selected"
-        }
-    }
-
-    private var powerSourceDisclosure: some View {
-        DisclosureGroup(isExpanded: $panelState.powerSourcesExpanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                powerSourceControls
-                Text("Choices are saved. Keep Mac awake starts off after launch.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.top, 6)
-        } label: {
-            HStack(spacing: 8) {
-                Text("Power sources")
-                    .font(.system(size: 13))
-                Spacer(minLength: 0)
-                Text(powerSourceSummary)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-        }
-        .accessibilityHint("Saved preferences. Expand to choose when Keep Mac awake applies.")
-    }
-
-    private var powerSourceControls: some View {
-        VStack(spacing: 0) {
-            sourceToggle(
-                "Plugged in",
-                symbol: "powerplug.fill",
-                isOn: Binding(
-                    get: { controller.powerPreferences.allowPluggedInKeepAwake },
-                    set: { controller.setAllowPluggedInKeepAwake($0) }
-                ),
-                hint: "Allows Keep Mac awake while connected to power."
-            )
-
-            Divider()
-                .padding(.leading, 42)
-                .padding(.trailing, 12)
-
-            sourceToggle(
-                "On battery",
-                symbol: "battery.100percent",
-                isOn: Binding(
-                    get: { controller.powerPreferences.allowBatteryKeepAwake },
-                    set: { controller.setAllowBatteryKeepAwake($0) }
-                ),
-                hint: "Allows Keep Mac awake while using battery power."
-            )
-        }
-        .background(cardSurface)
-        .disabled(!presentation.sourceChoicesEnabled)
-    }
-
-    private func sourceToggle(
-        _ title: String,
-        symbol: String,
-        isOn: Binding<Bool>,
-        hint: String
-    ) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 18))
-                .foregroundStyle(.secondary)
-                .frame(width: 20)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.system(size: 13))
-                .accessibilityHidden(true)
-            Spacer(minLength: 8)
-            Toggle(title, isOn: isOn)
-                .labelsHidden()
-                .accessibilityLabel(title)
-                .toggleStyle(.switch)
-                .controlSize(.regular)
-                .accessibilityHint(hint)
-        }
-        .frame(minHeight: 40)
-        .padding(.horizontal, 12)
-    }
-
-    private var cardSurface: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor).opacity(
-                accessibilityContrast == .increased ? 1 : 0.35
-            ))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        accessibilityContrast == .increased
-                            ? Color.primary.opacity(0.45)
-                            : Color(nsColor: .separatorColor).opacity(0.3),
-                        lineWidth: 1
-                    )
-            }
-    }
-
-    @ViewBuilder
-    private var inlineAction: some View {
+    private func inlineAction(_ presentation: LidSwitchPanelPresentation) -> some View {
         if let action = presentation.inlineAction {
             Button {
                 switch action.kind {
@@ -271,14 +213,14 @@ struct LidSwitchPanel: View {
             } label: {
                 Label(action.title, systemImage: action.symbol)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderedProminent)
             .disabled(!action.isEnabled)
-            .keyboardShortcut(shortcut(for: action))
+            .keyboardShortcut(shortcut(for: action, in: presentation))
             .accessibilityHint(action.hint)
         }
     }
 
-    private func shortcut(for action: LidSwitchPanelPresentation.Action) -> KeyboardShortcut? {
+    private func shortcut(for action: LidSwitchPanelPresentation.Action, in presentation: LidSwitchPanelPresentation) -> KeyboardShortcut? {
         switch action.kind {
         case .prepareHelper: KeyboardShortcut("p", modifiers: [.command])
         case .refresh: KeyboardShortcut("r", modifiers: [.command])
@@ -287,16 +229,18 @@ struct LidSwitchPanel: View {
         }
     }
 
-    private var controls: some View {
-        HStack(spacing: 12) {
+    private func controls(_ content: LidPanelContent) -> some View {
+        let presentation = content.presentation
+        return HStack(spacing: 12) {
             Menu {
-                Text(controller.snapshot.systemSummary)
-                Text(controller.displayedStatus.detail)
+                Text(content.systemSummary)
+                Text(content.status.detail)
+                Text("Option-click the menu bar icon to turn on or off.")
                 Divider()
 
                 // Keep an explicit recovery route without making a delayed
                 // read look like a request to change power settings again.
-                if controller.awaitingStartVerification {
+                if content.awaitingVerification {
                     Button {
                         controller.restoreNow()
                     } label: {
@@ -314,18 +258,18 @@ struct LidSwitchPanel: View {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
                     .keyboardShortcut("r", modifiers: [.command])
-                    .disabled(controller.isBusy || controller.isChecking)
+                    .disabled(content.maintenanceDisabled)
                     .accessibilityHint("Reads the current power source, helper status, and system sleep override.")
                 }
 
-                if controller.snapshot.helperArtifactsPresent || controller.snapshot.helperLoaded {
+                if content.showsRemoval {
                     Divider()
                     Button(role: .destructive) {
                         confirmationPresenter.present(.removeHelper) { controller.uninstallHelper() }
                     } label: {
                         Label("Remove Helper…", systemImage: "trash")
                     }
-                    .disabled(controller.isBusy || controller.isChecking)
+                    .disabled(content.maintenanceDisabled)
                     .accessibilityHint("Asks for confirmation, restores system sleep, and removes LidSwitch helper files.")
                 }
             } label: {
@@ -334,14 +278,14 @@ struct LidSwitchPanel: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityHint(controller.awaitingStartVerification
+            .accessibilityHint(content.awaitingVerification
                 ? "Shows technical status, Restore Sleep, and helper removal."
                 : presentation.inlineAction?.kind == .refresh
                 ? "Shows technical status and helper removal."
                 : "Shows technical status, Refresh, and helper removal.")
 
             Spacer(minLength: 0)
-            if controller.quitAfterVerification {
+            if content.quitAfterVerification {
                 Button("Stay Open") { controller.stayOpen() }
                     .buttonStyle(.plain)
                     .accessibilityHint("Cancels Quit. LidSwitch will still check your sleep settings.")
@@ -357,41 +301,9 @@ struct LidSwitchPanel: View {
                 .accessibilityHint("Verifies that system sleep is restored before quitting.")
             }
         }
-        .font(.system(size: 12))
+        .font(.system(size: 12, weight: .medium))
         .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
         .contentShape(Rectangle())
     }
 
-    private var progressAccessibilityLabel: String {
-        if controller.isCancelRestoring {
-            return "Canceling and restoring LidSwitch session"
-        }
-        if controller.isEndingRestoring {
-            return "Ending and restoring LidSwitch session"
-        }
-        if controller.operationPhase == .preparingHelper {
-            return "Preparing the LidSwitch helper safely"
-        }
-        if controller.operationPhase == .removingHelper {
-            return "Removing the LidSwitch helper safely"
-        }
-        if controller.snapshot.installationInventoryPending {
-            return "Checking LidSwitch installation"
-        }
-        if controller.isChecking {
-            return "Checking current macOS state"
-        }
-        return "LidSwitch operation in progress"
-    }
-
-    private var statusColor: Color {
-        switch controller.displayedStatus.tone {
-        case .warning:
-            return .orange
-        case .active:
-            return .green
-        case .progress, .neutral:
-            return .secondary
-        }
-    }
 }

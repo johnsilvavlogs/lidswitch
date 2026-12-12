@@ -128,6 +128,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
     private var lastObservedStatusFile: StatusFileRevision?
     private var hadStableProjection = false
     private var sessionID: UUID?
+    private var timeLimit: SessionAutoStop?
     private var phase: Phase = .terminal
     private var nextRenewalMonotonic = TimeInterval.greatestFiniteMagnitude
     private var leaseExpiresMonotonic = TimeInterval.greatestFiniteMagnitude
@@ -258,7 +259,8 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         sessionID: UUID,
         initialLeaseExpiresMonotonic: TimeInterval,
         initiallyAcknowledged: Bool = false,
-        eventDrivenObservation: Bool = false
+        eventDrivenObservation: Bool = false,
+        timeLimit: SessionAutoStop? = nil
     ) {
         queue.sync {
             cancelObservationSources()
@@ -266,6 +268,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
             generationVersion &+= 1
             setRenewalAuthorityInvalidated(false)
             self.sessionID = sessionID
+            self.timeLimit = timeLimit
             lastRecoveryAcknowledgement = nil
             projectionUnavailableIsRecorded = false
             hadStableProjection = false
@@ -380,6 +383,7 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
 
     private func evaluate() {
         guard let sessionID, !isTerminal, renewalAuthorityIsValid else { return }
+        guard !finishIfTimerExpired(sessionID: sessionID) else { return }
         let fileBefore = eventDrivenObservation ? prepareStatusWatch() : nil
         let observation = observe(sessionID)
         guard renewalAuthorityIsValid else { return }
@@ -646,7 +650,16 @@ final class SessionHeartbeatCoordinator: @unchecked Sendable {
         if let hint = permit.restartHint {
             guard observation.helperStatus == hint, hint.isFresh(at: now()) else { return false }
         }
+        guard !finishIfTimerExpired(sessionID: permit.sessionID) else { return false }
         return renewalAuthorityIsValid
+    }
+
+    // The app's main queue may be stalled or the timer wake still pending.
+    // Never authorize a renewal after the user-selected duration.
+    private func finishIfTimerExpired(sessionID: UUID) -> Bool {
+        guard timeLimit?.isDue == true else { return false }
+        finish(sessionID: sessionID, reason: "user-end", notify: true)
+        return true
     }
 
     private func generationCanRenew(_ permit: RenewalWritePermit) -> Bool {

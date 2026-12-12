@@ -16,6 +16,9 @@ struct LidSwitchPanelPresentation: Equatable {
     let masterEnabled: Bool
     let masterHint: String
     let sourceChoicesEnabled: Bool
+    /// Option-click is a convenience for a normal start or stop. Any case
+    /// requiring an explanation, approval or repair opens the controls.
+    let quickToggleTarget: Bool?
     let guidance: String?
     let inlineAction: Action?
 
@@ -69,6 +72,22 @@ struct LidSwitchPanelPresentation: Equatable {
             && !controller.restoreRequiresHelperRepair
             && controller.displayedStatus.tone != .warning
 
+        if masterEnabled && phase == .idle && snapshot.helperReady
+            && !snapshot.hasCriticalSafetyIssue && controller.errorMessage == nil
+            && controller.displayedStatus.tone != .warning {
+            if isOn && (snapshot.sessionActive || (controller.keepAwakeRequested
+                    && snapshot.canStartSessionOnKnownSource && !snapshot.preferences.allows(snapshot.source))) {
+                quickToggleTarget = false
+            } else if !isOn && snapshot.canStartSessionOnKnownSource
+                        && controller.powerPreferences.allows(snapshot.source) {
+                quickToggleTarget = true
+            } else {
+                quickToggleTarget = nil
+            }
+        } else {
+            quickToggleTarget = nil
+        }
+
         let settled = phase == .idle || phase == .recoveryRequired
         let canRetryRead = !snapshot.sleepDisabledVerified || !snapshot.source.isKnown
             || snapshot.installationInventoryIndeterminate
@@ -76,6 +95,10 @@ struct LidSwitchPanelPresentation: Equatable {
             inlineAction = Action(kind: .refresh, title: "Check Again", symbol: "arrow.clockwise",
                                   hint: "Checks the helper and your sleep settings now. Command-R.",
                                   isEnabled: available)
+        } else if controller.checkingSleepAfterSession && !snapshot.helperRecoveryRequired {
+            // A delayed projection does not require another power change.
+            // Restore Sleep stays in Options and on Command-K until settled.
+            inlineAction = nil
         } else if settled, primary == .restoreSleep, !isOn {
             inlineAction = Action(kind: .restoreSleep, title: "Restore Sleep", symbol: "moon.zzz.fill",
                                   hint: "Restores and verifies normal sleep. Command-K.",
@@ -108,7 +131,7 @@ struct LidSwitchPanelPresentation: Equatable {
             masterHint = "Turn off to stop keeping your Mac awake and restore your sleep settings."
         } else if masterEnabled {
             masterHint = "Keeps your Mac awake on the selected power sources. Command-K turns it on."
-        } else if controller.awaitingStartVerification {
+        } else if controller.awaitingStartVerification || controller.checkingSleepAfterSession {
             masterHint = controller.displayedStatus.detail
         } else if let action = inlineAction, action.isEnabled {
             masterHint = "Use \(action.title) before turning on Keep Mac awake."
@@ -130,7 +153,7 @@ struct LidSwitchPanelPresentation: Equatable {
         case .removingHelper:
             guidance = "Restoring sleep and removing the helper. Keep LidSwitch open."
         case .idle, .recoveryRequired:
-            if controller.awaitingStartVerification {
+            if controller.awaitingStartVerification || controller.checkingSleepAfterSession {
                 guidance = controller.displayedStatus.detail
             } else if let action = inlineAction, action.kind == .restoreSleep {
                 guidance = "Sleep restoration is not verified. Keep LidSwitch open and choose Restore Sleep."

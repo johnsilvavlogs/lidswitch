@@ -84,6 +84,7 @@ final class PanelInteractionFixtureTests: XCTestCase {
         await settle(controller)
         var panel = LidSwitchPanelPresentation(controller: controller)
         XCTAssertTrue(panel.masterEnabled)
+        XCTAssertNil(panel.quickToggleTarget) // Setup always needs the visible controls.
         XCTAssertNil(panel.inlineAction) // first setup still uses one switch
         controller.setKeepAwakeEnabled(true)
         let entered = await Task.detached { fixture.waitForPreparation() }.value
@@ -121,6 +122,8 @@ final class PanelInteractionFixtureTests: XCTestCase {
             await settle(controller)
             let panel = LidSwitchPanelPresentation(controller: controller)
             XCTAssertFalse(panel.masterEnabled, "\(failure)")
+            XCTAssertNil(panel.quickToggleTarget)
+            XCTAssertNotEqual(LidPanelSummary(controller: controller, panel: panel).sky, .day)
             XCTAssertEqual(panel.inlineAction?.kind, .refresh, "\(failure)")
             XCTAssertEqual(panel.inlineAction?.isEnabled, true)
             XCTAssertTrue(panel.masterHint.contains("Refresh"))
@@ -216,7 +219,7 @@ final class PanelInteractionFixtureTests: XCTestCase {
             },
             uninstallHelper: base.uninstallHelper, terminateApplication: base.terminateApplication
         )
-        effects.issueLeaseWithPolicy = { session, policy in fixture.begin(session, policy: policy) }
+        effects.issueLeaseWithPolicy = { session, policy, _ in fixture.begin(session, policy: policy) }
         effects.writePowerPreferences = { preferences in
             fixture.update { $0.preferences = preferences }
         }

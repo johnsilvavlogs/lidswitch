@@ -87,6 +87,9 @@ final class HelperBeginWindow: @unchecked Sendable {
     private let lock = NSLock()
     private var writer: Int32 = -1
     private var cancelled = false
+    private let timeLimit: SessionAutoStop?
+
+    init(timeLimit: SessionAutoStop? = nil) { self.timeLimit = timeLimit }
 
     func cancel() {
         lock.withLock {
@@ -104,7 +107,7 @@ final class HelperBeginWindow: @unchecked Sendable {
 
     func withAttempt<T>(_ send: (Int32) throws -> T) throws -> T {
         let reader: Int32 = try lock.withLock {
-            guard !cancelled, !Task.isCancelled else { throw WithdrawnBeforeSend() }
+            guard !cancelled, !Task.isCancelled, timeLimit?.isDue != true else { throw WithdrawnBeforeSend() }
             guard writer == -1 else { throw HelperControlError.unavailable }
             var pair: [Int32] = [-1, -1]
             guard Darwin.pipe(&pair) == 0 else { throw HelperControlError.unavailable }

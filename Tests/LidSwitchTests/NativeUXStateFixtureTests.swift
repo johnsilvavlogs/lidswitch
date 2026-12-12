@@ -7,24 +7,43 @@ import XCTest
 
 final class NativeUXStateFixtureTests: XCTestCase {
     @MainActor
-    func testRetainedPanelOnlyForwardsVisibleChangesAndReopensWithOneObservation() {
+    func testRetainedPanelOnlyForwardsVisibleChangesAndReopensWithOneObservation() async {
         let controller = PowerController(bootstrap: false, sideEffects: .recordingFixture { _ in })
         let panel = LidSwitchPanelState()
-        panel.powerSourcesExpanded = true
         let events = UXLockedBox(0)
         let subscription = panel.objectWillChange.sink { events.mutate { $0 += 1 } }
         defer { subscription.cancel() }
         panel.appear(controller: controller)
         panel.appear(controller: controller)
-        controller.objectWillChange.send()
+        let first = panel.content
+        XCTAssertNotNil(first)
+        for _ in 0..<10 { controller.objectWillChange.send() }
+        await drainPresentationQueue()
+        XCTAssertEqual(events.read { $0 }, 1, "No redraw for identical readings")
+        controller.setPowerPolicy(.all)
+        await drainPresentationQueue()
+        XCTAssertEqual(panel.content?.selection, .all)
         XCTAssertEqual(events.read { $0 }, 2)
         panel.disappear()
-        controller.objectWillChange.send()
+        controller.setPowerPolicy(.batteryOnly)
+        await drainPresentationQueue()
+        XCTAssertEqual(panel.content?.selection, .all)
         XCTAssertEqual(events.read { $0 }, 2)
         panel.appear(controller: controller)
-        controller.objectWillChange.send()
-        XCTAssertEqual(events.read { $0 }, 4)
-        XCTAssertTrue(panel.powerSourcesExpanded)
+        XCTAssertEqual(panel.content?.selection, .batteryOnly)
+        XCTAssertEqual(events.read { $0 }, 3)
+        // Queued work must not wake the retained view after closing.
+        controller.setPowerPolicy(.all)
+        panel.disappear()
+        await drainPresentationQueue()
+        XCTAssertEqual(events.read { $0 }, 3)
+    }
+
+    @MainActor
+    private func drainPresentationQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
     }
 
     func testInitialDelayedRefreshUsesOneNoncriticalLabelAndSpinnerContract() {
@@ -1377,21 +1396,25 @@ final class NativeUXStateFixtureTests: XCTestCase {
         let sessionID = UUID()
         let safe = makeSnapshot()
         let stalePending = makeSnapshot(ownedSessionID: sessionID)
+        let events = UXLockedBox([String]())
         let controller = PowerController(
             bootstrap: false,
             snapshotProvider: { _ in safe },
-        sideEffects: .recordingFixture(
-            { _ in },
-            terminalResolution: { sessionID, _ in
-                .terminated(Self.protocolTerminalReply(sessionID: sessionID))
-            }
-        ),
+            sideEffects: .recordingFixture(
+                { event in events.mutate { $0.append(event) } },
+                terminalResolution: { sessionID, _ in
+                    .terminated(Self.protocolTerminalReply(sessionID: sessionID))
+                }
+            ),
             safeRollbackWaiter: { stalePending },
             announcementHandler: { _ in }
         )
 
         controller.startSession()
-        await assertEventually { controller.activeSessionIDForTesting != nil }
+        // The owner is registered before BEGIN completes. Cancel only after
+        // the lease is issued, while the nil heartbeat still awaits acknowledgement.
+        await assertEventually { events.read { $0.contains("heartbeat") } }
+        XCTAssertTrue(controller.isStarting)
         controller.cancelPendingStart()
         await assertEventually {
             !controller.isBusy && controller.operationPhase == .recoveryRequired
@@ -1967,6 +1990,28 @@ final class NativeUXStateFixtureTests: XCTestCase {
         XCTAssertFalse(events.read { $0.contains("unexpected-remote-terminal") })
     }
 
+    func testRecentWallTimeDoesNotReviveAPreviousBootOrIncompleteProjection() throws {
+        let session = UUID()
+        let currentBootID = try XCTUnwrap(BootIdentity.current())
+        let now = Date()
+        let raw = "state=active\nreason=verified\nsession=\(session)\nupdated=\(now.timeIntervalSince1970)\n"
+        let priorBoot = try XCTUnwrap(HelperStatusRecord.parse(
+            raw + "boot_id=\(UUID().uuidString)\nupdated_monotonic=1\n"
+        ))
+        let snapshot = makeSnapshot(sleepDisabled: true, ownedSessionID: session, status: priorBoot, checkedAt: now)
+        XCTAssertFalse(priorBoot.isFresh(at: now))
+        XCTAssertFalse(snapshot.sessionActive)
+        XCTAssertNotEqual(PowerControllerDisplayContract.make(
+            snapshot: snapshot, operationPhase: .idle, isChecking: false
+        ).tone, .active)
+        XCTAssertNil(HelperStatusRecord.parse(raw + "boot_id=\(currentBootID)\n"))
+        XCTAssertNil(HelperStatusRecord.parse(raw + "updated_monotonic=broken\n"))
+        for value in ["-1", "nan", "inf", "bad"] {
+            XCTAssertNil(HelperStatusRecord.parse(raw + "boot_id=\(currentBootID)\nupdated_monotonic=\(value)\n"))
+        }
+        XCTAssertTrue(try XCTUnwrap(HelperStatusRecord.parse(raw)).isFresh(at: now))
+    }
+
     func testGenerationBoundRollbackProofRejectsNilStaleUnrelatedWrongStateAndChangedPower() {
         let sessionID = UUID()
         let otherSessionID = UUID()
@@ -1976,6 +2021,9 @@ final class NativeUXStateFixtureTests: XCTestCase {
             return
         }
         let currentMonotonic = MonotonicClock.seconds()
+        // A Mac can run the suite during the first hour of this boot. A
+        // valid same-boot receipt can only date back as far as boot itself.
+        let earlierThisBoot = max(0, currentMonotonic - 3_600)
         let exactTerminal = HelperStatusRecord(
             state: "terminal",
             reason: "fixture",
@@ -2007,7 +2055,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
                 state: "terminal", reason: "peer-restore", sessionID: sessionID,
                 updatedAt: now.addingTimeInterval(-3_600),
                 bootID: currentBootID,
-                updatedMonotonic: currentMonotonic - 3_600
+                updatedMonotonic: earlierThisBoot
             ), checkedAt: now)
         ), "an exact durable peer-restore must survive a long battery interval")
         XCTAssertFalse(PowerController.cleanupProofForTesting(
@@ -2025,7 +2073,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
                 state: "terminal", reason: "peer-restore", sessionID: sessionID,
                 updatedAt: now.addingTimeInterval(-3_600),
                 bootID: UUID().uuidString.lowercased(),
-                updatedMonotonic: currentMonotonic - 3_600
+                updatedMonotonic: earlierThisBoot
             ), checkedAt: now)
         ), "a stale peer-restore from another boot cannot clear cleanup")
         XCTAssertFalse(PowerController.cleanupProofForTesting(
@@ -2319,7 +2367,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
 
     @MainActor
     func testQuitRemainsResponsiveDuringDelayedTerminalReplyAndUsesExactProofWithoutPolling() async throws {
-        let terminalEntered = DispatchSemaphore(value: 0)
+        let terminalEntered = UXLockedBox(false)
         let releaseTerminal = DispatchSemaphore(value: 0)
         defer { releaseTerminal.signal() }
         let events = UXLockedBox([String]())
@@ -2331,8 +2379,11 @@ final class NativeUXStateFixtureTests: XCTestCase {
             sideEffects: .recordingFixture(
                 { event in events.mutate { $0.append(event) } },
                 terminalResolution: { sessionID, _ in
-                    terminalEntered.signal()
-                    _ = releaseTerminal.wait(timeout: .now() + 2)
+                    terminalEntered.mutate { $0 = true }
+                    guard releaseTerminal.wait(timeout: .now() + 10) == .success else {
+                        XCTFail("The test never released the held terminal reply")
+                        return nil
+                    }
                     return .terminated(Self.protocolTerminalReply(sessionID: sessionID))
                 }
             ),
@@ -2343,7 +2394,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
             announcementHandler: { _ in }
         )
         controller.startSession()
-        await assertEventually { controller.cleanupOwnerSessionIDForTesting != nil }
+        await assertEventually { events.read { $0.contains("heartbeat") } }
         let sessionID = try XCTUnwrap(controller.cleanupOwnerSessionIDForTesting)
         controller.simulateHeartbeatAcknowledgeForTesting(
             sessionID: sessionID, epoch: controller.sessionEpochForTesting
@@ -2355,7 +2406,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
         XCTAssertLessThan(MonotonicClock.seconds() - quitStarted, 0.25,
                           "the main actor must return while terminal IPC is held")
         XCTAssertNil(controller.activeSessionIDForTesting, "local authority is invalidated synchronously")
-        XCTAssertEqual(terminalEntered.wait(timeout: .now() + 1), .success)
+        await assertEventually { terminalEntered.read { $0 } }
         XCTAssertTrue(controller.isBusy)
         XCTAssertFalse(events.read { $0.contains("terminate") })
         XCTAssertEqual(waiterCalls.read { $0 }, 0, "rollback polling must wait for the terminal reply")

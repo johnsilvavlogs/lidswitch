@@ -74,6 +74,10 @@ if (provisionArguments.length !== 15 || recoveryArguments.length !== 17) {
   throw new Error('one-shot contracts must have exactly 15 and 17 ProgramArguments');
 }
 
+// Rollback is part of the user's live request. It also has to meet its
+// deadline after the GUI dies, when no XPC transaction can boost the daemon.
+// Background disk throttling can otherwise stall even a tiny durable write.
+// The reconciliation timer stays parked whenever there is no active session.
 const plistTemplate = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -97,7 +101,7 @@ ${programArguments.map((argument) => `    <string>${argument}</string>`).join('\
     <true/>
   </dict>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
   <key>ThrottleInterval</key>
   <integer>10</integer>
 </dict>

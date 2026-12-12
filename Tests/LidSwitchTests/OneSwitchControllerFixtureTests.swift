@@ -32,6 +32,7 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
     func testPanelOpenSupersedesHiddenRenewalAndRechecksInventory() async throws {
         let state = SwitchFixtureBox(SwitchFixtureState())
         let reads = SwitchFixtureBox(0)
+        let expired = SwitchFixtureBox(false)
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
@@ -42,7 +43,8 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
                 return state.read { $0.snapshot(owned: owned) }
             },
             activePresentationProvider: { owned in
-                let old = state.read { $0.snapshot(owned: owned) }
+                let pending = expired.read { $0 }
+                let old = state.read { $0.snapshot(owned: owned, inventory: pending ? .pending : .valid) }
                 entered.signal()
                 _ = release.wait(timeout: .now() + 5)
                 return old
@@ -67,11 +69,46 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
         assertTrue(await settles(controller))
         XCTAssertEqual(controller.snapshot.helperStatus?.reason, "newer")
         XCTAssertEqual(reads.read { $0 }, baseline + 1)
+        let panel = LidSwitchPanelState()
+        panel.appear(controller: controller)
+        defer { panel.disappear() }
+        let content = panel.content
+        XCTAssertEqual(content?.canSchedule, true)
+        state.mutate { $0.projectedStatus = .init(state: "active", reason: "renewed", sessionID: id, updatedAt: Date()) }
         controller.simulateHeartbeatAcknowledgeForTesting(sessionID: id, epoch: controller.sessionEpochForTesting)
-        assertTrue(await settles(controller))
+        assertTrue(await Task.detached { heldStartWasEntered(entered) }.value)
+        XCTAssertFalse(controller.isChecking)
+        XCTAssertTrue(controller.canSetAutoStop)
+        XCTAssertTrue(LidSwitchPanelPresentation(controller: controller).sourceChoicesEnabled)
+        release.signal()
+        assertTrue(await eventually { controller.snapshot.helperStatus?.reason == "renewed" })
+        XCTAssertEqual(reads.read { $0 }, baseline + 1)
+        XCTAssertEqual(LidPanelContent(controller: controller), content)
+
+        // A visible renewal with expired installation evidence must take
+        // the ordinary inspection path and publish its result.
+        expired.mutate { $0 = true }
+        controller.simulateHeartbeatAcknowledgeForTesting(sessionID: id, epoch: controller.sessionEpochForTesting)
+        assertTrue(await Task.detached { heldStartWasEntered(entered) }.value)
+        state.mutate { $0.projectedStatus = .init(state: "active", reason: "inspected", sessionID: id, updatedAt: Date()) }
+        release.signal()
+        assertTrue(await eventually { controller.snapshot.helperStatus?.reason == "inspected" && !controller.isChecking })
         XCTAssertEqual(reads.read { $0 }, baseline + 2)
+        XCTAssertTrue(controller.snapshot.helperReady)
+        XCTAssertTrue(controller.canSetAutoStop)
+        // A timer can be edited while the next visible projection is held.
+        expired.mutate { $0 = false }
+        controller.simulateHeartbeatAcknowledgeForTesting(sessionID: id, epoch: controller.sessionEpochForTesting)
+        assertTrue(await Task.detached { heldStartWasEntered(entered) }.value)
+        controller.setAutoStop(after: 900)
+        assertTrue(await eventually { panel.content?.deadline != nil })
+        state.mutate { $0.projectedStatus = nil }
         controller.setKeepAwakeEnabled(false)
-        assertTrue(await settles(controller))
+        release.signal()
+        assertTrue(await eventually { !controller.isBusy && !controller.isChecking
+            && panel.content?.deadline == nil && panel.content?.isOn == false })
+        XCTAssertNil(controller.activeSessionIDForTesting)
+        XCTAssertFalse(controller.snapshot.sessionActive)
     }
 
     @MainActor
@@ -115,6 +152,355 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
         XCTAssertNil(controller.cleanupOwnerSessionIDForTesting)
         XCTAssertEqual(state.read { $0.events.filter { $0 == "prepare" }.count }, 0)
         XCTAssertEqual(state.read { $0.events.filter { $0 == "terminate" }.count }, 1)
+    }
+
+    @MainActor
+    func testQuickToggleAndDaylightRequireMatchingPowerAndVerifiedActivation() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let controller = makeController(state)
+        func panel() -> LidSwitchPanelPresentation { LidSwitchPanelPresentation(controller: controller) }
+        func summary() -> LidPanelSummary { LidPanelSummary(controller: controller, panel: panel()) }
+        XCTAssertNil(panel().quickToggleTarget)
+        XCTAssertNotEqual(summary().sky, .day)
+        controller.refresh()
+        assertTrue(await settles(controller))
+        XCTAssertEqual(panel().quickToggleTarget, true)
+        XCTAssertEqual(summary().sky, .night)
+        XCTAssertEqual(controller.displayedStatus.menuBarSymbol, "moon.zzz")
+        XCTAssertNil(summary().note)
+        XCTAssertTrue(summary().showsTimer)
+        controller.setPowerPolicy(.batteryOnly)
+        XCTAssertNil(panel().quickToggleTarget)
+        XCTAssertFalse(summary().showsTimer)
+        controller.setKeepAwakeEnabled(true)
+        assertTrue(await settles(controller))
+        XCTAssertEqual(summary().sky, .sunset)
+        XCTAssertEqual(summary().caption, "Resumes on battery.")
+        XCTAssertEqual(panel().quickToggleTarget, false)
+        controller.setPowerPolicy(.all)
+        XCTAssertNotEqual(summary().sky, .day)
+        XCTAssertNil(panel().quickToggleTarget)
+        _ = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        XCTAssertEqual(summary().sky, .day)
+        XCTAssertEqual(controller.displayedStatus.menuBarSymbol, "sun.max.fill")
+        XCTAssertEqual(summary().caption, "You can close the lid.")
+        XCTAssertNil(summary().note)
+        XCTAssertEqual(panel().quickToggleTarget, false)
+        controller.setKeepAwakeEnabled(false)
+        XCTAssertNotEqual(summary().sky, .day)
+        XCTAssertTrue(summary().showsProgress)
+        XCTAssertNil(panel().quickToggleTarget)
+        assertTrue(await settles(controller))
+        XCTAssertEqual(summary().sky, .night)
+        XCTAssertEqual(panel().quickToggleTarget, true)
+    }
+
+    @MainActor
+    func testImmediateRequestsDoNotArmForLaterIfPowerChangesDuringPreflight() async {
+        for timed in [false, true] {
+            let state = SwitchFixtureBox(SwitchFixtureState())
+            let controller = makeController(state)
+            controller.refresh()
+            assertTrue(await settles(controller))
+            XCTAssertEqual(LidSwitchPanelPresentation(controller: controller).quickToggleTarget, true)
+            state.mutate { $0.source = .battery(percent: 70) }
+            if timed {
+                controller.setAutoStop(after: 60)
+            } else {
+                controller.setKeepAwakeEnabled(true, requireCurrentSource: true)
+            }
+            assertTrue(await settles(controller))
+            XCTAssertTrue(controller.errorMessage?.contains("Power changed") == true)
+            XCTAssertFalse(controller.isKeepAwakeOn)
+            XCTAssertNil(controller.autoStopDate)
+            state.mutate { $0.source = .ac }
+            controller.refresh()
+            assertTrue(await settles(controller))
+            XCTAssertFalse(controller.keepAwakeRequested)
+            XCTAssertTrue(state.read { $0.policies.isEmpty })
+        }
+    }
+
+    @MainActor
+    func testCancelAfterDeadlineCannotMakeAnExpiredSessionUnlimited() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let controller = makeController(state, autoStopClock: clock.dependencies)
+        controller.setKeepAwakeEnabled(true)
+        _ = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        controller.setAutoStop(after: 60)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+        clock.advance(by: .seconds(60), deliver: false)
+        controller.setAutoStop(after: nil)
+        XCTAssertFalse(controller.keepAwakeRequested)
+        clock.deliverDue()
+        assertTrue(await settles(controller))
+        XCTAssertNil(controller.autoStopDate)
+        XCTAssertFalse(controller.isKeepAwakeOn)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "terminate" }.count }, 1)
+    }
+
+    @MainActor
+    func testTimedStartFromOffStopsTheAwakeSessionAndDoesNotPersist() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let controller = makeController(state, autoStopClock: clock.dependencies)
+        XCTAssertFalse(controller.canSetAutoStop)
+        controller.refresh()
+        assertTrue(await settles(controller))
+        XCTAssertTrue(controller.canSetAutoStop)
+        XCTAssertNil(controller.autoStopDate)
+
+        controller.setAutoStop(after: 60)
+        XCTAssertFalse(controller.canSetAutoStop)
+        XCTAssertNotNil(controller.autoStopDate)
+        _ = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        XCTAssertTrue(controller.canSetAutoStop)
+        XCTAssertEqual(controller.displayedStatus.title, "Awake")
+        assertTrue(await eventually { clock.pendingCount == 1 })
+
+        clock.advance(by: .seconds(59))
+        XCTAssertTrue(controller.isKeepAwakeOn)
+        clock.advance(by: .seconds(1))
+        assertTrue(await eventually { !controller.isKeepAwakeOn && controller.autoStopDate == nil })
+        assertTrue(await settles(controller))
+        XCTAssertEqual(controller.displayedStatus.title, "Off")
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "terminate" }.count }, 1)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "preferences" }.count }, 0)
+
+        let relaunched = makeController(state)
+        relaunched.refresh()
+        assertTrue(await settles(relaunched))
+        XCTAssertFalse(relaunched.isKeepAwakeOn)
+        XCTAssertNil(relaunched.autoStopDate)
+        XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly])
+    }
+
+    @MainActor
+    func testCanceledAndReplacedDeadlinesCannotStopAnotherIntent() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let controller = makeController(state, autoStopClock: clock.dependencies)
+        controller.setKeepAwakeEnabled(true)
+        _ = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        XCTAssertNil(controller.autoStopDate)
+
+        controller.setAutoStop(after: 60)
+        let firstDeadline = try XCTUnwrap(controller.autoStopDate)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+        controller.setAutoStop(after: 90)
+        let secondDeadline = try XCTUnwrap(controller.autoStopDate)
+        XCTAssertGreaterThan(secondDeadline, firstDeadline)
+        assertTrue(await eventually { clock.pendingCount == 2 })
+        clock.advance(by: .seconds(60))
+        assertTrue(await eventually { clock.deliveredCount == 1 })
+        XCTAssertTrue(controller.isKeepAwakeOn)
+        XCTAssertEqual(controller.autoStopDate, secondDeadline)
+
+        controller.setAutoStop(after: nil)
+        XCTAssertTrue(controller.isKeepAwakeOn)
+        XCTAssertNil(controller.autoStopDate)
+        XCTAssertFalse(state.read { $0.events.contains("terminate") })
+
+        controller.setAutoStop(after: 60)
+        assertTrue(await eventually { clock.pendingCount == 2 })
+        controller.setKeepAwakeEnabled(false)
+        assertTrue(await settles(controller))
+        controller.setKeepAwakeEnabled(true)
+        let newSession = try await acknowledgeIssuedSession(controller, state: state, count: 2)
+        clock.advance(by: .seconds(60))
+        assertTrue(await eventually { clock.deliveredCount == 3 })
+        XCTAssertEqual(controller.activeSessionIDForTesting, newSession)
+        XCTAssertNil(controller.autoStopDate)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "terminate" }.count }, 1)
+        controller.setKeepAwakeEnabled(false)
+        assertTrue(await settles(controller))
+    }
+
+    @MainActor
+    func testAtomicSourcePresetKeepsDeadlineAcrossPauseAndResume() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let controller = makeController(state, autoStopClock: clock.dependencies)
+        controller.setKeepAwakeEnabled(true)
+        let firstSession = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        controller.setAutoStop(after: 60)
+        let deadline = try XCTUnwrap(controller.autoStopDate)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+
+        controller.setPowerPolicy(.batteryOnly)
+        assertTrue(await settles(controller))
+        XCTAssertTrue(controller.keepAwakeRequested)
+        XCTAssertEqual(controller.displayedStatus.title, "Paused")
+        XCTAssertEqual(controller.powerPreferences.sessionPowerPolicy, .batteryOnly)
+        XCTAssertEqual(controller.autoStopDate, deadline)
+        XCTAssertTrue(controller.canSetAutoStop)
+        controller.setPowerPolicy(.batteryOnly)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "preferences" }.count }, 1)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "terminate" }.count }, 1)
+        XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly])
+
+        clock.advance(by: .seconds(30))
+        state.mutate { $0.source = .battery(percent: 80) }
+        controller.refresh()
+        let secondSession = try await acknowledgeIssuedSession(controller, state: state, count: 2)
+        XCTAssertNotEqual(firstSession, secondSession)
+        XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly, .batteryOnly])
+        XCTAssertEqual(controller.autoStopDate, deadline)
+        clock.advance(by: .seconds(30))
+        assertTrue(await eventually { !controller.isKeepAwakeOn && controller.autoStopDate == nil })
+        assertTrue(await settles(controller))
+    }
+
+    @MainActor
+    func testExpirationWhilePausedRefreshIsHeldCannotResume() async {
+        let state = SwitchFixtureBox(SwitchFixtureState(source: .battery(percent: 70)))
+        let clock = SwitchFixtureAutoStopClock()
+        let shouldHold = SwitchFixtureBox(false)
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let controller = PowerController(
+            bootstrap: false,
+            snapshotProvider: { owned in
+                if shouldHold.read({ $0 }) {
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+                return state.read { $0.snapshot(owned: owned) }
+            },
+            sideEffects: effects(state),
+            safeRollbackWaiter: { state.read { $0.snapshot(owned: nil) } },
+            autoStopClock: clock.dependencies,
+            announcementHandler: { _ in }
+        )
+        controller.setKeepAwakeEnabled(true)
+        assertTrue(await settles(controller))
+        XCTAssertEqual(controller.displayedStatus.title, "Paused")
+        controller.setAutoStop(after: 60)
+        XCTAssertNotNil(controller.autoStopDate)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+
+        shouldHold.mutate { $0 = true }
+        state.mutate { $0.source = .ac }
+        controller.refresh()
+        assertTrue(await Task.detached { heldStartWasEntered(entered) }.value)
+        XCTAssertFalse(controller.canSetAutoStop)
+        // Finish the refresh after the deadline but before the one-shot task
+        // runs. The resume path must still withdraw the expired intent.
+        clock.advance(by: .seconds(60), deliver: false)
+        shouldHold.mutate { $0 = false }
+        release.signal()
+        assertTrue(await settles(controller))
+        XCTAssertFalse(controller.isKeepAwakeOn)
+        XCTAssertNil(controller.autoStopDate)
+        XCTAssertTrue(state.read { $0.policies.isEmpty })
+        clock.deliverDue()
+        assertTrue(await eventually { clock.deliveredCount == 1 })
+    }
+
+    @MainActor
+    func testExpirationDuringBeginRestoresTheExactSessionWithoutStartingHeartbeat() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        var heldEffects = effects(state)
+        let issue = try XCTUnwrap(heldEffects.issueLeaseWithPolicy)
+        heldEffects.issueLeaseWithPolicy = { sessionID, policy, window in
+            let result = try await issue(sessionID, policy, window)
+            entered.signal()
+            _ = heldStartWasEntered(release)
+            return result
+        }
+        let controller = PowerController(
+            bootstrap: false,
+            snapshotProvider: { owned in state.read { $0.snapshot(owned: owned) } },
+            sideEffects: heldEffects,
+            safeRollbackWaiter: { state.read { $0.snapshot(owned: nil) } },
+            autoStopClock: clock.dependencies,
+            announcementHandler: { _ in }
+        )
+        controller.refresh()
+        assertTrue(await settles(controller))
+        controller.setAutoStop(after: 60)
+        assertTrue(await Task.detached { heldStartWasEntered(entered) }.value)
+        let startedSession = try XCTUnwrap(controller.activeSessionIDForTesting)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+
+        clock.advance(by: .seconds(60))
+        assertTrue(await eventually { controller.isCancelRestoring })
+        XCTAssertFalse(controller.keepAwakeRequested)
+        XCTAssertNil(controller.autoStopDate)
+        release.signal()
+        assertTrue(await settles(controller))
+        XCTAssertFalse(controller.isKeepAwakeOn)
+        XCTAssertNil(controller.cleanupOwnerSessionIDForTesting)
+        XCTAssertEqual(state.read { $0.terminalSession }, startedSession)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "terminate" }.count }, 1)
+        XCTAssertFalse(state.read { $0.sleepDisabled })
+        XCTAssertTrue(state.read { $0.heartbeatPolicies.isEmpty })
+    }
+
+    @MainActor
+    func testExpirationDuringSourcePresetRestoresWithoutStartingNextPolicy() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let controller = makeController(state, beforeTerminal: {
+            entered.signal()
+            _ = release.wait(timeout: .now() + 5)
+        }, autoStopClock: clock.dependencies)
+        controller.setKeepAwakeEnabled(true)
+        _ = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        controller.setAutoStop(after: 60)
+        let deadline = try XCTUnwrap(controller.autoStopDate)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+        controller.setPowerPolicy(.all)
+        assertTrue(await Task.detached { heldStartWasEntered(entered) }.value)
+        XCTAssertEqual(controller.autoStopDate, deadline)
+        XCTAssertEqual(controller.powerPreferences.sessionPowerPolicy, .pluggedInOnly)
+        XCTAssertFalse(state.read { $0.events.contains("preferences") })
+        XCTAssertFalse(controller.canSetAutoStop)
+
+        clock.advance(by: .seconds(60))
+        assertTrue(await eventually { !controller.keepAwakeRequested && controller.autoStopDate == nil })
+        release.signal()
+        assertTrue(await settles(controller))
+        XCTAssertFalse(controller.isKeepAwakeOn)
+        XCTAssertEqual(controller.powerPreferences.sessionPowerPolicy, .all)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "preferences" }.count }, 1)
+        XCTAssertEqual(state.read { $0.events.filter { $0 == "terminate" }.count }, 1)
+        XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly])
+    }
+
+    @MainActor
+    func testTimedStartRejectsLostHelperWithoutPreparingOrRearming() async {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let controller = makeController(state, autoStopClock: clock.dependencies)
+        controller.refresh()
+        assertTrue(await settles(controller))
+        XCTAssertTrue(controller.canSetAutoStop)
+
+        state.mutate { $0.helperReady = false }
+        controller.setAutoStop(after: 60)
+        assertTrue(await settles(controller))
+        XCTAssertFalse(controller.isKeepAwakeOn)
+        XCTAssertFalse(controller.canSetAutoStop)
+        XCTAssertNil(controller.autoStopDate)
+        XCTAssertFalse(state.read { $0.events.contains("prepare") })
+        XCTAssertTrue(state.read { $0.policies.isEmpty })
+
+        clock.advance(by: .seconds(60))
+        state.mutate { $0.helperReady = true }
+        controller.refresh()
+        assertTrue(await settles(controller))
+        XCTAssertTrue(state.read { $0.policies.isEmpty })
+        XCTAssertFalse(controller.isKeepAwakeOn)
     }
 
     @MainActor
@@ -337,6 +723,85 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
             XCTAssertEqual(state.read { $0.policies.count }, 1, reason)
             XCTAssertFalse(controller.isKeepAwakeOn, reason)
         }
+    }
+
+    @MainActor
+    func testDelayedHeartbeatRollbackClearsWithoutPanelOrRecoveryWrites() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let controller = makeController(state, autoStopClock: clock.dependencies)
+        controller.setKeepAwakeEnabled(true)
+        let sessionID = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        state.mutate { $0.restore(UUID()) }
+        controller.simulateHeartbeatEndForTesting(sessionID: sessionID, epoch: controller.sessionEpochForTesting,
+                                                 reason: "lease-expired-before-renewal")
+        assertTrue(await settles(controller))
+        XCTAssertEqual(controller.operationPhase, .recoveryRequired)
+        XCTAssertTrue(controller.awaitingHeartbeatRollbackVerification)
+        XCTAssertFalse(controller.keepAwakeRequested)
+        let checking = LidPanelContent(controller: controller)
+        XCTAssertEqual(checking.summary.title, "Session ended")
+        XCTAssertTrue(checking.summary.showsProgress)
+        XCTAssertFalse(checking.summary.showsTimer)
+        XCTAssertTrue(checking.status.accessibilityState.contains("checking your sleep settings automatically"))
+        XCTAssertNil(checking.presentation.inlineAction)
+        XCTAssertTrue(checking.awaitingVerification, "Options must still offer a manual Restore")
+        XCTAssertFalse(checking.presentation.masterEnabled)
+        XCTAssertNil(checking.presentation.quickToggleTarget)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+
+        // A different generation's safe terminal is never proof.
+        clock.advance(by: .seconds(5))
+        assertTrue(await eventually { clock.deliveredCount == 1 && clock.pendingCount == 1 })
+        XCTAssertEqual(controller.cleanupOwnerSessionIDForTesting, sessionID)
+
+        // This time the generation matches but its sleep value has not returned.
+        state.mutate { $0.restore(sessionID); $0.acSleep = 0 }
+        clock.advance(by: .seconds(5))
+        assertTrue(await eventually { clock.deliveredCount == 2 && clock.pendingCount == 1 })
+        XCTAssertEqual(controller.cleanupOwnerSessionIDForTesting, sessionID)
+
+        state.mutate { $0.acSleep = 5 }
+        clock.advance(by: .seconds(530))
+        assertTrue(await eventually { controller.operationPhase == .idle })
+        XCTAssertNil(controller.cleanupOwnerSessionIDForTesting)
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertFalse(controller.awaitingHeartbeatRollbackVerification)
+        XCTAssertFalse(controller.isKeepAwakeOn)
+        XCTAssertEqual(state.read { $0.policies }, [.pluggedInOnly])
+        XCTAssertFalse(state.read { $0.events.contains("restore-sleep") || $0.events.contains("terminate") })
+    }
+
+    @MainActor
+    func testDelayedHeartbeatVerificationEndsWithManualRecoveryAvailable() async throws {
+        let state = SwitchFixtureBox(SwitchFixtureState())
+        let clock = SwitchFixtureAutoStopClock()
+        let controller = makeController(state, autoStopClock: clock.dependencies)
+        controller.setKeepAwakeEnabled(true)
+        let sessionID = try await acknowledgeIssuedSession(controller, state: state, count: 1)
+        state.mutate {
+            $0.projectedStatus = .init(state: "recovery-required", reason: "lease-expired-rollback-unverified",
+                                       sessionID: sessionID, updatedAt: Date())
+        }
+        controller.simulateHeartbeatEndForTesting(sessionID: sessionID, epoch: controller.sessionEpochForTesting,
+                                                 reason: "lease-expired-before-renewal")
+        assertTrue(await settles(controller))
+        XCTAssertTrue(controller.awaitingHeartbeatRollbackVerification)
+        XCTAssertEqual(controller.primaryAction, .restoreSleep)
+        XCTAssertEqual(LidSwitchPanelPresentation(controller: controller).inlineAction?.kind, .restoreSleep)
+        assertTrue(await eventually { clock.pendingCount == 1 })
+
+        clock.advance(by: .seconds(600))
+        assertTrue(await eventually { !controller.awaitingHeartbeatRollbackVerification })
+        XCTAssertEqual(clock.pendingCount, 0)
+        XCTAssertFalse(controller.isBusy)
+        XCTAssertEqual(controller.operationPhase, .recoveryRequired)
+        XCTAssertEqual(controller.primaryAction, .restoreSleep)
+        XCTAssertEqual(controller.cleanupOwnerSessionIDForTesting, sessionID)
+        XCTAssertTrue(controller.errorMessage?.contains("Use Restore Sleep") == true)
+        XCTAssertFalse(controller.errorMessage?.contains("lease-expired") == true)
+        XCTAssertEqual(controller.displayedStatus.tone, .warning)
+        XCTAssertFalse(state.read { $0.events.contains("restore-sleep") || $0.events.contains("terminate") })
     }
 
     @MainActor
@@ -810,7 +1275,7 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
             XCTAssertEqual($0 as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
         }
         do {
-            _ = try await issue(UUID(), .all)
+            _ = try await issue(UUID(), .all, HelperBeginWindow())
             XCTFail("XCTest must never issue a production lease")
         } catch {
             XCTAssertEqual(error as? PowerControllerSideEffectError, .productionMutationBlockedInTest)
@@ -842,6 +1307,11 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
     @MainActor
     private func assertPendingProjection(_ controller: PowerController,
                                          file: StaticString = #filePath, line: UInt = #line) {
+        let panel = LidSwitchPanelPresentation(controller: controller)
+        let summary = LidPanelSummary(controller: controller, panel: panel)
+        XCTAssertNotEqual(summary.sky, .day, file: file, line: line)
+        XCTAssertTrue(summary.showsProgress, file: file, line: line)
+        XCTAssertNil(panel.quickToggleTarget, file: file, line: line)
         XCTAssertTrue(controller.isKeepAwakeOn, file: file, line: line)
         XCTAssertEqual(controller.displayedStatus.title, "Verifying…", file: file, line: line)
         XCTAssertEqual(controller.displayedStatus.tone, .progress, file: file, line: line)
@@ -853,7 +1323,8 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
     private func makeController(
         _ state: SwitchFixtureBox<SwitchFixtureState>,
         beforeTerminal: @escaping @Sendable () -> Void = {},
-        beforeSafeRollback: @escaping @Sendable () -> Void = {}
+        beforeSafeRollback: @escaping @Sendable () -> Void = {},
+        autoStopClock: SessionAutoStopClock = .continuous
     ) -> PowerController {
         PowerController(bootstrap: false, snapshotProvider: { owned in state.read { $0.snapshot(owned: owned) } },
                         sideEffects: effects(state, beforeTerminal: beforeTerminal),
@@ -862,6 +1333,7 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
                             return state.read { $0.snapshot(owned: nil) }
                         },
                         restoreVerificationWaiter: { state.read { $0.snapshot(owned: nil) } },
+                        autoStopClock: autoStopClock,
                         announcementHandler: { _ in })
     }
 
@@ -888,7 +1360,7 @@ final class OneSwitchControllerFixtureTests: XCTestCase {
         effects.writePowerPreferences = { preferences in
             state.mutate { $0.events.append("preferences"); $0.preferences = preferences }
         }
-        effects.issueLeaseWithPolicy = { sessionID, policy in
+        effects.issueLeaseWithPolicy = { sessionID, policy, _ in
             state.mutate { $0.events.append("begin"); $0.policies.append(policy); $0.sleepDisabled = true }
             let monotonic = MonotonicClock.seconds()
             return .issued(ActivationLease(sessionID: sessionID, bootID: "fixture", expiresAt: Date().addingTimeInterval(30),
@@ -1006,6 +1478,41 @@ private enum HeldPreparationCancellation: String, CaseIterable, Equatable {
     case unknownSource, recoveryRequired, explicitOff, termination, finalVerificationFailure, administratorFailure
 }
 
+@MainActor
+private final class SwitchFixtureAutoStopClock {
+    private let instant = SwitchFixtureBox(ContinuousClock().now)
+    private var sleepers: [(deadline: ContinuousClock.Instant, resume: CheckedContinuation<Void, Never>)] = []
+    private(set) var deliveredCount = 0
+
+    var pendingCount: Int { sleepers.count }
+
+    var dependencies: SessionAutoStopClock {
+        SessionAutoStopClock(now: { [instant] in instant.read { $0 } },
+                             sleepUntil: { await self.sleep(until: $0) })
+    }
+
+    private func sleep(until deadline: ContinuousClock.Instant) async {
+        // Deliberately deliver canceled jobs too, as if the clock had
+        // already queued a wake when the user changed their selection.
+        if deadline > instant.read({ $0 }) {
+            await withCheckedContinuation { sleepers.append((deadline, $0)) }
+        }
+        deliveredCount += 1
+    }
+
+    func advance(by duration: Duration, deliver: Bool = true) {
+        instant.mutate { $0 = $0.advanced(by: duration) }
+        if deliver { deliverDue() }
+    }
+
+    func deliverDue() {
+        let now = instant.read { $0 }
+        let ready = sleepers.filter { $0.deadline <= now }
+        sleepers.removeAll { $0.deadline <= now }
+        for sleeper in ready { sleeper.resume.resume() }
+    }
+}
+
 private struct SwitchFixtureState {
     var source: PowerSource = .ac
     var preferences: PowerPreferences = .disabled
@@ -1026,7 +1533,7 @@ private struct SwitchFixtureState {
         terminalSession = sessionID
     }
 
-    func snapshot(owned: UUID?) -> PowerSnapshot {
+    func snapshot(owned: UUID?, inventory: PowerInspector.InstallationInventoryState = .valid) -> PowerSnapshot {
         let now = Date()
         return PowerSnapshot(source: source, sleepDisabled: sleepDisabled, sleepDisabledVerified: sleepDisabledVerified,
                              acIdleSleepMinutes: acSleep, batteryIdleSleepMinutes: batterySleep,
@@ -1037,7 +1544,7 @@ private struct SwitchFixtureState {
                                 state: sleepDisabled ? "active" : "terminal", reason: "fixture",
                                 sessionID: owned ?? terminalSession, updatedAt: now),
                              systemBuild: "fixture", systemBuildQualified: true, bundleIntegrityValid: true,
-                             bundleVersionValid: true, checkedAt: now, installationInventoryState: .valid)
+                             bundleVersionValid: true, checkedAt: now, installationInventoryState: inventory)
     }
 }
 
