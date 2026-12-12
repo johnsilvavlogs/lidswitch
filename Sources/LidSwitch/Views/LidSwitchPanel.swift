@@ -134,7 +134,7 @@ struct LidSwitchPanel: View {
 
     @ViewBuilder
     private var statusIndicator: some View {
-        if controller.isBusy || controller.isChecking {
+        if controller.isBusy || controller.isChecking || controller.awaitingStartVerification {
             ProgressView()
                 .controlSize(.small)
                 .accessibilityLabel(progressAccessibilityLabel)
@@ -294,6 +294,18 @@ struct LidSwitchPanel: View {
                 Text(controller.displayedStatus.detail)
                 Divider()
 
+                // Keep an explicit recovery route without making a delayed
+                // read look like a request to change power settings again.
+                if controller.awaitingStartVerification {
+                    Button {
+                        controller.restoreNow()
+                    } label: {
+                        Label("Restore Sleep", systemImage: "moon.zzz.fill")
+                    }
+                    .keyboardShortcut("k", modifiers: [.command])
+                    .accessibilityHint("Restores and verifies normal sleep.")
+                }
+
                 // The visible inline Refresh owns Command-R when present.
                 if presentation.inlineAction?.kind != .refresh {
                     Button {
@@ -322,7 +334,9 @@ struct LidSwitchPanel: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityHint(presentation.inlineAction?.kind == .refresh
+            .accessibilityHint(controller.awaitingStartVerification
+                ? "Shows technical status, Restore Sleep, and helper removal."
+                : presentation.inlineAction?.kind == .refresh
                 ? "Shows technical status and helper removal."
                 : "Shows technical status, Refresh, and helper removal.")
 

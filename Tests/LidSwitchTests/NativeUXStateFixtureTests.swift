@@ -877,7 +877,11 @@ final class NativeUXStateFixtureTests: XCTestCase {
 
     @MainActor
     func testCancelledStartAfterBothTimeoutsRequiresLiveExactReadbackAndConsistentNativeState() async {
-        enum Case: CaseIterable { case idle, interrupted, wrongID, active, disabled, timerConflict, rejected, outage }
+        enum Case: CaseIterable {
+            case idle, interrupted, wrongID, active, disabled, timerConflict, rejected, outage
+            case outageWithOverride, outageWithTimerChange
+            var timesOut: Bool { self == .outage || self == .outageWithOverride || self == .outageWithTimerChange }
+        }
         for scenario in Case.allCases {
             let release = DispatchSemaphore(value: 0)
             defer { release.signal() }
@@ -908,7 +912,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
                 XCTAssertEqual(id, issued.read { $0 })
                 XCTAssertTrue(timeout > 0 && timeout <= 10)
                 calls.mutate { $0.append("read") }
-                if scenario == .outage || (scenario == .interrupted && calls.read({ $0.count }) == 2) {
+                if scenario.timesOut || (scenario == .interrupted && calls.read({ $0.count }) == 2) {
                     throw HelperControlError.indeterminateTransport(60)
                 }
                 if scenario == .rejected { throw HelperControlError.rejected("recovery-required") }
@@ -928,8 +932,8 @@ final class NativeUXStateFixtureTests: XCTestCase {
             await assertEventually { issued.read { $0 != nil } }
             controller.cancelPendingStart()
             controller.prepareForSystemTermination { answer in replies.mutate { $0.append(answer) } }
-            observation.mutate { $0 = makeSnapshot(sleepDisabled: scenario == .disabled,
-                                                   acIdleSleepMinutes: scenario == .timerConflict ? 7 : 5,
+            observation.mutate { $0 = makeSnapshot(sleepDisabled: scenario == .disabled || scenario == .outageWithOverride,
+                                                   acIdleSleepMinutes: scenario == .timerConflict || scenario == .outageWithTimerChange ? 7 : 5,
                                                    status: prior) }
             release.signal()
             await assertEventually { !replies.read { $0.isEmpty } }
@@ -937,20 +941,26 @@ final class NativeUXStateFixtureTests: XCTestCase {
             XCTAssertEqual(replies.read { $0 }, [success], "\(scenario)")
             XCTAssertEqual(controller.operationPhase, success ? .idle : .recoveryRequired)
             XCTAssertEqual(controller.cleanupOwnerSessionIDForTesting == nil, success)
-            let reads = scenario == .outage ? 3 : scenario == .interrupted ? 2 : 1
+            XCTAssertEqual(controller.awaitingStartVerification, scenario == .outage, "\(scenario)")
+            if !success, scenario != .outage {
+                XCTAssertEqual(controller.displayedStatus.title, "Restore required")
+                XCTAssertEqual(LidSwitchPanelPresentation(controller: controller).inlineAction?.kind, .restoreSleep)
+            }
+            let reads = scenario.timesOut ? 3 : scenario == .interrupted ? 2 : 1
             XCTAssertEqual(calls.read { $0 }, ["end"] + Array(repeating: "read", count: reads))
             XCTAssertEqual(controller.snapshot.helperStatus, prior)
         }
     }
 
     @MainActor
-    func testLateHelperReturnAfterLostEndResolvesViaRefreshRestoreOrQuitWithoutAnotherMutation() async {
-        for action in ["refresh", "restore", "quit"] {
+    func testLateHelperReturnResolvesAutomaticallyOrViaRefreshRestoreOrQuitWithoutAnotherMutation() async {
+        for action in ["automatic", "refresh", "restore", "quit"] {
             let calls = UXLockedBox([String]())
             let replies = UXLockedBox([Bool]())
             let ready = UXLockedBox(false)
             let stale = makeSnapshot(status: HelperStatusRecord(state: "terminal", reason: "user-end",
                 sessionID: UUID(), updatedAt: Date().addingTimeInterval(-600)))
+            let detached = makeSnapshot(status: stale.helperStatus, pendingInventory: true)
             var effects = PowerControllerSideEffects.lifecycleFixture(
                 { event in calls.mutate { $0.append(event) } },
                 issueLease: { _ in .authorityMayRemain("lost-begin") },
@@ -959,6 +969,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
                 terminalResolution: { _, _ in .endReplyLost }
             )
             effects.inspectDetachedIdle = { id, timeout in
+                if timeout <= 1 { calls.mutate { $0.append("retry") } }
                 guard ready.read({ $0 }) else { throw HelperControlError.indeterminateTransport(60) }
                 XCTAssertLessThanOrEqual(timeout, 1)
                 calls.mutate { $0.append("live") }
@@ -966,20 +977,40 @@ final class NativeUXStateFixtureTests: XCTestCase {
                                           state: .idle, power: .ac, sleepDisabled: false, acSleepMinutes: 5)
             }
             let controller = PowerController(
-                bootstrap: false, snapshotProvider: { _ in stale }, sideEffects: effects,
+                bootstrap: false, snapshotProvider: { _ in stale },
+                rollbackSnapshotProvider: { detached }, sideEffects: effects,
                 safeRollbackWaiter: { XCTFail("Unexpected status polling"); return stale },
                 restoreVerificationWaiter: { XCTFail("Unexpected repeated RESTORE"); return stale },
                 announcementHandler: { _ in }
             )
             controller.startSession()
-            await assertEventually { controller.operationPhase == .recoveryRequired && !controller.isBusy }
+            await assertEventually {
+                controller.operationPhase == .recoveryRequired && !controller.isBusy
+                    && !controller.isChecking && controller.snapshot.helperReady
+                    && calls.read { $0.contains("retry") } && !controller.startReadbackInFlightForTesting
+            }
+            XCTAssertTrue(controller.awaitingStartVerification, action)
+            XCTAssertTrue(controller.requiresTerminationCleanup, action)
+            XCTAssertEqual(controller.displayedStatus.title, "Waiting for helper", action)
+            XCTAssertNil(controller.errorMessage, action)
+            let waiting = LidSwitchPanelPresentation(controller: controller)
+            XCTAssertFalse(waiting.masterEnabled)
+            XCTAssertFalse(waiting.sourceChoicesEnabled)
+            XCTAssertEqual(waiting.inlineAction?.kind, .refresh)
+            XCTAssertEqual(waiting.inlineAction?.title, "Check Again")
+            XCTAssertTrue(waiting.guidance?.contains("automatically") == true)
             ready.mutate { $0 = true }
             switch action {
+            case "automatic": break
             case "refresh": controller.refresh()
             case "restore": controller.restoreNow()
             default: controller.prepareForSystemTermination { answer in replies.mutate { $0.append(answer) } }
             }
-            await assertEventually { controller.operationPhase == .idle && !controller.isBusy }
+            await assertEventually {
+                controller.operationPhase == .idle && !controller.isBusy && !controller.isChecking
+                    && (action == "quit" || controller.snapshot.helperReady)
+            }
+            XCTAssertFalse(controller.awaitingStartVerification, action)
             XCTAssertNil(controller.cleanupOwnerSessionIDForTesting, action)
             XCTAssertFalse(controller.requiresTerminationCleanup, action)
             XCTAssertEqual(replies.read { $0 }, action == "quit" ? [true] : [], action)
@@ -987,6 +1018,123 @@ final class NativeUXStateFixtureTests: XCTestCase {
                            ["end", "live"], action)
             XCTAssertFalse(controller.errorMessage?.contains("Use Restore Sleep") == true, action)
         }
+    }
+
+    @MainActor
+    func testLateReadbackRejectsAConflictingReplyAndRestoresTheManualAction() async {
+        let snapshot = makeSnapshot()
+        let reads = UXLockedBox(0)
+        let ends = UXLockedBox(0)
+        var effects = PowerControllerSideEffects.lifecycleFixture(
+            { _ in },
+            issueLease: { _ in .authorityMayRemain("indeterminate-transport-60") },
+            terminateLease: { _, _ in ends.mutate { $0 += 1 } },
+            makeHeartbeat: { _, _, _, _ in XCTFail("No owner"); return nil },
+            terminalResolution: { _, _ in .endReplyLost }
+        )
+        effects.inspectDetachedIdle = { id, timeout in
+            reads.mutate { $0 += 1 }
+            if timeout > 1 { throw HelperControlError.indeterminateTransport(60) }
+            return HelperControlReply(reason: "idle", sessionID: id, expiryMonotonic: 0,
+                                      state: .idle, power: .ac, sleepDisabled: false, acSleepMinutes: 9)
+        }
+        let controller = PowerController(
+            bootstrap: false, snapshotProvider: { _ in snapshot }, sideEffects: effects,
+            safeRollbackWaiter: { XCTFail("Do not poll an old receipt"); return snapshot },
+            announcementHandler: { _ in }
+        )
+        controller.startSession()
+        await assertEventually { controller.awaitingStartVerification }
+        controller.refreshManually()
+        await assertEventually { !controller.isChecking && !controller.awaitingStartVerification }
+        XCTAssertNotNil(controller.cleanupOwnerSessionIDForTesting)
+        XCTAssertEqual(controller.displayedStatus.title, "Restore required")
+        XCTAssertEqual(LidSwitchPanelPresentation(controller: controller).inlineAction?.kind, .restoreSleep)
+        XCTAssertEqual(reads.read { $0 }, 4)
+        XCTAssertEqual(ends.read { $0 }, 1)
+    }
+
+    @MainActor
+    func testNewerPowerWarningSupersedesAnInFlightIdleReadback() async {
+        let old = makeSnapshot()
+        let detached = makeSnapshot(status: old.helperStatus, pendingInventory: true)
+        let warning = makeSnapshot(sleepDisabled: true, status: old.helperStatus)
+        let current = UXLockedBox(old)
+        let pending = UXLockedBox(false)
+        let reads = UXLockedBox(0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        var effects = PowerControllerSideEffects.lifecycleFixture(
+            { _ in },
+            issueLease: { _ in .authorityMayRemain("lost-begin") },
+            terminateLease: { _, _ in },
+            makeHeartbeat: { _, _, _, _ in nil },
+            terminalResolution: { _, _ in .endReplyLost }
+        )
+        effects.inspectDetachedIdle = { id, timeout in
+            if timeout > 1 { throw HelperControlError.indeterminateTransport(60) }
+            reads.mutate { $0 += 1 }
+            pending.mutate { $0 = true }
+            _ = release.wait(timeout: .now() + 3)
+            return HelperControlReply(reason: "idle", sessionID: id, expiryMonotonic: 0,
+                                      state: .idle, power: .ac, sleepDisabled: false, acSleepMinutes: 5)
+        }
+        let controller = PowerController(
+            bootstrap: false, snapshotProvider: { _ in current.read { $0 } },
+            rollbackSnapshotProvider: { detached }, sideEffects: effects,
+            safeRollbackWaiter: { XCTFail("Unexpected polling"); return old },
+            announcementHandler: { _ in }
+        )
+        controller.startSession()
+        await assertEventually { pending.read { $0 } && controller.startReadbackInFlightForTesting }
+        current.mutate { $0 = warning }
+        controller.refreshManually()
+        await assertEventually { controller.snapshot.sleepDisabled && !controller.isChecking }
+        release.signal()
+        await assertEventually { !controller.startReadbackInFlightForTesting }
+        XCTAssertTrue(controller.snapshot.sleepDisabled)
+        XCTAssertFalse(controller.awaitingStartVerification)
+        XCTAssertEqual(controller.displayedStatus.title, "Restore required")
+        XCTAssertNotNil(controller.cleanupOwnerSessionIDForTesting)
+        XCTAssertEqual(reads.read { $0 }, 1)
+    }
+
+    @MainActor
+    func testTimedOutStartWithVerifiedIdleOffersOneFreshStartWithoutWireDetails() async {
+        let snapshot = makeSnapshot()
+        let detached = makeSnapshot(status: snapshot.helperStatus, pendingInventory: true)
+        let ends = UXLockedBox(0)
+        var effects = PowerControllerSideEffects.lifecycleFixture(
+            { _ in },
+            issueLease: { _ in .authorityMayRemain("indeterminate-transport-60") },
+            terminateLease: { _, _ in ends.mutate { $0 += 1 } },
+            makeHeartbeat: { _, _, _, _ in XCTFail("No owner"); return nil },
+            terminalResolution: { _, _ in .endReplyLost }
+        )
+        effects.inspectDetachedIdle = { id, _ in
+            HelperControlReply(reason: "idle", sessionID: id, expiryMonotonic: 0,
+                               state: .idle, power: .ac, sleepDisabled: false, acSleepMinutes: 5)
+        }
+        let controller = PowerController(
+            bootstrap: false, snapshotProvider: { _ in snapshot },
+            rollbackSnapshotProvider: { detached }, sideEffects: effects,
+            safeRollbackWaiter: { XCTFail("No polling after confirmation"); return snapshot },
+            announcementHandler: { _ in }
+        )
+        controller.startSession()
+        await assertEventually {
+            !controller.isBusy && !controller.isChecking && controller.operationPhase == .idle
+                && controller.snapshot.helperReady
+        }
+        XCTAssertEqual(ends.read { $0 }, 1)
+        XCTAssertFalse(controller.requiresTerminationCleanup)
+        XCTAssertEqual(controller.displayedStatus.title, "Off")
+        XCTAssertTrue(LidSwitchPanelPresentation(controller: controller).masterEnabled)
+        let message = controller.errorMessage ?? ""
+        XCTAssertTrue(message.contains("didn’t reply in time"))
+        XCTAssertTrue(message.contains("Try turning on Keep Mac awake again"))
+        XCTAssertFalse(message.contains("transport"))
+        XCTAssertFalse(message.contains("generation"))
     }
 
     @MainActor
@@ -1739,7 +1887,8 @@ final class NativeUXStateFixtureTests: XCTestCase {
         XCTAssertFalse(controller.requiresTerminationCleanup)
         XCTAssertEqual(controller.displayedStatus.title, "Off")
         XCTAssertTrue(controller.errorMessage?.contains("Session did not start") == true)
-        XCTAssertTrue(controller.errorMessage?.contains("no power rollback was claimed") == true)
+        XCTAssertTrue(controller.errorMessage?.contains("No change to your sleep settings was confirmed") == true)
+        XCTAssertFalse(controller.errorMessage?.contains("restored") == true)
         XCTAssertFalse(events.read { $0.contains("unexpected-remote-terminal") })
     }
 
@@ -2397,6 +2546,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
         status: HelperStatusRecord? = nil,
         helperArtifactsPresent: Bool = true,
         helperLoaded: Bool = true,
+        pendingInventory: Bool = false,
         checkedAt: Date = Date()
     ) -> PowerSnapshot {
         let safeTerminal = HelperStatusRecord(
@@ -2412,7 +2562,7 @@ final class NativeUXStateFixtureTests: XCTestCase {
             acIdleSleepMinutes: acIdleSleepMinutes,
             preferences: .disabled,
             helperArtifactsPresent: helperArtifactsPresent,
-            helperLoaded: helperLoaded,
+            helperLoaded: pendingInventory ? false : helperLoaded,
             helperNeedsUpdate: false,
             legacyLoginItemPresent: false,
             legacyLoginItemLoaded: false,
@@ -2421,10 +2571,10 @@ final class NativeUXStateFixtureTests: XCTestCase {
             helperStatus: status ?? safeTerminal,
             systemBuild: ReleaseIdentity.qualifiedSystemBuild,
             systemBuildQualified: true,
-            bundleIntegrityValid: true,
-            bundleVersionValid: true,
+            bundleIntegrityValid: !pendingInventory,
+            bundleVersionValid: !pendingInventory,
             checkedAt: checkedAt,
-            installationInventoryState: .valid
+            installationInventoryState: pendingInventory ? .pending : .valid
         )
     }
 

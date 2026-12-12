@@ -72,7 +72,11 @@ struct LidSwitchPanelPresentation: Equatable {
         let settled = phase == .idle || phase == .recoveryRequired
         let canRetryRead = !snapshot.sleepDisabledVerified || !snapshot.source.isKnown
             || snapshot.installationInventoryIndeterminate
-        if settled, primary == .restoreSleep, !isOn {
+        if controller.awaitingStartVerification {
+            inlineAction = Action(kind: .refresh, title: "Check Again", symbol: "arrow.clockwise",
+                                  hint: "Checks the helper and your sleep settings now. Command-R.",
+                                  isEnabled: available)
+        } else if settled, primary == .restoreSleep, !isOn {
             inlineAction = Action(kind: .restoreSleep, title: "Restore Sleep", symbol: "moon.zzz.fill",
                                   hint: "Restores and verifies normal sleep. Command-K.",
                                   isEnabled: !controller.isBusy)
@@ -104,6 +108,8 @@ struct LidSwitchPanelPresentation: Equatable {
             masterHint = "Turn off to stop keeping your Mac awake and restore your sleep settings."
         } else if masterEnabled {
             masterHint = "Keeps your Mac awake on the selected power sources. Command-K turns it on."
+        } else if controller.awaitingStartVerification {
+            masterHint = HelperRestoreGuidance.awaitingStartVerification
         } else if let action = inlineAction, action.isEnabled {
             masterHint = "Use \(action.title) before turning on Keep Mac awake."
         } else if noSources {
@@ -124,7 +130,9 @@ struct LidSwitchPanelPresentation: Equatable {
         case .removingHelper:
             guidance = "Restoring sleep and removing the helper. Keep LidSwitch open."
         case .idle, .recoveryRequired:
-            if let action = inlineAction, action.kind == .restoreSleep {
+            if controller.awaitingStartVerification {
+                guidance = controller.displayedStatus.detail
+            } else if let action = inlineAction, action.kind == .restoreSleep {
                 guidance = "Sleep restoration is not verified. Keep LidSwitch open and choose Restore Sleep."
             } else if let action = inlineAction, action.kind == .prepareHelper {
                 guidance = "Choose \(action.title) to continue. macOS requires administrator approval."

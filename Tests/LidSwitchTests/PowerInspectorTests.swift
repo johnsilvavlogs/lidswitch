@@ -945,7 +945,7 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertTrue(controller.contains("freshSnapshot.acIdleSleepMinutes.map { $0 >= 0 } == true"))
         XCTAssertTrue(controller.contains("freshSnapshot.batteryIdleSleepMinutes.map { $0 >= 0 } == true"))
         XCTAssertTrue(controller.contains("reply.sessionID == sessionID"))
-        XCTAssertTrue(controller.contains("no power rollback was claimed"))
+        XCTAssertTrue(controller.contains("No change to your sleep settings was confirmed"))
     }
     func testSystemPowerSystemReadsLiveOverrideAndNativePowerPreferencesWithoutPMSet() {
         let values: [String: Any] = [

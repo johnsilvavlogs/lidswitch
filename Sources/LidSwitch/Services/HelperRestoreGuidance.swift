@@ -49,6 +49,22 @@ extension HelperControlError: LocalizedError {
 
 enum HelperRestoreGuidance {
     static let repairDetail = "Normal sleep has not been verified. Choose Repair Helper to run the administrator recovery check. Keep LidSwitch open until restoration is verified."
+    static let awaitingStartVerification = "Keep LidSwitch open. It will check your sleep settings again automatically."
+
+    // Wire reasons are diagnostic identifiers. A timeout, a rejected
+    // request and a failed restoration need different instructions.
+    static func startFailure(_ reason: String) -> String {
+        if reason.hasPrefix("indeterminate-transport-") {
+            return "The helper didn’t reply in time."
+        }
+        switch reason {
+        case "helper-unavailable": return "LidSwitch couldn’t reach the helper."
+        case "preflight-failed", "power-source-excluded", "ac-disconnect":
+            return "Check your Mac’s power source and sleep settings."
+        case "begin-withdrawn": return "The start request expired or was cancelled."
+        default: return "LidSwitch couldn’t confirm the start with the helper."
+        }
+    }
 
     static func nextStep(requiresRepair: Bool) -> String {
         requiresRepair
