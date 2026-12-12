@@ -61,7 +61,9 @@ struct LidPanelSummary: Equatable {
         } else if ready {
             sky = .night
             title = status.title
-            if snapshot.previousPeerProcessEndedSafely {
+            if let kept = snapshot.preservedTimerDetail {
+                caption = kept
+            } else if snapshot.previousPeerProcessEndedSafely {
                 caption = "Sleep settings restored."
             } else if controller.powerPreferences.sessionPowerPolicy != nil
                         && !snapshot.preferences.allows(snapshot.source) {
@@ -72,7 +74,8 @@ struct LidPanelSummary: Equatable {
         } else if restoring || verifying {
             sky = .overcast
             title = status.title
-            caption = restoring ? "Keep LidSwitch open." : "Wait before closing the lid."
+            caption = restoring ? "Keep LidSwitch open."
+                : snapshot.timerCheckPending ? "Keep the lid open." : "Wait before closing the lid."
         } else if !snapshot.helperReady && !isWarning && panel.masterEnabled && settled && !showsProgress {
             sky = .night
             title = "Off"
@@ -83,7 +86,10 @@ struct LidPanelSummary: Equatable {
             caption = nil
         }
 
-        if controller.checkingSleepAfterSession {
+        if (settled || controller.operationPhase == .recoveryRequired),
+           let detail = HelperRestoreGuidance.recoveryDetail(snapshot, requiresRepair: controller.restoreRequiresHelperRepair) {
+            note = detail
+        } else if controller.checkingSleepAfterSession {
             note = "Keep the lid open until the check finishes."
         } else if let error = controller.errorMessage {
             note = error

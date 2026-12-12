@@ -160,6 +160,9 @@ struct PowerSnapshot: Equatable, Sendable {
     /// inactive. It routes to safe preparation, never session authority.
     let staleCanonicalLegacyLeasePresent: Bool
     let ownedSessionID: UUID?
+    /// Source selection at BEGIN. Edits to the next session cannot narrow
+    /// the readings needed to verify this one.
+    let ownedPowerPolicy: SessionPowerPolicy?
     let helperStatus: HelperStatusRecord?
     let systemBuild: String?
     let systemBuildQualified: Bool
@@ -196,7 +199,8 @@ struct PowerSnapshot: Equatable, Sendable {
         checkedAt: Date,
         installationInventoryState: PowerInspector.InstallationInventoryState? = nil,
         helperLaunchdState: PowerInspector.LaunchdPresence? = nil,
-        legacyLaunchdState: PowerInspector.LaunchdPresence? = nil
+        legacyLaunchdState: PowerInspector.LaunchdPresence? = nil,
+        ownedPowerPolicy: SessionPowerPolicy? = nil
     ) {
         self.source = source
         self.sleepDisabled = sleepDisabled
@@ -215,6 +219,7 @@ struct PowerSnapshot: Equatable, Sendable {
         self.activationLeaseRecoveredLegacyEvidence = activationLeaseRecoveredLegacyEvidence
         self.staleCanonicalLegacyLeasePresent = staleCanonicalLegacyLeasePresent
         self.ownedSessionID = ownedSessionID
+        self.ownedPowerPolicy = ownedSessionID == nil ? nil : (ownedPowerPolicy ?? preferences.sessionPowerPolicy)
         self.helperStatus = helperStatus
         self.systemBuild = systemBuild
         self.systemBuildQualified = systemBuildQualified
@@ -255,7 +260,7 @@ struct PowerSnapshot: Equatable, Sendable {
         legacyLaunchdState: .indeterminate
     )
 
-    func withPreferences(_ preferences: PowerPreferences) -> PowerSnapshot {
+    func withPreferences(_ preferences: PowerPreferences, ownedPowerPolicy: SessionPowerPolicy? = nil) -> PowerSnapshot {
         PowerSnapshot(
             source: source,
             sleepDisabled: sleepDisabled,
@@ -282,7 +287,8 @@ struct PowerSnapshot: Equatable, Sendable {
             checkedAt: checkedAt,
             installationInventoryState: installationInventoryState,
             helperLaunchdState: helperLaunchdState,
-            legacyLaunchdState: legacyLaunchdState
+            legacyLaunchdState: legacyLaunchdState,
+            ownedPowerPolicy: ownedPowerPolicy ?? self.ownedPowerPolicy
         )
     }
 
@@ -313,7 +319,8 @@ struct PowerSnapshot: Equatable, Sendable {
             checkedAt: checkedAt,
             installationInventoryState: .indeterminate(reason),
             helperLaunchdState: .indeterminate,
-            legacyLaunchdState: .indeterminate
+            legacyLaunchdState: .indeterminate,
+            ownedPowerPolicy: ownedPowerPolicy
         )
     }
 
@@ -344,14 +351,43 @@ struct PowerSnapshot: Equatable, Sendable {
             || staleCanonicalLegacyLeasePresent
     }
 
-    var sessionActive: Bool {
-        guard let ownedSessionID else { return false }
-        return preferences.allows(source)
+    /// A contradictory timer with a live generation withholds the Awake
+    /// claim. It does not authorize a second writer to restore the override.
+    var hasCurrentSessionClaim: Bool {
+        guard let ownedSessionID, let policy = ownedPowerPolicy, source.isKnown else { return false }
+        return (source.isAC ? policy.pluggedIn : policy.onBattery)
             && sleepDisabledVerified
             && sleepDisabled
             && helperStatus?.state == "active"
             && helperStatus?.sessionID == ownedSessionID
             && helperStatus?.isFresh(at: checkedAt) == true
+    }
+
+    private var selectedTimersAreZero: Bool? {
+        ownedPowerPolicy?.selectedTimersAreZero(ac: acIdleSleepMinutes, battery: batteryIdleSleepMinutes)
+    }
+
+    var sessionActive: Bool {
+        hasCurrentSessionClaim && selectedTimersAreZero == true && !hasCriticalSafetyIssue
+    }
+
+    var timerCheckPending: Bool {
+        hasCurrentSessionClaim && selectedTimersAreZero != true && !hasCriticalSafetyIssue
+    }
+
+    var preservedTimerDetail: String? {
+        guard ownedSessionID == nil, source.isKnown, sleepDisabledVerified, !sleepDisabled,
+              let status = helperStatus, status.sessionID != nil, status.state == "terminal",
+              status.bootID != nil, status.isFresh(at: checkedAt),
+              let kept = PreservedSleepTimers(rawValue: status.reason),
+              !kept.pluggedIn || (1...1_440).contains(acIdleSleepMinutes ?? 0),
+              !kept.onBattery || (1...1_440).contains(batteryIdleSleepMinutes ?? 0)
+        else { return nil }
+        switch kept {
+        case .ac: return "Kept your plugged-in timer."
+        case .battery: return "Kept your battery timer."
+        case .both: return "Kept both sleep timers."
+        }
     }
 
     var sessionPending: Bool {
@@ -360,6 +396,11 @@ struct PowerSnapshot: Equatable, Sendable {
 
     var helperRecoveryRequired: Bool {
         helperStatus?.state == "recovery-required"
+    }
+
+    var sleepRecoveryIssue: SleepRecoveryIssue? {
+        guard helperRecoveryRequired, let reason = helperStatus?.reason else { return nil }
+        return SleepRecoveryIssue(rawValue: reason)
     }
 
     /// A terminal projection is informational only after the app has lost its
@@ -420,7 +461,7 @@ struct PowerSnapshot: Equatable, Sendable {
 
     var restoreRequired: Bool {
         helperRecoveryRequired
-            || (sleepDisabledVerified && sleepDisabled && !sessionActive)
+            || (sleepDisabledVerified && sleepDisabled && !hasCurrentSessionClaim)
     }
 
     var hasCriticalSafetyIssue: Bool {
@@ -522,6 +563,9 @@ struct PowerSnapshot: Equatable, Sendable {
         if sessionActive {
             return "Awake"
         }
+        if timerCheckPending {
+            return selectedTimersAreZero == false ? "Timer changed" : "Checking timers…"
+        }
         if installationInventoryPending {
             return "Checking installation"
         }
@@ -567,7 +611,8 @@ struct PowerSnapshot: Equatable, Sendable {
             return "An installed legacy activation lease was archived after its canonical name was verified absent. The archive is diagnostic evidence only."
         }
         if helperRecoveryRequired {
-            return "The helper could not verify a complete rollback. Use Restore Sleep before starting another session or quitting."
+            return HelperRestoreGuidance.recoveryDetail(self)
+                ?? "The helper could not verify a complete rollback. Use Restore Sleep before starting another session or quitting."
         }
         if restoreRequired {
             return "LidSwitch is inactive, but macOS still reports an active system sleep override. Restore it before doing anything else."
@@ -580,6 +625,10 @@ struct PowerSnapshot: Equatable, Sendable {
         }
         if sessionActive {
             return "Your Mac stays awake with the lid closed. Turning off restores normal sleep."
+        }
+        if timerCheckPending {
+            let issue = selectedTimersAreZero == false ? "A sleep timer changed." : "A sleep timer is unavailable."
+            return "\(issue) Keep the lid open. Turn off to end the session."
         }
         if installationInventoryPending {
             return "Checking the installed helper and app bundle. Protection stays off until this exact check finishes."
@@ -606,6 +655,7 @@ struct PowerSnapshot: Equatable, Sendable {
             return "Waiting for the helper to verify the live system override."
         }
         if helperReady {
+            if let preservedTimerDetail { return preservedTimerDetail }
             if source.isAC {
                 return "Turn on Keep Mac awake to prevent sleep when the lid is closed."
             }
@@ -630,7 +680,8 @@ struct PowerSnapshot: Equatable, Sendable {
             override = "System sleep override unavailable"
         }
         let ac = acIdleSleepMinutes.map { $0 == 0 ? "AC idle sleep: Never" : "AC idle sleep: \($0)m" } ?? "AC idle sleep unavailable"
-        return "\(override) · \(ac)"
+        let battery = batteryIdleSleepMinutes.map { $0 == 0 ? "Battery idle sleep: Never" : "Battery idle sleep: \($0)m" } ?? "Battery idle sleep unavailable"
+        return "\(override) · \(ac) · \(battery)"
     }
 
     var accessibilityState: String {

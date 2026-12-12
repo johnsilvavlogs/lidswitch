@@ -413,6 +413,7 @@ final class SleepTimerRecoveryTests: XCTestCase {
         let accepted = reply()
         XCTAssertTrue(evidence.accepts(accepted))
         XCTAssertTrue(evidence.confirms(accepted, with: sample()))
+        XCTAssertTrue(evidence.confirms(reply(power: .disconnected), with: sample()))
         XCTAssertTrue(evidence.confirmsTerminalStatus(sample()))
         XCTAssertTrue(evidence.accepts(reply(reason: "user-end", ac: 10)))
         for invalid in [reply(session: UUID()), reply(reason: "user-end"), reply(reason: "preserved-future"),
@@ -581,6 +582,54 @@ final class SleepTimerRecoveryTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testAwakeRequiresEverySelectedTimerAndIgnoresUnselectedOnes() {
+        for policy in [SessionPowerPolicy.pluggedInOnly, .batteryOnly, .all] {
+            for ac in [0, 7, nil] as [Int?] {
+                for battery in [0, 7, nil] as [Int?] {
+                    let reading = snapshot(policy: policy, ac: ac, battery: battery)
+                    let valid = (!policy.pluggedIn || ac == 0) && (!policy.onBattery || battery == 0)
+                    XCTAssertEqual(reading.sessionActive, valid)
+                    XCTAssertEqual(reading.statusTitle == "Awake", valid)
+                    XCTAssertEqual(reading.sessionPending, !valid)
+                    XCTAssertFalse(reading.restoreRequired, "a presentation discrepancy cannot request a power change")
+                }
+            }
+        }
+    }
+
+    func testChangingPreferencesCannotRedefineTheActiveSession() {
+        let changed = snapshot(policy: .all, ac: 0, battery: 7).withPreferences(.disabled)
+        XCTAssertEqual(changed.ownedPowerPolicy, .all)
+        XCTAssertFalse(changed.sessionActive)
+        XCTAssertTrue(changed.timerCheckPending)
+        XCTAssertEqual(changed.statusTitle, "Timer changed")
+        XCTAssertFalse(changed.restoreRequired)
+        let acOnly = snapshot(policy: .pluggedInOnly, ac: 0, battery: 7)
+        let both = PowerPreferences(keepAwakeEnabled: false, allowBatteryKeepAwake: true)
+        XCTAssertTrue(acOnly.withPreferences(both).sessionActive)
+        XCTAssertFalse(acOnly.withIndeterminateInstallationInventory(reason: "fixture").sessionActive)
+        let unreadable = snapshot(policy: .all, ac: 0, battery: nil)
+        XCTAssertEqual(unreadable.statusTitle, "Checking timers…")
+        XCTAssertTrue(unreadable.systemSummary.contains("Battery idle sleep unavailable"))
+    }
+
+    private func snapshot(policy: SessionPowerPolicy, ac: Int?, battery: Int?) -> PowerSnapshot {
+        let id = UUID(), now = Date()
+        return PowerSnapshot(
+            source: policy.pluggedIn ? .ac : .battery(percent: 67),
+            sleepDisabled: true, sleepDisabledVerified: true,
+            acIdleSleepMinutes: ac, batteryIdleSleepMinutes: battery,
+            preferences: PowerPreferences(keepAwakeEnabled: false, allowBatteryKeepAwake: policy.onBattery,
+                                          allowPluggedInKeepAwake: policy.pluggedIn),
+            helperArtifactsPresent: true, helperLoaded: true, helperNeedsUpdate: false,
+            legacyLoginItemPresent: false, legacyLoginItemLoaded: false,
+            activationLease: nil, ownedSessionID: id,
+            helperStatus: .init(state: "active", reason: "verified", sessionID: id, updatedAt: now),
+            systemBuild: ReleaseIdentity.qualifiedSystemBuild, systemBuildQualified: true,
+            bundleIntegrityValid: true, bundleVersionValid: true, checkedAt: now
+        )
     }
 
     func testAChangeDuringCorrectionReservationVetoesRearmingOrUndoingIt() throws {

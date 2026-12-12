@@ -1,4 +1,5 @@
 import Foundation
+import LidSwitchCore
 import LidSwitchXPCBridge
 
 /// Presentation and routing only. No error, status projection, or repair CTA
@@ -48,6 +49,37 @@ extension HelperControlError: LocalizedError {
 }
 
 enum HelperRestoreGuidance {
+    static func recoveryDetail(_ snapshot: PowerSnapshot, requiresRepair: Bool = false) -> String? {
+        guard snapshot.helperRecoveryRequired else { return nil }
+        let issue: String
+        switch snapshot.sleepRecoveryIssue {
+        case .activationChanged: issue = "Sleep settings changed during setup."
+        case .restorationChanged: issue = "Sleep settings changed during recovery."
+        case .timerChanged: issue = "A sleep timer changed again."
+        case .resultIndeterminate, .resultUnknown: issue = "Sleep settings remain unverified."
+        case nil:
+            switch snapshot.helperStatus?.reason {
+            case "power-precondition-conflict": issue = "The plugged-in timer changed."
+            case "battery-precondition-conflict": issue = "The battery timer changed."
+            default: return nil
+            }
+        }
+        let live = snapshot.sleepDisabledVerified
+            ? (snapshot.sleepDisabled ? "Sleep is still disabled." : "The sleep override is off.")
+            : "The sleep override is unverified."
+        let action: String
+        if snapshot.ownedSessionID != nil {
+            action = "Turn off to end the session."
+        } else if snapshot.helperReady && !requiresRepair {
+            action = "Choose Restore Sleep to check again."
+        } else if snapshot.canPrepareHelper && snapshot.sleepDisabledVerified {
+            action = "Choose \(snapshot.helperNeedsUpdate ? "Update Helper" : snapshot.helperPreparationCTA.title) to continue."
+        } else {
+            action = "Keep LidSwitch open and check again."
+        }
+        return "\(live) \(issue) Keep the lid open. \(action)"
+    }
+
     static let repairDetail = "Normal sleep has not been verified. Choose Repair Helper to run the administrator recovery check. Keep LidSwitch open until restoration is verified."
     static let awaitingStartVerification = "Keep LidSwitch open. It will check your sleep settings again automatically."
 

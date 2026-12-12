@@ -68,6 +68,7 @@ struct LidSwitchPanelPresentation: Equatable {
         // In particular, do not render enabled controls whose controller setter
         // will reject the edit while a detached cleanup owner is retained.
         sourceChoicesEnabled = available && phase == .idle
+            && !snapshot.timerCheckPending
             && !snapshot.hasCriticalSafetyIssue && primary != .restoreSleep
             && !controller.restoreRequiresHelperRepair
             && controller.displayedStatus.tone != .warning

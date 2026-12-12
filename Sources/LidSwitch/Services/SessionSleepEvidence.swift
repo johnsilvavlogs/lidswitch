@@ -30,8 +30,9 @@ struct SessionSleepEvidence: Sendable {
     /// helper. A subsequent native sample must independently agree. A delayed
     /// diagnostic projection can be absent, but recovery always vetoes release.
     func confirms(_ reply: HelperControlReply, with sample: PowerSnapshot) -> Bool {
+        // Plugging or unplugging between these two observations does not
+        // change which timers this generation owned. Both sources must be known.
         guard accepts(reply), canConclude(sample),
-              sample.source.isAC == (reply.power == .ac),
               !policy.pluggedIn || sample.acIdleSleepMinutes == reply.acSleepMinutes,
               !policy.onBattery || sample.batteryIdleSleepMinutes == reply.batterySleepMinutes
         else { return false }
