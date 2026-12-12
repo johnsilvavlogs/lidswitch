@@ -95,6 +95,10 @@ struct LidSwitchPanelPresentation: Equatable {
             inlineAction = Action(kind: .refresh, title: "Check Again", symbol: "arrow.clockwise",
                                   hint: "Checks the helper and your sleep settings now. Command-R.",
                                   isEnabled: available)
+        } else if controller.checkingSleepAfterSession && !snapshot.helperRecoveryRequired {
+            // A delayed projection does not require another power change.
+            // Restore Sleep stays in Options and on Command-K until settled.
+            inlineAction = nil
         } else if settled, primary == .restoreSleep, !isOn {
             inlineAction = Action(kind: .restoreSleep, title: "Restore Sleep", symbol: "moon.zzz.fill",
                                   hint: "Restores and verifies normal sleep. Command-K.",
@@ -127,7 +131,7 @@ struct LidSwitchPanelPresentation: Equatable {
             masterHint = "Turn off to stop keeping your Mac awake and restore your sleep settings."
         } else if masterEnabled {
             masterHint = "Keeps your Mac awake on the selected power sources. Command-K turns it on."
-        } else if controller.awaitingStartVerification {
+        } else if controller.awaitingStartVerification || controller.checkingSleepAfterSession {
             masterHint = controller.displayedStatus.detail
         } else if let action = inlineAction, action.isEnabled {
             masterHint = "Use \(action.title) before turning on Keep Mac awake."
@@ -149,7 +153,7 @@ struct LidSwitchPanelPresentation: Equatable {
         case .removingHelper:
             guidance = "Restoring sleep and removing the helper. Keep LidSwitch open."
         case .idle, .recoveryRequired:
-            if controller.awaitingStartVerification {
+            if controller.awaitingStartVerification || controller.checkingSleepAfterSession {
                 guidance = controller.displayedStatus.detail
             } else if let action = inlineAction, action.kind == .restoreSleep {
                 guidance = "Sleep restoration is not verified. Keep LidSwitch open and choose Restore Sleep."

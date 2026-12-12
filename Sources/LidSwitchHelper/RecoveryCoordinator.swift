@@ -1354,10 +1354,15 @@ final class RecoveryCoordinator {
     }
 
     /// An expired lease and a reboot use different monotonic time origins.
-    /// For a terminal session we can observe extinction without claiming or
-    /// signalling anything. Revalidate the exact receipt and authority under
-    /// the lock after the kernel observations. A same-boot owner keeps its lease.
-    func verifyTerminalContainment(store: RecoveryAuthorityStore) {
+    /// Startup only observes extinction. A bounded rollback tick in the original
+    /// daemon can also collect its exact exited child after a slow cleanup. No
+    /// signal or power setter is reachable here. A live owner keeps its claim.
+    func verifyTerminalContainment(
+        store: RecoveryAuthorityStore,
+        allowExitedChildReap: Bool = false,
+        observe: (ContainedProcessReceipt) -> ContainedProcessCleanupMachine.Observation =
+            ContainedProcessRunner.cleanupObservation
+    ) {
         guard store.containmentReceiptRecord() != .absent else { return }
         if verifyPendingContainmentRemoval(store: store) { return }
         func candidate() -> ContainedProcessReceipt? {
@@ -1382,9 +1387,22 @@ final class RecoveryCoordinator {
             return current
         }
         guard let receipt = store.withTransaction({ _ in candidate() }) ?? nil,
-              let owner = receipt.cleanupOwnerToken,
-              ContainedProcessRunner.cleanupStep(receipt: receipt, owner: owner, now: .max) == .extinguished
-        else { return }
+              let owner = receipt.cleanupOwnerToken else { return }
+        let observation = observe(receipt)
+        if allowExitedChildReap, observation == .exitedDirectChildExact, !receipt.leaderReaped,
+           receipt.reapAttemptCount < 8 || !receipt.exitedLeaderReapAttempted {
+            // Treat the first observation only as a reason to check again.
+            // Re-read all private evidence under the lock before claiming.
+            // The ordinary detached path requires another full inventory,
+            // persists the attempt and revalidates the child before waitpid.
+            Self.reconcileExtinctExpiredContainment(
+                store: store, eligible: { current in current == receipt && candidate() == receipt }
+            )
+            return
+        }
+        guard ContainedProcessCleanupMachine.next(
+            receipt: receipt, owner: owner, now: .max, observation: observation
+        ) == .extinguished else { return }
         _ = store.withTransaction { transaction in
             guard candidate() == receipt else { return false }
             return Self.retireExtinctContainmentReceipt(
@@ -1476,6 +1494,7 @@ final class RecoveryCoordinator {
     @discardableResult
     static func reconcileExtinctExpiredContainment(
         store: RecoveryAuthorityStore,
+        eligible: (ContainedProcessReceipt) -> Bool = { _ in true },
         clock: () -> UInt64 = { UInt64(max(0, MonotonicClock.seconds()) * 1_000_000_000) },
         cleanupStep: (ContainedProcessReceipt, UUID, UInt64) -> ContainedProcessCleanupMachine.Action = {
             ContainedProcessRunner.cleanupStep(receipt: $0, owner: $1, now: $2)
@@ -1484,13 +1503,16 @@ final class RecoveryCoordinator {
             ContainedProcessRunner.reapLeaderOutcome($0)
         }
     ) -> Bool {
-        let now = clock()
         let claimant = UUID()
         guard var receipt = store.withTransaction({ transaction -> ContainedProcessReceipt? in
-            if let closed = store.extinguishedContainmentReceipt() { return closed }
+            if let closed = store.extinguishedContainmentReceipt() { return eligible(closed) ? closed : nil }
             guard case let .valid(current) = store.containmentReceiptRecord(),
+                  eligible(current),
                   current.phase == .term || current.phase == .kill || current.phase == .ambiguous
             else { return nil }
+            // A contended root lock can take longer than the entire claim.
+            // Start the claim only after the protected read, never before it.
+            let now = clock()
             return store.claimContainmentReceipt(
                 token: current.token,
                 owner: claimant,
@@ -1595,7 +1617,7 @@ final class RecoveryCoordinator {
             guard case let .valid(initial) = store.containmentReceiptRecord(),
                   expectedToken == nil || initial.token == expectedToken else { return }
             let token = initial.token
-            let now = UInt64(max(0, MonotonicClock.seconds()) * 1_000_000_000)
+            func cleanupClock() -> UInt64 { UInt64(max(0, MonotonicClock.seconds()) * 1_000_000_000) }
             let owner = continuingOwner ?? UUID()
             func underLock<T>(_ body: (VerifiedRootStateDirectory.Transaction) -> T) -> T? {
                 if let result = store.withTransaction(body) { return result }
@@ -1609,26 +1631,27 @@ final class RecoveryCoordinator {
                 }
                 return nil
             }
-            var liveOwnerExpiry: UInt64?
+            var liveOwnerDelay: UInt64?
             guard let receipt = underLock({ transaction -> ContainedProcessReceipt? in
                 guard case let .valid(current) = store.containmentReceiptRecord(), current.token == token else { return nil }
+                let now = cleanupClock()
                 if current.cleanupOwnerToken != nil, current.cleanupOwnerToken != owner,
-                   current.ownerDeadlineNanoseconds > now {
-                    liveOwnerExpiry = current.ownerDeadlineNanoseconds
+                   current.ownerDeadlineNanoseconds >= now {
+                    liveOwnerDelay = current.ownerDeadlineNanoseconds - now
                     return nil
                 }
                 return store.claimContainmentReceipt(token: current.token, owner: owner, now: now,
                                                      until: now &+ 500_000_000, transaction)
             }) ?? nil else {
-                if let liveOwnerExpiry {
-                    let seconds = max(1, Int((liveOwnerExpiry &- now) / 1_000_000_000))
+                if let liveOwnerDelay {
+                    let seconds = max(1, Int(liveOwnerDelay / 1_000_000_000))
                     containmentCleanupQueue.asyncAfter(deadline: .now() + .seconds(seconds)) {
                         scheduleContainmentCleanup(configuration: configuration, expectedToken: token)
                     }
                 }
                 return
             }
-            let action = ContainedProcessRunner.cleanupStep(receipt: receipt, owner: owner, now: now)
+            let action = ContainedProcessRunner.cleanupStep(receipt: receipt, owner: owner, now: cleanupClock())
             switch action {
             case .extinguished:
                 _ = underLock { transaction in

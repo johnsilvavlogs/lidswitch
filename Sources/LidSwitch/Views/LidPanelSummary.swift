@@ -2,7 +2,7 @@ import Foundation
 
 /// Prefer the verified display contract over the switch position. ON can
 /// also mean paused, setting up, or waiting for the first acknowledgement.
-struct LidPanelSummary {
+struct LidPanelSummary: Equatable {
     let sky: LidLandscape.Sky
     let title: String
     let caption: String?
@@ -46,7 +46,11 @@ struct LidPanelSummary {
         case .unknown: sourceIcon = "questionmark.circle"
         }
 
-        if awake {
+        if controller.checkingSleepAfterSession {
+            sky = .overcast
+            title = status.title
+            caption = "Checking sleep settings…"
+        } else if awake {
             sky = .day
             title = status.title
             caption = "You can close the lid."
@@ -79,7 +83,9 @@ struct LidPanelSummary {
             caption = nil
         }
 
-        if let error = controller.errorMessage {
+        if controller.checkingSleepAfterSession {
+            note = "Keep the lid open until the check finishes."
+        } else if let error = controller.errorMessage {
             note = error
         } else if awake || paused || restoring || verifying {
             note = nil

@@ -16,11 +16,11 @@ final class StatusButtonFixtureTests: XCTestCase {
     }
 
     @MainActor
-    func testMissingExtrasBarOffersControlsOnceWithoutReopeningADismissedPanel() async {
-        XCTAssertFalse(LidSwitchStatusButton.needsLaunchPanel(presented: false, hasButton: true, hasExtrasBar: true))
-        XCTAssertTrue(LidSwitchStatusButton.needsLaunchPanel(presented: false, hasButton: true, hasExtrasBar: false))
-        XCTAssertTrue(LidSwitchStatusButton.needsLaunchPanel(presented: false, hasButton: false, hasExtrasBar: true))
-        XCTAssertFalse(LidSwitchStatusButton.needsLaunchPanel(presented: true, hasButton: false, hasExtrasBar: false))
+    func testOrdinaryLaunchOffersControlsOnceAndBackgroundLaunchStaysQuiet() async {
+        XCTAssertTrue(LidSwitchStatusButton.needsLaunchPanel(ordinaryLaunch: true, presented: false))
+        XCTAssertFalse(LidSwitchStatusButton.needsLaunchPanel(ordinaryLaunch: true, presented: true))
+        XCTAssertFalse(LidSwitchStatusButton.needsLaunchPanel(ordinaryLaunch: false, presented: false))
+        XCTAssertFalse(LidSwitchStatusButton.needsLaunchPanel(ordinaryLaunch: false, presented: true))
     }
 
     @MainActor

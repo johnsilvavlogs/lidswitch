@@ -2735,7 +2735,7 @@ final class SessionSafetyTests: XCTestCase {
 
         XCTAssertFalse(controller.isBusy)
         XCTAssertTrue(
-            controller.errorMessage?.contains("could not verify a complete rollback") == true,
+            controller.errorMessage?.contains("Use Restore Sleep") == true,
             "unexpected error: \(controller.errorMessage ?? "nil")"
         )
         XCTAssertEqual(controller.operationPhase, .recoveryRequired)
@@ -4814,6 +4814,8 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertNil(decoded["StandardOutPath"])
         XCTAssertNil(decoded["StandardErrorPath"])
         XCTAssertFalse(plist.contains("--lease-path"))
+        XCTAssertEqual(decoded["ProcessType"] as? String, "Interactive",
+                       "A rollback after the peer dies has no XPC client to lift background throttling")
         XCTAssertEqual(keepAlive["SuccessfulExit"] as? Bool, false)
         XCTAssertEqual(decoded["ThrottleInterval"] as? Int, 10)
     }

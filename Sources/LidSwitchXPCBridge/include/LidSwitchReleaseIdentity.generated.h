@@ -3,8 +3,8 @@
 
 /* Generated from release/identity.json by scripts/render-release-identity.mjs. */
 #define LS_RELEASE_APP_VERSION "0.5.0"
-#define LS_RELEASE_APP_BUILD 25u
-#define LS_RELEASE_HELPER_VERSION 25u
+#define LS_RELEASE_APP_BUILD 26u
+#define LS_RELEASE_HELPER_VERSION 26u
 #define LS_XPC_PROTOCOL_VERSION 12u
 #define LS_ENROLLMENT_POLICY_PROTOCOL_VERSION 1u
 #define LS_RELEASE_TAG "v0.5.0"

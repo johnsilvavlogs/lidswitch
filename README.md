@@ -2,7 +2,7 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-Version `0.5.0` build `25` puts the switch, power choices and timers in one panel.
+Version `0.5.0` build `26` puts the switch, power choices and timers in one panel.
 
 - **Check before closing the lid.** Wait for **Awake**. **Paused** tells you when the session will resume. **Off** leaves sleep to macOS.
 - **Choose when it runs.** Select **Plugged in**, **On battery** or **Both** in one click. LidSwitch saves the choice.
@@ -13,12 +13,14 @@ You can turn the switch off or quit while the helper is still answering. A delay
 
 With the panel closed, the app listens for power and status changes. It checks more often if the status becomes uncertain. Opening the panel, waking your Mac or changing power sources refreshes the app. Every new session starts with a fresh check.
 
-Click the LidSwitch icon in the menu bar or in Thaw to open the controls. If macOS hides the icon, launch LidSwitch from Finder or Spotlight to reach the controls. You can show the icon again in **System Settings → Menu Bar → Allow in the Menu Bar**. Closing the window leaves the app running.
+If you see **Session ended**, keep the lid open. LidSwitch checks the previous session and your sleep settings automatically, even with the panel closed. **Restore Sleep** is available in the panel or in Options during this check. If verification cannot finish, the panel shows the next action. An expired session stays off.
+
+Opening LidSwitch from Finder or Spotlight brings up the controls, even when the menu bar icon is hidden. Closing the window leaves the app running. Click the icon in the menu bar or in Thaw to reopen it. You can show the icon again in **System Settings → Menu Bar → Allow in the Menu Bar**.
 
 ## Safety model
 
 - Protection is off after install, app launch, login, or reboot. LidSwitch remembers your source choices. Battery operation starts disabled until you select it.
-- First setup installs helper version `25` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
+- First setup installs helper version `26` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.

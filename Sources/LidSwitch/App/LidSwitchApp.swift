@@ -74,21 +74,15 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
             .removeDuplicates()
             .sink { [weak self] needed in self?.observeRecovery(needed) }
 
-        // A valid status item can be missing from the app's own extras bar
-        // when macOS hides this installation. Give AppKit one turn to publish
-        // it. An explicit launch must still offer a way to reach the controls.
-        // Never change visibility settings, poll, or reopen a dismissed panel.
+        // An explicit launch asks for controls, even if a menu bar manager
+        // has moved the icon out of sight. Background launches stay quiet.
+        // Do not reopen a window already presented and dismissed this turn.
         let ordinaryLaunch = (notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool) ?? true
-        if ordinaryLaunch {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450)) { [weak self] in
-                guard let self, let item = self.statusItem,
-                      LidSwitchStatusButton.needsLaunchPanel(
-                        presented: self.controlPanelWindow != nil,
-                        hasButton: item.button != nil,
-                        hasExtrasBar: NSApp.accessibilityExtrasMenuBar() != nil
-                      ) else { return }
-                self.openControlPanel()
-            }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, LidSwitchStatusButton.needsLaunchPanel(
+                ordinaryLaunch: ordinaryLaunch, presented: self.controlPanelWindow != nil
+            ) else { return }
+            self.openControlPanel()
         }
         guard let button = item.button else { return }
         LidSwitchStatusButton.configure(button, target: self, action: #selector(statusButtonPressed(_:)))
@@ -266,8 +260,8 @@ enum LidSwitchStatusButton {
         return NSPoint(x: x.rounded(), y: inset.maxY)
     }
 
-    static func needsLaunchPanel(presented: Bool, hasButton: Bool, hasExtrasBar: Bool) -> Bool {
-        !presented && (!hasButton || !hasExtrasBar)
+    static func needsLaunchPanel(ordinaryLaunch: Bool, presented: Bool) -> Bool {
+        ordinaryLaunch && !presented
     }
 
     static func configure(_ button: NSButton, target: AnyObject, action: Selector) {

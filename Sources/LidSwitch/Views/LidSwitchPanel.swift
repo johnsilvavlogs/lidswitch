@@ -3,20 +3,72 @@ import Combine
 import LidSwitchCore
 import SwiftUI
 
-/// AppKit retains the window to preserve its position.
-/// Subscribe only while visible so a hidden hosting view does no layout work
-/// when the session is renewed. The menu item observes the controller directly.
+/// A helper renewal updates its timestamp and generation. Neither is visible.
+/// Keep every rendered value (including menu items and VoiceOver) together so
+/// only a real change needs to rebuild the panel.
+struct LidPanelContent: Equatable {
+    let presentation: LidSwitchPanelPresentation
+    let summary: LidPanelSummary
+    let status: PowerControllerDisplayContract
+    let source: PowerSource
+    let systemSummary: String
+    let isOn: Bool
+    let selection: SessionPowerPolicy?
+    let deadline: Date?
+    let canSchedule: Bool
+    let maintenanceDisabled: Bool
+    let showsRemoval: Bool
+    let awaitingVerification: Bool
+    let quitAfterVerification: Bool
+    let progressLabel: String?
+
+    @MainActor
+    init(controller: PowerController) {
+        presentation = LidSwitchPanelPresentation(controller: controller)
+        summary = LidPanelSummary(controller: controller, panel: presentation)
+        status = controller.displayedStatus
+        source = controller.snapshot.source
+        systemSummary = controller.snapshot.systemSummary
+        isOn = controller.isKeepAwakeOn
+        selection = controller.powerPreferences.sessionPowerPolicy
+        deadline = controller.autoStopDate
+        canSchedule = controller.canSetAutoStop
+        maintenanceDisabled = controller.isBusy || controller.isChecking
+        showsRemoval = controller.snapshot.helperArtifactsPresent || controller.snapshot.helperLoaded
+        awaitingVerification = controller.awaitingStartVerification
+            || (controller.checkingSleepAfterSession && presentation.inlineAction == nil)
+        quitAfterVerification = controller.quitAfterVerification
+        progressLabel = summary.showsProgress ? Self.progressLabel(for: controller) : nil
+    }
+
+    @MainActor
+    private static func progressLabel(for controller: PowerController) -> String {
+        if controller.checkingSleepAfterSession { return "Checking sleep settings" }
+        if controller.isCancelRestoring { return "Canceling and restoring LidSwitch session" }
+        if controller.isEndingRestoring { return "Ending and restoring LidSwitch session" }
+        if controller.operationPhase == .preparingHelper { return "Preparing the LidSwitch helper safely" }
+        if controller.operationPhase == .removingHelper { return "Removing the LidSwitch helper safely" }
+        if controller.snapshot.installationInventoryPending { return "Checking LidSwitch installation" }
+        if controller.isChecking { return "Checking current macOS state" }
+        return "LidSwitch operation in progress"
+    }
+}
+
+/// AppKit retains the window to preserve its position. Subscribe only while
+/// visible. Read after @Published has committed the whole controller change.
 @MainActor
 final class LidSwitchPanelState: @MainActor ObservableObject {
-    let objectWillChange = ObservableObjectPublisher()
+    @Published private(set) var content: LidPanelContent?
     private var observation: AnyCancellable?
 
     func appear(controller: PowerController) {
         guard observation == nil else { return }
-        observation = controller.objectWillChange.sink { [weak self] in
-            self?.objectWillChange.send()
-        }
-        objectWillChange.send()
+        observation = controller.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .compactMap { [weak controller] _ in controller.map { LidPanelContent(controller: $0) } }
+            .prepend(LidPanelContent(controller: controller))
+            .removeDuplicates()
+            .sink { [weak self] in self?.content = $0 }
     }
 
     func disappear() {
@@ -31,10 +83,11 @@ struct LidSwitchPanel: View {
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
 
     var body: some View {
-        let panel = LidSwitchPanelPresentation(controller: controller)
-        let summary = LidPanelSummary(controller: controller, panel: panel)
+        let content = panelState.content ?? LidPanelContent(controller: controller)
+        let panel = content.presentation
+        let summary = content.summary
         VStack(alignment: .leading, spacing: 0) {
-            banner(summary)
+            banner(content)
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 0) {
                     Text("Keep Mac awake")
@@ -73,14 +126,14 @@ struct LidSwitchPanel: View {
                 }
 
                 inlineAction(panel)
-                LidPowerPicker(selection: controller.powerPreferences.sessionPowerPolicy,
+                LidPowerPicker(selection: content.selection,
                                select: controller.setPowerPolicy)
                     .disabled(!panel.sourceChoicesEnabled)
 
                 if summary.showsTimer {
-                    LidSessionTimer(isOn: controller.isKeepAwakeOn,
-                                    deadline: controller.autoStopDate,
-                                    canSchedule: controller.canSetAutoStop,
+                    LidSessionTimer(isOn: content.isOn,
+                                    deadline: content.deadline,
+                                    canSchedule: content.canSchedule,
                                     schedule: controller.setAutoStop)
                 }
             }
@@ -88,7 +141,7 @@ struct LidSwitchPanel: View {
             .padding(.top, 16)
             .padding(.bottom, 14)
             Divider()
-            controls(panel)
+            controls(content)
                 .padding(.horizontal, 4)
                 .padding(.top, 9)
         }
@@ -98,15 +151,16 @@ struct LidSwitchPanel: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func banner(_ summary: LidPanelSummary) -> some View {
-        let source = controller.snapshot.source
+    private func banner(_ content: LidPanelContent) -> some View {
+        let summary = content.summary
+        let source = content.source
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                if summary.showsProgress {
+                if let progress = content.progressLabel {
                     ProgressView()
                         .controlSize(.small)
                         .environment(\.colorScheme, .dark)
-                        .accessibilityLabel(progressAccessibilityLabel)
+                        .accessibilityLabel(progress)
                 } else {
                     Image(systemName: summary.sourceIcon)
                         .accessibilityHidden(true)
@@ -143,7 +197,7 @@ struct LidSwitchPanel: View {
         .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isStaticText)
-        .accessibilityLabel(controller.displayedStatus.accessibilityState)
+        .accessibilityLabel(content.status.accessibilityState)
         .accessibilityValue(source.title)
     }
 
@@ -175,17 +229,18 @@ struct LidSwitchPanel: View {
         }
     }
 
-    private func controls(_ presentation: LidSwitchPanelPresentation) -> some View {
-        HStack(spacing: 12) {
+    private func controls(_ content: LidPanelContent) -> some View {
+        let presentation = content.presentation
+        return HStack(spacing: 12) {
             Menu {
-                Text(controller.snapshot.systemSummary)
-                Text(controller.displayedStatus.detail)
+                Text(content.systemSummary)
+                Text(content.status.detail)
                 Text("Option-click the menu bar icon to turn on or off.")
                 Divider()
 
                 // Keep an explicit recovery route without making a delayed
                 // read look like a request to change power settings again.
-                if controller.awaitingStartVerification {
+                if content.awaitingVerification {
                     Button {
                         controller.restoreNow()
                     } label: {
@@ -203,18 +258,18 @@ struct LidSwitchPanel: View {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
                     .keyboardShortcut("r", modifiers: [.command])
-                    .disabled(controller.isBusy || controller.isChecking)
+                    .disabled(content.maintenanceDisabled)
                     .accessibilityHint("Reads the current power source, helper status, and system sleep override.")
                 }
 
-                if controller.snapshot.helperArtifactsPresent || controller.snapshot.helperLoaded {
+                if content.showsRemoval {
                     Divider()
                     Button(role: .destructive) {
                         confirmationPresenter.present(.removeHelper) { controller.uninstallHelper() }
                     } label: {
                         Label("Remove Helper…", systemImage: "trash")
                     }
-                    .disabled(controller.isBusy || controller.isChecking)
+                    .disabled(content.maintenanceDisabled)
                     .accessibilityHint("Asks for confirmation, restores system sleep, and removes LidSwitch helper files.")
                 }
             } label: {
@@ -223,14 +278,14 @@ struct LidSwitchPanel: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityHint(controller.awaitingStartVerification
+            .accessibilityHint(content.awaitingVerification
                 ? "Shows technical status, Restore Sleep, and helper removal."
                 : presentation.inlineAction?.kind == .refresh
                 ? "Shows technical status and helper removal."
                 : "Shows technical status, Refresh, and helper removal.")
 
             Spacer(minLength: 0)
-            if controller.quitAfterVerification {
+            if content.quitAfterVerification {
                 Button("Stay Open") { controller.stayOpen() }
                     .buttonStyle(.plain)
                     .accessibilityHint("Cancels Quit. LidSwitch will still check your sleep settings.")
@@ -249,28 +304,6 @@ struct LidSwitchPanel: View {
         .font(.system(size: 12, weight: .medium))
         .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
         .contentShape(Rectangle())
-    }
-
-    private var progressAccessibilityLabel: String {
-        if controller.isCancelRestoring {
-            return "Canceling and restoring LidSwitch session"
-        }
-        if controller.isEndingRestoring {
-            return "Ending and restoring LidSwitch session"
-        }
-        if controller.operationPhase == .preparingHelper {
-            return "Preparing the LidSwitch helper safely"
-        }
-        if controller.operationPhase == .removingHelper {
-            return "Removing the LidSwitch helper safely"
-        }
-        if controller.snapshot.installationInventoryPending {
-            return "Checking LidSwitch installation"
-        }
-        if controller.isChecking {
-            return "Checking current macOS state"
-        }
-        return "LidSwitch operation in progress"
     }
 
 }

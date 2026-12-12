@@ -65,7 +65,7 @@ enum LaunchDaemonContract {
         <true/>
       </dict>
       <key>ProcessType</key>
-      <string>Background</string>
+      <string>Interactive</string>
       <key>ThrottleInterval</key>
       <integer>10</integer>
     </dict>
