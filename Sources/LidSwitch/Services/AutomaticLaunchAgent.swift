@@ -85,7 +85,10 @@ final class AutomaticLaunchAgent {
 
     private let scope: SessionPowerPolicy
     private let workspace = NSWorkspace.shared
-    private var applicationsObservation: NSKeyValueObservation?
+    // Hold the exact NSRunningApplication until its exit callback. A cached
+    // PID alone can be reused by the time a termination is delivered.
+    private var observedApplication: NSRunningApplication?
+    private var applicationObservation: NSKeyValueObservation?
     private var sessionObservations: [NSObjectProtocol] = []
     private var schedule = LaunchSchedule()
     private var pendingLaunch: Task<Void, Never>?
@@ -102,8 +105,7 @@ final class AutomaticLaunchAgent {
             guard AutomaticLaunchRegistration.isInstalledApplication else { exit(0) }
             let agent = AutomaticLaunchAgent(scope: scope)
             agent.start()
-            // KVO for runningApplications is delivered through the main run
-            // loop. Keep it alive even if the initial snapshot has no work.
+            // Deliver application and session changes on the main run loop.
             var context = CFRunLoopSourceContext()
             context.perform = { _ in }
             guard let source = CFRunLoopSourceCreate(nil, 0, &context) else { exit(0) }
@@ -149,11 +151,7 @@ final class AutomaticLaunchAgent {
                 }
             },
         ]
-        // Workspace launch/termination notifications omit LSUIElement apps.
-        applicationsObservation = workspace.observe(\.runningApplications, options: [.new]) { @Sendable [weak self] _, _ in
-            DispatchQueue.main.async { self?.applicationsChanged() }
-        }
-        _ = schedule.observe(currentOwner(), at: ContinuousClock().now)
+        updateOwner()
         // System Settings can approve a waiting login item while the app
         // is hidden. This hint only asks that app to re-read its own consent.
         DistributedNotificationCenter.default().postNotificationName(
@@ -165,12 +163,39 @@ final class AutomaticLaunchAgent {
     private func setSessionActive(_ active: Bool) {
         schedule.setSessionActive(active)
         guard active else { cancelPendingLaunch(); return }
-        _ = schedule.observe(currentOwner(), at: ContinuousClock().now)
+        updateOwner()
         scheduleLaunchIfNeeded()
     }
 
-    private func currentOwner() -> Owner? {
-        workspace.runningApplications.lazy.compactMap { self.owner(of: $0) }.first
+    /// Healthy sessions observe just the installed menu app. Only listen
+    /// for workspace changes when looking for a new owner, including after
+    /// the relaunch budget runs out and the user opens the app manually.
+    @discardableResult
+    private func updateOwner(opened: NSRunningApplication? = nil) -> Bool {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: AppPaths.bundleIdentifier)
+        let match = running.first { owner(of: $0) != nil } ?? opened
+        let current = match.flatMap { owner(of: $0) }
+        let changed = schedule.observe(current, at: ContinuousClock().now)
+        guard changed || applicationObservation == nil else { return false }
+
+        applicationObservation?.invalidate()
+        observedApplication = current == nil ? nil : match
+        if let observedApplication {
+            // Include the initial value to close the race between looking up
+            // the application and attaching to it. Re-read identity on the
+            // next run-loop turn instead of acting on a stale exit callback.
+            applicationObservation = observedApplication.observe(\.isTerminated, options: [.initial, .new]) {
+                @Sendable [weak self] _, change in
+                guard change.newValue == true else { return }
+                DispatchQueue.main.async { self?.applicationsChanged() }
+            }
+        } else {
+            // Workspace launch/termination notifications omit LSUIElement apps.
+            applicationObservation = workspace.observe(\.runningApplications, options: []) { @Sendable [weak self] _, _ in
+                DispatchQueue.main.async { self?.applicationsChanged() }
+            }
+        }
+        return changed
     }
 
     private func owner(of app: NSRunningApplication) -> Owner? {
@@ -182,7 +207,7 @@ final class AutomaticLaunchAgent {
     }
 
     private func applicationsChanged() {
-        guard schedule.observe(currentOwner(), at: ContinuousClock().now) else { return }
+        guard updateOwner() else { return }
         scheduleLaunchIfNeeded()
     }
 
@@ -203,15 +228,14 @@ final class AutomaticLaunchAgent {
 
     private func launchIfNeeded() {
         pendingLaunch = nil
-        _ = schedule.observe(currentOwner(), at: ContinuousClock().now)
+        updateOwner()
         guard schedule.delay != nil, schedule.beginIfEligible(authorized) else { return }
 
         workspace.openApplication(at: Self.applicationURL, configuration: Self.openConfiguration()) { [weak self] app, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.schedule.finish()
-                let owner = self.currentOwner() ?? app.flatMap { self.owner(of: $0) }
-                _ = self.schedule.observe(owner, at: ContinuousClock().now)
+                self.updateOwner(opened: app)
                 self.scheduleLaunchIfNeeded()
             }
         }

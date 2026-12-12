@@ -20,9 +20,10 @@ A timer uses a single cancellable sleep on a continuous clock. It belongs to the
 Ordinary launches start off. After setup, an explicit **Resume automatically**
 request registers one bundled user LaunchAgent with ServiceManagement. Its
 label and signed arguments bind the selected power sources. The observer has
-no helper client. It watches for the installed GUI process through
-`NSWorkspace`, checks for a matching registration and user record, and only
-requests a quiet launch when the GUI is absent. Logout cancels pending opens.
+no helper client. It observes termination of the installed GUI instance and
+checks for a replacement before requesting a quiet launch. Workspace-wide
+observation is limited to periods without an owner. Launches require a
+matching registration and user record. Logout cancels pending opens.
 Short-lived crashes have a bounded retry budget. Healthy operation requires
 no polling timer in the observer.
 
@@ -45,7 +46,7 @@ new session. The helper never restarts or extends an expired lease.
 
 ## Session flow
 
-1. The user prepares helper version `28` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `29` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only an explicit automatic request can start a new session on relaunch.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
@@ -227,6 +228,6 @@ The app groups routine renewals into five-minute summaries. At the entry limit, 
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.6.0`, `CFBundleVersion=28`, and helper version `28` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.6.0`, `CFBundleVersion=29`, and helper version `29` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.

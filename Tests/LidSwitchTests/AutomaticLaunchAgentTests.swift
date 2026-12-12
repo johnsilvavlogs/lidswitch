@@ -36,6 +36,25 @@ final class AutomaticLaunchAgentTests: XCTestCase {
     }
 
     @MainActor
+    func testAReusedPIDRequiresANewObservationButDuplicateEventsDoNot() async throws {
+        var schedule = AutomaticLaunchAgent.LaunchSchedule()
+        let now = ContinuousClock().now
+        let first = try XCTUnwrap(owner(launchDate: Date(timeIntervalSince1970: 1)))
+        let replacement = try XCTUnwrap(owner(launchDate: Date(timeIntervalSince1970: 2)))
+        XCTAssertEqual(first.pid, replacement.pid)
+        XCTAssertTrue(schedule.observe(first, at: now))
+        XCTAssertFalse(schedule.observe(first, at: now))
+        // A replacement can already be running when the main queue receives
+        // the old instance's termination observation.
+        XCTAssertTrue(schedule.observe(replacement, at: now.advanced(by: .seconds(1))))
+        XCTAssertFalse(schedule.observe(replacement, at: now.advanced(by: .seconds(2))))
+        XCTAssertNil(schedule.delay)
+        XCTAssertFalse(schedule.beginIfEligible(true))
+        XCTAssertTrue(schedule.observe(nil, at: now.advanced(by: .seconds(3))))
+        XCTAssertEqual(schedule.delay, .seconds(1))
+    }
+
+    @MainActor
     func testLaunchIsQuietAndCannotSubstituteAnotherRunningCopy() async {
         XCTAssertEqual(AutomaticLaunchAgent.applicationURL.path, "/Applications/LidSwitch.app")
         let configuration = AutomaticLaunchAgent.openConfiguration()
@@ -107,10 +126,10 @@ final class AutomaticLaunchAgentTests: XCTestCase {
     }
 
     @MainActor
-    private func owner(pid: pid_t = 10, bundleIdentifier: String = AppPaths.bundleIdentifier,
+    private func owner(pid: pid_t = 10, launchDate: Date? = nil, bundleIdentifier: String = AppPaths.bundleIdentifier,
                        bundleURL: URL = AutomaticLaunchAgent.applicationURL, executableURL: URL? = nil,
                        isApplication: Bool = true) -> AutomaticLaunchAgent.Owner? {
-        .init(pid: pid, launchDate: nil, bundleIdentifier: bundleIdentifier, bundleURL: bundleURL,
+        .init(pid: pid, launchDate: launchDate, bundleIdentifier: bundleIdentifier, bundleURL: bundleURL,
               executableURL: executableURL ?? AutomaticLaunchAgent.applicationURL.appendingPathComponent("Contents/MacOS/LidSwitch"),
               isApplication: isApplication, watcherPID: 20)
     }
