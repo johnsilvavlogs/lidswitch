@@ -24,7 +24,7 @@ struct LegacyWriterQuiescenceProbe: Sendable {
     /// launchctl observation. Any non-exact result stays indeterminate, so the
     /// former caller-provided Boolean cannot become a privilege escalation.
     static func system(ownerUID: uid_t, qualifiedBuild: String) -> LegacyWriterQuiescenceProbe {
-        guard ownerUID > 0, qualifiedBuild == ReleaseIdentity.qualifiedSystemBuild else {
+        guard ownerUID > 0, CompatibilityPolicy.isQualified(systemBuild: qualifiedBuild) else {
             return LegacyWriterQuiescenceProbe { .indeterminate("legacy-writer-probe-configuration-invalid") }
         }
         let currentTarget = "system/com.johnsilva.lidswitch.helper"

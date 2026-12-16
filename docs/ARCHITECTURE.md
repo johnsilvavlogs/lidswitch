@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.7.0` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.7.1` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -61,7 +61,7 @@ new session. The helper never restarts or extends an expired lease.
 
 ## Session flow
 
-1. The user prepares helper version `31` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `32` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only an explicit automatic request can start a new session on relaunch.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
@@ -243,7 +243,7 @@ The app groups routine renewals into five-minute summaries. At the entry limit, 
 
 ## Compatibility and packaging
 
-Activation is currently qualified only for macOS build `26B123`. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.7.0`, `CFBundleVersion=31`, and helper version `31` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+The release lists two exact macOS builds, `26B123` and `25G342`. Setup pins the current build in the launch daemon arguments. Activation requires that build to match the running kernel and appear in the release list. A move between builds requires fresh enrollment before activation. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.7.1`, `CFBundleVersion=32`, and helper version `32` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.
 

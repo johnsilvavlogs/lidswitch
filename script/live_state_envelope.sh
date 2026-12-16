@@ -198,10 +198,8 @@ live_envelope_capture_power() {
     }
     END { if (count != 1 || value == "unknown" || value == "") exit 65; print value }
   ' "$drawing")" || return 74
-  # A missing row is not silently coerced to a safe value.  Keep it distinct
-  # from malformed/duplicate/noncanonical rows so the only exceptional path
-  # can require the held hosted-runner authority and a complete uninstalled
-  # inventory below.
+  # Reject malformed or duplicate rows. On a clean 25G342 install pmset
+  # can omit the row even though the kernel publishes a Boolean false.
   sleep_row="$(/usr/bin/awk '
     $1 == "SleepDisabled" {
       count += 1
@@ -249,6 +247,20 @@ live_envelope_capture_power() {
       ' "$assertions")" || return 74
       [[ "$assertion_result" == "pmset-assertions-system-prevent-system-sleep-0" ]] || return 74
       LIVE_SLEEP_PROOF="$assertion_result"
+      if [[ "$LIVE_KERNEL_BUILD" == "25G342" && -z "${LIDSWITCH_HELD_HOSTED_RUNNER_AUTHORITY:-}" ]]; then
+        # Require positive native evidence in addition to the assertion check.
+        # Missing, numeric, true or ambiguous values cannot establish safe idle.
+        /usr/sbin/ioreg -a -r -c IOPMrootDomain -d 1 | /usr/bin/python3 -I -S -B -c '
+import plistlib, sys
+rows = plistlib.loads(sys.stdin.buffer.read())
+if not (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+        and rows[0].get("IORegistryEntryName") == "IOPMrootDomain"
+        and rows[0].get("SleepDisabled") is False):
+    raise SystemExit(74)
+' || return 74
+        LIVE_SLEEP_DISABLED=0
+        LIVE_SLEEP_PROOF=iopm-root-domain-false
+      fi
       ;;
     *) return 74 ;;
   esac
@@ -719,6 +731,7 @@ live_envelope_capture() {
 
   case "$LIVE_SLEEP_DISABLED:$LIVE_SLEEP_PROOF" in
     0:pmset-live|1:pmset-live|absent:pmset-assertions-system-prevent-system-sleep-0) ;;
+    0:iopm-root-domain-false) [[ "$LIVE_KERNEL_BUILD" == "25G342" && -z "${LIDSWITCH_HELD_HOSTED_RUNNER_AUTHORITY:-}" ]] || return 74 ;;
     *) return 74 ;;
   esac
 

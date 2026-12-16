@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 const repository = join(dirname(fileURLToPath(import.meta.url)), '..');
 const rendererSource = join(repository, 'scripts/render-release-identity.mjs');
 const identity = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   appVersion: '0.2.10',
   appBuild: 2,
   helperVersion: 5,
@@ -18,7 +18,7 @@ const identity = {
   appBundleIdentifier: 'com.johnsilva.LidSwitch',
   helperLabel: 'com.johnsilva.lidswitch.helper',
   machService: 'com.johnsilva.lidswitch.helper.control',
-  qualifiedSystemBuild: '25F84',
+  qualifiedSystemBuilds: ['25F84', '25G342'],
   channel: 'manual-ad-hoc'
 };
 
@@ -44,6 +44,8 @@ function writeIdentity(root, value) {
   writeFileSync(join(root, 'release/identity.json'), `${JSON.stringify(value, null, 2)}\n`);
 }
 
+const buildCopy = identity.qualifiedSystemBuilds.map((build) => `macOS build ${build}`).join(' and ');
+
 function makeFixture() {
   const root = mkdtempSync(join(tmpdir(), 'lidswitch-release-identity-'));
   for (const directory of [
@@ -59,8 +61,8 @@ function makeFixture() {
     version: identity.appVersion,
     packages: { '': { version: identity.appVersion } }
   }, null, 2));
-  writeFileSync(join(root, 'site/index.html'), `macOS build ${identity.qualifiedSystemBuild}`);
-  writeFileSync(join(root, 'site/download/index.html'), `macOS build ${identity.qualifiedSystemBuild}`);
+  writeFileSync(join(root, 'site/index.html'), buildCopy);
+  writeFileSync(join(root, 'site/download/index.html'), buildCopy);
   writeFileSync(join(root, 'site/styles.css'), '');
   return root;
 }
@@ -99,7 +101,11 @@ for (const [label, mutate] of [
   ['derived tag drift', (value) => { value.releaseTag = 'v9.9.9'; }],
   ['unsafe helper identifier', (value) => { value.helperLabel = 'com.johnsilva.lidswitch.<helper>'; }],
   ['path-like mach service', (value) => { value.machService = '../helper.control'; }],
-  ['XML-hazard qualified build', (value) => { value.qualifiedSystemBuild = '25F<84'; }]
+  ['XML-hazard qualified build', (value) => { value.qualifiedSystemBuilds = ['25F<84']; }],
+  ['no qualified builds', (value) => { value.qualifiedSystemBuilds = []; }],
+  ['duplicate qualified build', (value) => { value.qualifiedSystemBuilds = ['25F84', '25F84']; }],
+  ['unbounded version', (value) => { value.qualifiedSystemBuilds = ['25G*']; }],
+  ['wrong build type', (value) => { value.qualifiedSystemBuilds = [123]; }]
 ]) {
   expectRejected(label, (root) => {
     const value = { ...identity };
@@ -122,7 +128,7 @@ expectRejected('site qualified-build drift', (root) => {
   writeFileSync(join(root, 'site/index.html'), 'macOS build 25F85');
 });
 expectRejected('site release-version drift', (root) => {
-  writeFileSync(join(root, 'site/download/index.html'), `macOS build ${identity.qualifiedSystemBuild} ${identity.appVersion}`);
+  writeFileSync(join(root, 'site/download/index.html'), `${buildCopy} ${identity.appVersion}`);
 });
 expectRejected('retired panel asset return', (root) => {
   writeFileSync(join(root, 'site/assets/lidswitch-panel.png'), 'retired');
@@ -131,7 +137,7 @@ expectRejected('retired working screenshot return', (root) => {
   writeFileSync(join(root, 'screenshots/lidswitch-working.png'), 'retired');
 });
 expectRejected('retired working screenshot reference', (root) => {
-  writeFileSync(join(root, 'site/index.html'), `macOS build ${identity.qualifiedSystemBuild} lidswitch-working.png`);
+  writeFileSync(join(root, 'site/index.html'), `${buildCopy} lidswitch-working.png`);
 });
 
 console.log('release identity adversarial fixtures passed');

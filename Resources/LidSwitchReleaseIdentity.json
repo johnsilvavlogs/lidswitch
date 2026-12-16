@@ -1,14 +1,17 @@
 {
-  "schemaVersion": 1,
-  "appVersion": "0.7.0",
-  "appBuild": 31,
-  "helperVersion": 31,
+  "schemaVersion": 2,
+  "appVersion": "0.7.1",
+  "appBuild": 32,
+  "helperVersion": 32,
   "xpcProtocolVersion": 12,
   "enrollmentPolicyProtocolVersion": 1,
-  "releaseTag": "v0.7.0",
+  "releaseTag": "v0.7.1",
   "appBundleIdentifier": "com.johnsilva.LidSwitch",
   "helperLabel": "com.johnsilva.lidswitch.helper",
   "machService": "com.johnsilva.lidswitch.helper.control",
-  "qualifiedSystemBuild": "26B123",
+  "qualifiedSystemBuilds": [
+    "26B123",
+    "25G342"
+  ],
   "channel": "manual-ad-hoc"
 }

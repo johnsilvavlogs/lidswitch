@@ -99,7 +99,7 @@ struct HelperServiceConfiguration: Equatable, Sendable {
               let build = values["--qualified-build"], let support = values["--support-directory"],
               let applied = values["--applied-state"], let status = values["--status-path"],
               let policy = values["--policy-path"],
-              build == ReleaseIdentity.qualifiedSystemBuild,
+              CompatibilityPolicy.isQualified(systemBuild: build),
               support == ReleaseIdentity.rootSupportDirectory,
               applied == ReleaseIdentity.rootAppliedStatePath,
               status == ReleaseIdentity.rootStatusPath,

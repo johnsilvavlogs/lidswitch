@@ -2,7 +2,9 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-Version `0.7.0` build `31` dims the **Built-in display** to 0% when you close the lid while **Awake** and brings it to 100% when you reopen it. External displays keep their brightness.
+Version `0.7.1` build `32` adds support for macOS `26.7.3` build `25G342` and keeps support for macOS `27.2` build `26B123`. Check the release notes before downloading. Versions `0.6.0` and `0.7.0` only support `26B123`.
+
+LidSwitch dims the **Built-in display** to 0% when you close the lid while **Awake** and brings it to 100% when you reopen it. External displays keep their brightness.
 
 - **Follow lid angle** is the default. The screen fades as the lid moves through the last 75° of travel. Reverse direction before closing and the screen returns to your original brightness. Once open, you can adjust it normally.
 - **On close and open** switches directly between 0% and 100%. LidSwitch also uses this behavior if the angle sensor is unavailable.
@@ -27,7 +29,7 @@ Opening LidSwitch from Finder or Spotlight brings up the controls, even when the
 ## Safety model
 
 - Protection starts off by default. Battery operation and automatic resume each require an explicit choice. The login item runs only for your account and the selected sources. If macOS asks, allow LidSwitch under **System Settings → General → Login Items & Extensions**.
-- First setup installs helper version `31` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
+- First setup installs helper version `32` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.
@@ -38,7 +40,7 @@ Opening LidSwitch from Finder or Spotlight brings up the controls, even when the
 - LidSwitch saves the original timers for the selected power sources, including zero. If a timer changes from 10 to 0 during the session and someone later sets it to 7, LidSwitch keeps 7. It can still turn off its override and restore the other timer when it can verify ownership.
 - If a reading is missing or contradictory, keep the lid open. **Recovery required** means the helper has saved the evidence and cannot yet confirm safe restoration. Check again with **Restore Sleep**.
 
-This release targets macOS `27.2` build `26B123`. Other OS builds keep activation off while authenticated sleep restoration remains available. The Swift package minimum remains macOS 14 for compilation.
+The helper records the exact macOS build at setup. After switching between supported builds, repair the helper if prompted. Unlisted OS builds keep activation off while authenticated sleep restoration remains available. The Swift package minimum remains macOS 14 for compilation.
 
 ## Repository
 

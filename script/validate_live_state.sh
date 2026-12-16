@@ -23,7 +23,7 @@ LEGACY_HELPER="/Library/Application Support/LidSwitch/lidswitch-helper"
 LEGACY_V4_HELPER="/Library/Application Support/LidSwitch/LidSwitchHelper"
 LEGACY_V4_VERSION="/Library/Application Support/LidSwitch/helper-version"
 EXPECTED_HELPER_VERSION="$LIDSWITCH_HELPER_VERSION"
-EXPECTED_BUILD="$LIDSWITCH_QUALIFIED_SYSTEM_BUILD"
+EXPECTED_BUILD="$(/usr/sbin/sysctl -n kern.osversion)"
 OBSERVATION_SECONDS="${LIDSWITCH_LIVE_OBSERVATION_SECONDS:-40}"
 CANARY_PREFLIGHT_TOOL="$ROOT_DIR/script/candidate_canary_preflight.py"
 CANARY_PREFLIGHT_RECEIPT="${LIDSWITCH_CANARY_PREFLIGHT_RECEIPT:-}"
@@ -80,10 +80,7 @@ app_pid() {
 }
 
 sleep_disabled() {
-  /usr/bin/pmset -g live | /usr/bin/awk '
-    $1 == "SleepDisabled" && ($2 == "0" || $2 == "1") { print $2; found=1; exit }
-    END { if (!found) exit 1 }
-  '
+  /usr/bin/python3 -I -S -B "$CANARY_PREFLIGHT_TOOL" read-sleep-disabled
 }
 
 source_sleep_minutes() {
@@ -115,7 +112,10 @@ status_value() {
   /usr/bin/awk -F= -v key="$1" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$STATUS_FILE"
 }
 
-test "$(/usr/sbin/sysctl -n kern.osversion)" = "$EXPECTED_BUILD" || fail "macOS build is not $EXPECTED_BUILD"
+[[ "$EXPECTED_BUILD" =~ ^[0-9]{2}[A-Z][0-9]{1,3}$ && " $LIDSWITCH_QUALIFIED_SYSTEM_BUILDS " == *" $EXPECTED_BUILD "* ]] \
+  || fail "macOS build is not qualified for this release"
+test "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:4' "$PLIST")" = "$EXPECTED_BUILD" \
+  || fail "the installed helper targets another macOS build"
 expected_source="$(power_source)" || fail "power source must be known AC or battery"
 test "$(sleep_disabled)" = "1" || fail "start a verified LidSwitch session before this canary"
 test -x "$APP_BINARY" || fail "installed app is missing"

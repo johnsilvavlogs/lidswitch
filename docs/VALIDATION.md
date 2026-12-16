@@ -62,7 +62,7 @@ try: sys.argv=[p]+sys.argv[3:]; exec(code,{"__name__":"__main__","__file__":p,"_
 except BaseException:
  if isinstance(sys.exc_info()[1],SystemExit) and sys.exc_info()[1].code==74: raise
  raise SystemExit(74)
-' script/test_safe_envelope.py 4c7eb349e9633429150a9e7a361210654577380657cef05db0b097b942ce847c
+' script/test_safe_envelope.py 538487b63ae25af8ba00f4c0181048ef32f23fec677ea9a9a2d23ea54ab0028e
 ```
 
 Do not substitute bare `python3`, `/usr/bin/env python`, an Anaconda/interpreter
@@ -632,6 +632,8 @@ existing SIGKILL rollback, applied-state disappearance, terminal peer-process-in
 checks succeed. The source must remain unchanged throughout observation, and finalization requires
 both original sleep timers to match the preflight baseline.
 
+Before the first session on `25G342`, `pmset -g live` can omit the `SleepDisabled` row. In that case the idle check requires exactly one `IOPMrootDomain` record with a Boolean `SleepDisabled` value of false. The local build also requires a zero system sleep assertion. Missing, duplicate or malformed evidence fails the check. An active session still requires the explicit `SleepDisabled 1` row.
+
 Create the binding once from manager-owned absolute paths and explicit bundle identity before the
 safe-idle preflight. This command only reads the candidate manifest, helper-version file, system
 build, and installed app/helper signatures and bytes; it neither installs nor starts the candidate.
@@ -647,7 +649,7 @@ build, and installed app/helper signatures and bytes; it neither installs nor st
   --executable-relative-path Contents/MacOS/LidSwitch
 ```
 
-It requires `LIDSWITCH_CONTROLLED_CANARY=1`, qualified build `26B123`, known AC or battery power, a successfully bound
+It requires `LIDSWITCH_CONTROLLED_CANARY=1`, an enrolled build matching the running kernel (`26B123` or `25G342`), known AC or battery power, a successfully bound
 lid-open observation, a verified active session, and those preflight/receipt paths:
 
 ```bash

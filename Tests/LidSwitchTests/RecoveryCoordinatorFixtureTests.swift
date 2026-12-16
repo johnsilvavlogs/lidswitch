@@ -3650,6 +3650,21 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
     }
 
     func testActivationRequiresKnownExactQualifiedSystemBuild() {
+        for build in ["25G342", "26B123"] {
+            XCTAssertTrue(CompatibilityPolicy.isQualified(systemBuild: build))
+            var arguments = ReleaseIdentity.programArguments(ownerUID: 501)
+            arguments[4] = build
+            XCTAssertEqual(HelperServiceConfiguration.parse(arguments: arguments)?.qualifiedBuild, build)
+            XCTAssertTrue(HelperControlService.activationAllowed(currentSystemBuild: build, qualifiedBuild: build))
+        }
+        XCTAssertFalse(HelperControlService.activationAllowed(currentSystemBuild: "25G342", qualifiedBuild: "26B123"))
+        XCTAssertFalse(HelperControlService.activationAllowed(currentSystemBuild: "26B123", qualifiedBuild: "25G342"))
+        for other in ["25G341", "25G343", "25G342a", "25G342 ", "", "26B124"] {
+            var arguments = ReleaseIdentity.programArguments(ownerUID: 501)
+            arguments[4] = other
+            XCTAssertNil(HelperServiceConfiguration.parse(arguments: arguments))
+            XCTAssertFalse(HelperControlService.activationAllowed(currentSystemBuild: other, qualifiedBuild: other))
+        }
         let qualified = ReleaseIdentity.qualifiedSystemBuild
         XCTAssertTrue(HelperControlService.activationAllowed(
             currentSystemBuild: qualified, qualifiedBuild: qualified
