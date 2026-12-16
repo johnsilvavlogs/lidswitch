@@ -8,6 +8,8 @@ Alongside the preferences and automatic resume data below, LidSwitch keeps an in
 
 The helper reads local power state through IOKit and macOS's local power-preference domain. It uses `pmset` only for privileged setting mutations and does not contact a network service.
 
+The menu bar app uses the lid switch and, in Follow lid angle mode, local hinge readings. It keeps the display preference, a pending brightness level for recovery and the most recent confirmed zero-brightness time in your local preferences. It does not store a history of angles.
+
 ## Power sources and recovery
 
 LidSwitch remembers which power sources you selected. Battery protection and
