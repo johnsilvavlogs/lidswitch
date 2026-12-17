@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import stat
 import subprocess
@@ -190,11 +191,26 @@ def _status(path: str):
     return rows, hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _sleep_disabled(live: str) -> int:
-    rows = re.findall(r"^\s*SleepDisabled\s+([01])\s*$", live, flags=re.MULTILINE)
-    if len(rows) != 1:
+def _sleep_disabled(live: str, runner=None) -> int:
+    rows = [line.split() for line in live.splitlines() if line.split()[:1] == ["SleepDisabled"]]
+    if rows:
+        if rows not in ([["SleepDisabled", "0"]], [["SleepDisabled", "1"]]):
+            fail("pmset-live-invalid")
+        return int(rows[0][1])
+    # 25G342 may omit an unset preference. Like the native app, require
+    # IOPMrootDomain's actual Boolean. Never infer "off" from an absent row.
+    if _command(("/usr/sbin/sysctl", "-n", "kern.osversion"), runner).strip() != "25G342":
         fail("pmset-live-invalid")
-    return int(rows[0])
+    raw = _command(("/usr/sbin/ioreg", "-a", "-r", "-c", "IOPMrootDomain", "-d", "1"), runner)
+    try:
+        roots = plistlib.loads(raw.encode("utf-8"))
+    except Exception:
+        fail("iopm-root-domain-invalid")
+    if (not isinstance(roots, list) or len(roots) != 1 or not isinstance(roots[0], dict)
+            or roots[0].get("IORegistryEntryName") != "IOPMrootDomain"
+            or roots[0].get("SleepDisabled") is not False):
+        fail("iopm-root-domain-idle-unverified")
+    return 0
 
 
 def _power_source(batt: str) -> str:
@@ -393,7 +409,7 @@ def _observe_before(args, runner=None):
     live = _command(("/usr/bin/pmset", "-g", "live"), runner)
     custom = _command(("/usr/bin/pmset", "-g", "custom"), runner)
     power_source = _power_source(batt)
-    if _sleep_disabled(live) != 0:
+    if _sleep_disabled(live, runner) != 0:
         fail("power-not-safe-idle")
     sleeps = _custom_sleep(custom)
     status, status_sha = _status(args.status_file)
@@ -458,7 +474,7 @@ def bind_active(preflight_path: str, active_path: str, status_path: str, manifes
     session = status["session"]
     if _power_source(batt) != preflight["before"]["power_source"]:
         fail("power-source-changed")
-    if _sleep_disabled(live) != 1 or status["state"] != "active" or not SESSION.fullmatch(session):
+    if _sleep_disabled(live, runner) != 1 or status["state"] != "active" or not SESSION.fullmatch(session):
         fail("active-session-unverified")
     baseline = {key: preflight["before"][key] for key in ("power_source", "ac_sleep_minutes", "battery_sleep_minutes")}
     return _write_new(active_path, {"schema_version": RECEIPT_SCHEMA, "phase": "active", "preflight_receipt_sha256": preflight_sha, "candidate": preflight["candidate"], "session_uuid": session, "active_status_sha256": status_sha, "active_sleep_disabled": 1, "baseline": baseline})
@@ -478,7 +494,7 @@ def finalize(active_path: str, final_path: str, status_path: str, manifest_path:
     baseline = active["baseline"]
     if _power_source(batt) != baseline["power_source"]:
         fail("power-source-changed")
-    if _sleep_disabled(live) != 0 or status["state"] != "terminal" or status["reason"] != PEER_DEATH_REASON or status["session"] != active["session_uuid"]:
+    if _sleep_disabled(live, runner) != 0 or status["state"] != "terminal" or status["reason"] != PEER_DEATH_REASON or status["session"] != active["session_uuid"]:
         fail("rollback-or-terminal-unverified")
     if sleeps != {"AC Power": baseline["ac_sleep_minutes"], "Battery Power": baseline["battery_sleep_minutes"]}:
         fail("sleep-timers-not-restored")
@@ -488,6 +504,7 @@ def finalize(active_path: str, final_path: str, status_path: str, manifest_path:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("read-sleep-disabled")
     before = sub.add_parser("preflight")
     before.add_argument("--candidate-manifest", required=True); before.add_argument("--canary-binding", required=True)
     before.add_argument("--receipt", required=True); before.add_argument("--app-bundle", required=True); before.add_argument("--helper", required=True)
@@ -502,7 +519,9 @@ def main(argv=None):
     final.add_argument("--active-receipt", required=True); final.add_argument("--final-receipt", required=True); final.add_argument("--status-file", required=True); final.add_argument("--candidate-manifest", required=True); final.add_argument("--canary-binding", required=True); final.add_argument("--app-bundle", required=True); final.add_argument("--helper", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "make-binding":
+        if args.command == "read-sleep-disabled":
+            print(_sleep_disabled(_command(("/usr/bin/pmset", "-g", "live"))))
+        elif args.command == "make-binding":
             make_binding(args)
         elif args.command == "preflight":
             _write_new(args.receipt, _observe_before(args))

@@ -13,7 +13,9 @@ final class ReleaseIdentitySourceTests: XCTestCase {
             contentsOf: root.appendingPathComponent("release/LidSwitchLaunchDaemon.plist.template"),
             encoding: .utf8
         )
-        let expected = template.replacingOccurrences(of: "__LIDSWITCH_OWNER_UID__", with: "501")
+        let expected = template
+            .replacingOccurrences(of: "__LIDSWITCH_OWNER_UID__", with: "501")
+            .replacingOccurrences(of: "__LIDSWITCH_QUALIFIED_BUILD__", with: ReleaseIdentity.qualifiedSystemBuild)
 
         XCTAssertEqual(LaunchDaemonContract.render(ownerUID: 501), expected)
         XCTAssertEqual(LaunchDaemonContract.programArgumentCount, 13)

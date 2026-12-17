@@ -233,7 +233,14 @@ public enum SystemBuild {
 }
 
 public enum CompatibilityPolicy {
-    public static let qualifiedBuilds: Set<String> = [ReleaseIdentity.qualifiedSystemBuild]
+    public static let qualifiedBuilds = ReleaseIdentity.qualifiedSystemBuilds
+
+    // A recovery command still needs a well-formed argument on an unknown OS.
+    // Installation and activation independently require the real kernel build.
+    static func helperArgumentBuild(for current: String?) -> String {
+        guard let current, isQualified(systemBuild: current) else { return ReleaseIdentity.recoveryBuild }
+        return current
+    }
 
     public static func isQualified(systemBuild: String) -> Bool {
         qualifiedBuilds.contains(systemBuild)

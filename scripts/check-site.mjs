@@ -54,7 +54,7 @@ const required = [
   'Both actions cancel automatic resume. Setting a timer cancels it too',
   'Turn off Keep Mac awake or choose Quit to restore normal sleep',
   'Remove Helper under Options',
-  `macOS build ${releaseIdentity.qualifiedSystemBuild}`,
+  ...releaseIdentity.qualifiedSystemBuilds.map((build) => `macOS build ${build}`),
   'Source is public on GitHub',
   'https://github.com/johnsilvavlogs/lidswitch',
   'https://github.com/johnsilvavlogs/lidswitch/releases/latest',
@@ -179,7 +179,7 @@ if (/private until final approval|pending final approval|DMG status/i.test(norma
 
 const downloadCopy = normalizeWhitespace(downloadPage.replace(/<[^>]+>/g, ' ')).replace(/\s+([.,])/g, '$1');
 for (const phrase of [
-  `macOS build ${releaseIdentity.qualifiedSystemBuild}.`,
+  ...releaseIdentity.qualifiedSystemBuilds.map((build) => `macOS build ${build}`),
   'Other builds keep protection off.',
   'Plugged in, On battery, or Both below the switch and turn on Keep Mac awake',
   'Wait for Awake before closing the lid.',

@@ -1544,13 +1544,14 @@ def validate_release_identity(payload: bytes) -> dict[str, object]:
         "schemaVersion", "appVersion", "appBuild", "helperVersion",
         "xpcProtocolVersion", "enrollmentPolicyProtocolVersion", "releaseTag",
         "appBundleIdentifier", "helperLabel", "machService",
-        "qualifiedSystemBuild", "channel",
+        "qualifiedSystemBuilds", "channel",
     }
     if not isinstance(value, dict) or set(value) != expected_keys:
         fail("release identity resource has an unexpected schema")
     version = value.get("appVersion")
+    builds = value["qualifiedSystemBuilds"]
     if (
-        value.get("schemaVersion") != 1
+        value.get("schemaVersion") != 2
         or not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
         or value.get("releaseTag") != "v" + version
         or value.get("appBundleIdentifier") != RELEASE_APP_IDENTIFIER
@@ -1559,8 +1560,9 @@ def validate_release_identity(payload: bytes) -> dict[str, object]:
         or value.get("channel") != "manual-ad-hoc"
         or any(not isinstance(value.get(key), int) or isinstance(value.get(key), bool) or value[key] <= 0
                for key in ("appBuild", "helperVersion", "xpcProtocolVersion", "enrollmentPolicyProtocolVersion"))
-        or not isinstance(value.get("qualifiedSystemBuild"), str)
-        or not re.fullmatch(r"[0-9A-Z]{3,16}", value["qualifiedSystemBuild"])
+        or not isinstance(builds, list) or not builds
+        or any(not isinstance(build, str) or not re.fullmatch(r"[0-9]{2}[A-Z][0-9]{1,3}", build) for build in builds)
+        or len(set(builds)) != len(builds)
     ):
         fail("release identity resource is not the manual ad-hoc identity")
     return value

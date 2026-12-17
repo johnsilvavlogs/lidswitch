@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
-const { qualifiedSystemBuild } = JSON.parse(readFileSync(new URL('../release/identity.json', import.meta.url), 'utf8'));
+const { qualifiedSystemBuilds } = JSON.parse(readFileSync(new URL('../release/identity.json', import.meta.url), 'utf8'));
 
 test.beforeEach(async ({ page }) => {
   await page.route('https://github.com/**', route => route.abort());
@@ -104,13 +104,13 @@ test('product preview has useful accessible context without bitmap scaling', asy
 
 test('the website and download page disclose the qualified macOS build', async ({ page }) => {
   await page.goto('/');
-  await expect(page.locator('.manual-note')).toContainText(`macOS build ${qualifiedSystemBuild}.`);
+  for (const build of qualifiedSystemBuilds) await expect(page.locator('.manual-note')).toContainText(`macOS build ${build}`);
   await expect(page.locator('.manual-note')).toBeVisible();
   await expect(page.getByText(/Other builds remain off/i)).toBeVisible();
   await page.goto('/download/', { waitUntil: 'domcontentloaded' });
   const download = page.locator('.download-card');
   await expect(download).toBeVisible();
-  await expect(download).toContainText(`macOS build ${qualifiedSystemBuild}.`);
+  for (const build of qualifiedSystemBuilds) await expect(download).toContainText(`macOS build ${build}`);
   await expect(download).toContainText('Other builds keep protection off.');
 });
 

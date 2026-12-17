@@ -14,7 +14,7 @@ const expectedKeys = [
   'schemaVersion', 'appVersion', 'appBuild', 'helperVersion',
   'xpcProtocolVersion', 'enrollmentPolicyProtocolVersion', 'releaseTag',
   'appBundleIdentifier', 'helperLabel', 'machService',
-  'qualifiedSystemBuild', 'channel'
+  'qualifiedSystemBuilds', 'channel'
 ];
 const rawIdentity = readFileSync(identityPath, 'utf8');
 const identity = JSON.parse(rawIdentity);
@@ -30,7 +30,8 @@ const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0 && v
 const safeIdentifier = (value) => typeof value === 'string'
   && value.length <= 128
   && /^[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*$/.test(value);
-if (identity.schemaVersion !== 1
+const builds = identity.qualifiedSystemBuilds;
+if (identity.schemaVersion !== 2
   || typeof identity.appVersion !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(identity.appVersion)
   || !positiveInteger(identity.appBuild)
   || !positiveInteger(identity.helperVersion)
@@ -41,7 +42,8 @@ if (identity.schemaVersion !== 1
   || !safeIdentifier(identity.appBundleIdentifier)
   || !safeIdentifier(identity.helperLabel) || identity.helperLabel !== identity.helperLabel.toLowerCase()
   || !safeIdentifier(identity.machService) || identity.machService !== `${identity.helperLabel}.control`
-  || typeof identity.qualifiedSystemBuild !== 'string' || !/^\d{2}[A-Z]\d{1,3}$/.test(identity.qualifiedSystemBuild)
+  || !Array.isArray(builds) || builds.length === 0 || new Set(builds).size !== builds.length
+  || builds.some((build) => typeof build !== 'string' || !/^[0-9]{2}[A-Z][0-9]{1,3}$/.test(build))
   || identity.channel !== 'manual-ad-hoc') {
   throw new Error('release/identity.json has invalid types, normalization, protocol separation, or unsafe identifiers');
 }
@@ -57,7 +59,7 @@ const programArguments = [
   '--owner-uid',
   ownerUIDPlaceholder,
   '--qualified-build',
-  identity.qualifiedSystemBuild,
+  '__LIDSWITCH_QUALIFIED_BUILD__',
   '--support-directory',
   rootSupportDirectory,
   '--applied-state',
@@ -126,7 +128,11 @@ public enum ReleaseIdentity {
     public static let appBundleIdentifier = "${identity.appBundleIdentifier}"
     public static let helperLabel = "${identity.helperLabel}"
     public static let machService = "${identity.machService}"
-    public static let qualifiedSystemBuild = "${identity.qualifiedSystemBuild}"
+    public static let qualifiedSystemBuilds: Set<String> = [${builds.map((b) => JSON.stringify(b)).join(', ')}]
+    public static let recoveryBuild = "${builds[0]}"
+    public static var qualifiedSystemBuild: String {
+        CompatibilityPolicy.helperArgumentBuild(for: SystemBuild.current())
+    }
     public static let channel = "${identity.channel}"
     public static let rootSupportDirectory = "${rootSupportDirectory}"
     public static let rootHelperPath = "${rootHelperPath}"
@@ -160,7 +166,7 @@ const generatedHeader = `#ifndef LIDSWITCH_RELEASE_IDENTITY_GENERATED_H
 #define LS_RELEASE_APP_BUNDLE_IDENTIFIER "${identity.appBundleIdentifier}"
 #define LS_RELEASE_HELPER_LABEL "${identity.helperLabel}"
 #define LS_RELEASE_MACH_SERVICE "${identity.machService}"
-#define LS_RELEASE_QUALIFIED_SYSTEM_BUILD "${identity.qualifiedSystemBuild}"
+#define LS_RELEASE_QUALIFIED_SYSTEM_BUILDS "${builds.join(' ')}"
 #define LS_RELEASE_CHANNEL "${identity.channel}"
 
 #endif
@@ -254,7 +260,7 @@ LIDSWITCH_RELEASE_TAG="${identity.releaseTag}"
 LIDSWITCH_APP_BUNDLE_IDENTIFIER="${identity.appBundleIdentifier}"
 LIDSWITCH_HELPER_LABEL="${identity.helperLabel}"
 LIDSWITCH_MACH_SERVICE="${identity.machService}"
-LIDSWITCH_QUALIFIED_SYSTEM_BUILD="${identity.qualifiedSystemBuild}"
+LIDSWITCH_QUALIFIED_SYSTEM_BUILDS="${builds.join(' ')}"
 LIDSWITCH_RELEASE_CHANNEL="${identity.channel}"
 LIDSWITCH_ROOT_SUPPORT_DIRECTORY="${rootSupportDirectory}"
 LIDSWITCH_ROOT_HELPER_PATH="${rootHelperPath}"
@@ -316,7 +322,9 @@ if (mode === '--write') {
   }
   for (const path of ['site/index.html', 'site/download/index.html']) {
     const content = readFileSync(join(root, path), 'utf8');
-    if (!content.includes(`macOS build ${identity.qualifiedSystemBuild}`)) throw new Error(`${path} drifts from qualified build identity`);
+    for (const build of builds) {
+      if (!content.includes(`macOS build ${build}`)) throw new Error(`${path} drifts from qualified build identity`);
+    }
     if (content.includes(identity.appVersion)) throw new Error(`${path} must not carry a drift-prone release version`);
   }
   const retiredAssets = ['site/assets/lidswitch-panel.png', 'screenshots/lidswitch-working.png'];

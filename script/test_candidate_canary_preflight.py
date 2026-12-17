@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import plistlib
 import sys
 import tempfile
 import types
@@ -71,6 +72,29 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
     def tearDown(self):
         preflight.validate_manifest = self.original_validate
         self.temp.cleanup()
+
+    def test_25g342_omission_needs_explicit_native_false(self):
+        root = {"IORegistryEntryName": "IOPMrootDomain", "SleepDisabled": False}
+        def native(rows):
+            def run(argv):
+                if argv == ("/usr/sbin/sysctl", "-n", "kern.osversion"):
+                    return 0, "25G342\n"
+                self.assertEqual(argv, ("/usr/sbin/ioreg", "-a", "-r", "-c", "IOPMrootDomain", "-d", "1"))
+                return 0, plistlib.dumps(rows).decode()
+            return run
+
+        missing = " sleep 1\n"
+        self.assertEqual(preflight._sleep_disabled(missing, native([root])), 0)
+        with self.assertRaises(preflight.PreflightError):
+            preflight._sleep_disabled(missing, self.runner)
+        for bad in ([], [root, root], [{}], [dict(root, SleepDisabled=0)],
+                    [dict(root, SleepDisabled=True)], [dict(root, IORegistryEntryName="Other")]):
+            with self.assertRaises(preflight.PreflightError):
+                preflight._sleep_disabled(missing, native(bad))
+        for malformed in ("SleepDisabled 0 extra", "SleepDisabled", "SleepDisabled 0\nSleepDisabled 1",
+                          "SleepDisabled 0\nSleepDisabled invalid"):
+            with self.assertRaises(preflight.PreflightError):
+                preflight._sleep_disabled(malformed, native([root]))
 
     def test_regular_receipt_read_ignores_atime_only_drift(self):
         self.receipt.write_bytes(b"receipt\n")

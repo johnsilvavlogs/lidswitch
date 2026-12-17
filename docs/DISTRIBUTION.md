@@ -2,13 +2,14 @@
 
 ## Release status
 
-LidSwitch `0.7.0` build `31` is the source-bound candidate identity, not installed or release-qualified proof. Installation requires the held build receipt and immutable package manifest. Publication also requires native acceptance evidence for these exact bytes.
+LidSwitch `0.7.2` build `33` is the source-bound candidate identity, not installed or release-qualified proof. Installation requires the held build receipt and immutable package manifest. Publication also requires native acceptance evidence for these exact bytes.
 
 The release tier is a public manual DMG with ad-hoc signing, no Developer ID
 signature and no notarization. Recipients use Gatekeeper’s **Open Anyway**
 flow. Automatic resume requires the installed app, an enrolled helper and
 the user's login item approval. Distribution claims must stay within the
-tested behavior and qualified build `26B123`.
+tested behavior for each listed build. Validate macOS `26.7.3` (`25G342`) and
+macOS `27.2` (`26B123`) separately. A successful canary on one build covers only that build.
 
 ## Local zero-cost immutable candidate path
 

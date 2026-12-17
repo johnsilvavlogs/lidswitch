@@ -78,17 +78,17 @@ except BaseException:
 # intentionally external: the manager bootstrap supplies it before this file
 # can execute, avoiding a self-referential hash.
 DEPENDENCY_FREEZE = {
-    "safe_file_capability": ("1efa793bfd62d718addaa4bf588e3ba11c1e7b2d601f60b877f60801afddb96c", 118213),
+    "safe_file_capability": ("c711d9c650491ef84e217c349a09f225425921440fde03b4f52abfd6973e3ac0", 118329),
     "safe_process_supervisor": ("b098e1c6b49f65ab28b33e629381c4e6bf3443358d032d3f2c13a444ceb1a291", 63684),
 }
 STATIC_DATA_FREEZE = {
-    "script/live_state_envelope.sh": ("fab6ca0d9483bfb2a6d350530de71933574b3e3ec0681d8290e1e6aae7965c53", 64498),
-    "script/swift_sandbox_common.sh": ("30b96d1e3b7ff73173d792fd9dfff801d6974ad21a8df982ccf78c20bdb33985", 68188),
+    "script/live_state_envelope.sh": ("162b5c99d2e397e687ceba0f39db671d1967cecc675174bea17390caff969160", 65274),
+    "script/swift_sandbox_common.sh": ("ba8cfad0f928e465537176066dcd6c101b3d8ec94ad52aed6b6026bb12d3aa2a", 68188),
     "script/swift_test_sandbox.sb.in": ("851794f1b655898dd2618ee880c8f9e393687b5362a3a9e81f79ef99f69e23c7", 10822),
     "script/run_swift_tests_safely.sh": ("3a455943a7bad5604f7ef493f53b67d84a2329089c4fb33a70ca9c3c0998aad1", 7727),
     "script/run_swift_build_safely.sh": ("b5313f4bb752c56873fed8081f18dc7808b64a1954310d43b80527a0a3b816af", 9701),
     "script/benchmark_baseline.sh": ("700a32f104aa0e7e849b644f0574e7dab5784173860e64f0660a0619bd6437aa", 3894),
-    "script/source_snapshot_manifest.jsonl": ("e55f7010fc3c6fee7c226822df16820d29285630254b94607aa5dfe2969943dc", 3578),
+    "script/source_snapshot_manifest.jsonl": ("8d2cc085ac33bfa431a7954cb6c279115968d0004702d959ca6921233333682f", 3578),
     # This document embeds the external self-test digest, so embedding its own
     # digest here would create a circular freeze. It is descriptor-read as data;
     # the canonical bootstrap-provided self digest and the manager's manifest
@@ -1769,6 +1769,18 @@ class SafeEnvelopeProductionFixtures(unittest.TestCase):
             "PreventSystemSleep 0\nAssertion status system-wide:\n PreventSystemSleep 0\nListed by owning process:\n",
         ):
             self.assertNotEqual(parse_assertions(malformed_assertions).returncode, 0)
+
+        # Exercise the exact native proof used on 25G342 with typed plists.
+        start = envelope.index("/usr/sbin/ioreg -a -r -c IOPMrootDomain -d 1 | ")
+        parser = envelope[start:].split("-B -c '", 1)[1].split("\n' || return 74", 1)[0]
+        root = {"IORegistryEntryName": "IOPMrootDomain", "SleepDisabled": False}
+        for rows, accepted in (([root], True), ([], False), ([root, root], False),
+                               ([{"IORegistryEntryName": "IOPMrootDomain"}], False),
+                               ([dict(root, SleepDisabled=0)], False), ([dict(root, SleepDisabled=True)], False),
+                               ([dict(root, IORegistryEntryName="Other")], False)):
+            result = subprocess.run(["/usr/bin/python3", "-I", "-S", "-B", "-c", parser],
+                                    input=plistlib.dumps(rows), check=False)
+            self.assertEqual(result.returncode, 0 if accepted else 74)
 
         def hosted_idle_predicate(overrides: dict[str, str] | None = None, *, history: str = "absent") -> subprocess.CompletedProcess[str]:
             # Source through the exact envelope FD and stub only the lease

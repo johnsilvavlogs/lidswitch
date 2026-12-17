@@ -17,6 +17,8 @@ final class LidBrightnessController: ObservableObject {
     private var check: Task<Void, Never>?
     private var fallback: Task<Void, Never>?
     private var failures = 0
+    /// Last level we own, including the initial value before the first fade frame.
+    private var expectedLevel: Float?
     @Published private(set) var mode: LidBrightnessMode
     @Published private(set) var detail = "0% closed, 100% open."
     @Published private(set) var lastClose: Date?
@@ -96,13 +98,15 @@ final class LidBrightnessController: ObservableObject {
         refresh()
     }
 
-    private func refresh(angle: Int? = nil, settled: Bool = false) {
+    private func refresh(angle: Int? = nil, checkingOpen: Bool = false) {
         guard let display, effectiveMode != .off || policy.pendingRestore != nil else { return }
         let closed = sensor.closed
+        let level = display.brightness()
+        if closed == false { _ = yieldToManualChange(level) }
         let previous = policy
         let target = policy.update(mode: effectiveMode, closed: closed,
                                    angle: angle ?? (closed == false ? sensor.angle() : nil),
-                                   current: display.brightness(), settled: settled)
+                                   current: level)
         guard let target else {
             if closed == nil && policy.pendingRestore != nil { recheck(after: .seconds(2)) }
             return
@@ -111,8 +115,8 @@ final class LidBrightnessController: ObservableObject {
             defaults?.set(policy.pendingRestore, forKey: Self.restoreKey)
         }
         check?.cancel()
-        let level = display.brightness()
         if policy.phase == .closed {
+            expectedLevel = nil
             motion.cancelFade()
             if level != 0 { _ = display.set(0) }
             if display.brightness() == 0 {
@@ -130,26 +134,54 @@ final class LidBrightnessController: ObservableObject {
             return
         }
 
-        if policy.phase == .opening {
-            // Complete the open even if the hinge stops sending samples.
-            recheck(after: .milliseconds(900), settled: true)
+        guard let level else { return retryWhenOnline() }
+        if policy.phase == .opening && !checkingOpen {
+            // A pause isn't a full opening. Read the hinge once more in case a
+            // report was lost. Only missing angle data needs the switch fallback.
+            recheck(after: .milliseconds(900), checkingOpen: true)
         }
-        if let level, effectiveMode == .gradual, abs(level - target) > 0.001 {
+        expectedLevel = level
+        if effectiveMode == .gradual, abs(level - target) > 0.001 {
             motion.fade(to: target, from: level) { [weak self] level, final in
-                _ = display.set(level)
-                if final { self?.verifyRestore() }
+                guard let self else { return }
+                guard let actual = display.brightness() else { return self.retryWhenOnline() }
+                guard !self.yieldToManualChange(actual) else { return }
+                if display.set(level) { self.expectedLevel = level }
+                if final { self.verifyRestore() }
             }
         } else {
             motion.cancelFade()
-            if abs((level ?? -1) - target) > 0.001 { _ = display.set(target) }
+            if abs(level - target) > 0.001, display.set(target) {
+                expectedLevel = target
+            }
             verifyRestore()
         }
+    }
+
+    private func retryWhenOnline() {
+        motion.cancelFade()
+        expectedLevel = nil
+        recheck(after: .seconds(2))
+    }
+
+    /// A brightness key or slider can change the panel between any two frames,
+    /// during a pause, or before a retry. Never replay an obsolete restore.
+    private func yieldToManualChange(_ actual: Float?) -> Bool {
+        guard let expectedLevel, let actual, abs(actual - expectedLevel) > 0.002 else { return false }
+        motion.cancelFade()
+        check?.cancel()
+        self.expectedLevel = nil
+        failures = 0
+        policy.useManualBrightness()
+        defaults?.removeObject(forKey: Self.restoreKey)
+        return true
     }
 
     private func verifyRestore() {
         guard case let .restoring(target) = policy.phase else { return }
         if let actual = display?.brightness(), abs(actual - target) < 0.001 {
             policy.confirmedRestore()
+            expectedLevel = nil
             defaults?.removeObject(forKey: Self.restoreKey)
             failures = 0
             if effectiveMode == .off { fallback?.cancel() }
@@ -159,12 +191,12 @@ final class LidBrightnessController: ObservableObject {
         }
     }
 
-    private func recheck(after delay: Duration, settled: Bool = false) {
+    private func recheck(after delay: Duration, checkingOpen: Bool = false) {
         check?.cancel()
         check = Task { [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
             // Read the current switch again. Never replay a stale close or open.
-            self?.refresh(settled: settled)
+            self?.refresh(checkingOpen: checkingOpen)
         }
     }
 
@@ -173,6 +205,7 @@ final class LidBrightnessController: ObservableObject {
         observations.removeAll()
         check?.cancel()
         fallback?.cancel()
+        if sensor.closed == false { _ = yieldToManualChange(display?.brightness()) }
         if let level = policy.pendingRestore, let display, display.set(level) {
             defaults?.removeObject(forKey: Self.restoreKey)
         }
