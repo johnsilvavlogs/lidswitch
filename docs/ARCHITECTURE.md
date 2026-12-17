@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.7.1` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.7.2` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -61,7 +61,7 @@ new session. The helper never restarts or extends an expired lease.
 
 ## Session flow
 
-1. The user prepares helper version `32` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `33` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only an explicit automatic request can start a new session on relaunch.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
@@ -243,12 +243,14 @@ The app groups routine renewals into five-minute summaries. At the entry limit, 
 
 ## Compatibility and packaging
 
-The release lists two exact macOS builds, `26B123` and `25G342`. Setup pins the current build in the launch daemon arguments. Activation requires that build to match the running kernel and appear in the release list. A move between builds requires fresh enrollment before activation. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.7.1`, `CFBundleVersion=32`, and helper version `32` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+The release lists two exact macOS builds, `26B123` and `25G342`. Setup pins the current build in the launch daemon arguments. Activation requires that build to match the running kernel and appear in the release list. A move between builds requires fresh enrollment before activation. Other builds retain an authenticated recovery listener with activation disabled. The packaged app includes `CFBundleShortVersionString=0.7.2`, `CFBundleVersion=33`, and helper version `33` under `Contents/Library/LaunchServices`. The installed helper uses the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.
 
 ## Built-in display
 
-The GUI observes verified active sessions. An IOPMrootDomain clamshell notification triggers a fresh switch read. A matching Apple hinge sensor supplies optional movement reports. During motion the app briefly samples the current angle and eases brightness toward the latest target. The closed switch takes priority, cancels any fade and sets zero immediately. A slow check while closed corrects drift. Opening finishes at full brightness even if angle reports stop. If the session ends while closed, the app still handles the pending restore on reopen.
+The GUI observes verified active sessions. An IOPMrootDomain clamshell notification triggers a fresh switch read. A matching Apple hinge sensor supplies optional movement reports. During motion the app briefly samples the current angle and eases brightness toward the latest target. The closed switch takes priority, cancels any fade and sets zero immediately. A slow check while closed corrects drift. A fresh angle reading after a pause preserves the intermediate level. An unavailable angle falls back to the lid switch. Opening reaches full brightness at 75°. If the session ends while closed, the app still handles the pending restore on reopen.
+
+The controller compares panel brightness with its last applied level before each fade frame, on the next sensor update, before a retry and on exit. An external change cancels the fade and its saved restore. A real close or a new tilt from fully open starts a new cycle. A three-degree threshold filters idle hinge jitter while preserving slow motion.
 
 The app resolves DisplayServices dynamically and checks for a built-in online panel at each access. This private API can change with macOS. Missing support never redirects writes to an external monitor. Brightness has no helper, login-item or sleep-setting authority.

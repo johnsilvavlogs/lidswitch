@@ -3469,6 +3469,9 @@ final class PowerController: ObservableObject {
             activeSessionID: activeSessionID,
             currentEpoch: sessionEpoch
         ) else { return }
+        // If the session ends during timer setup, cancel the request. Once
+        // installed, a timer can pause safely because it keeps its deadline.
+        let timerSetupInterrupted = pendingTimer != nil
         pendingTimer = nil
         automaticStart = nil
         automatic?.interrupted(session: sessionID, reason: reason,
@@ -3482,8 +3485,8 @@ final class PowerController: ObservableObject {
             sourceChanged = true
         default: sourceChanged = false
         }
-        let preserveIntent = keepAwakeRequested && sourceChanged && revokedAutomaticSession != sessionID
-            && !terminationInvalidated && pendingTerminationReply == nil
+        let preserveIntent = !timerSetupInterrupted && keepAwakeRequested && sourceChanged
+            && revokedAutomaticSession != sessionID && !terminationInvalidated && pendingTerminationReply == nil
         if !preserveIntent { keepAwakeRequested = false }
         // Invalidate every detached inspection and restoration waiter before
         // publishing the terminal state. A snapshot captured for the just-ended
@@ -3533,7 +3536,9 @@ final class PowerController: ObservableObject {
                 if restored {
                     self.releaseCleanupOwnership(expectedOwner, afterSafeSnapshot: observed)
                     self.alert = nil
-                    self.announce("Protection off. System sleep has been restored.")
+                    self.announce(timerSetupInterrupted
+                        ? "Timer setup was interrupted. Keep Mac awake is off."
+                        : "Protection off. System sleep has been restored.")
                     self.operationPhase = .idle
                 } else {
                     self.keepAwakeRequested = false

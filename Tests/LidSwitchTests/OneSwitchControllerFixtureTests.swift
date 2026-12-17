@@ -1479,7 +1479,7 @@ private enum HeldPreparationCancellation: String, CaseIterable, Equatable {
 }
 
 @MainActor
-private final class SwitchFixtureAutoStopClock {
+final class SwitchFixtureAutoStopClock {
     private let instant = SwitchFixtureBox(ContinuousClock().now)
     private var sleepers: [(deadline: ContinuousClock.Instant, resume: CheckedContinuation<Void, Never>)] = []
     private(set) var deliveredCount = 0

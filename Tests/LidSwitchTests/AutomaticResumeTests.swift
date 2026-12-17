@@ -669,6 +669,68 @@ final class AutomaticResumeTests: XCTestCase {
     }
 
     @MainActor
+    func testExcludedSourceDuringTimerDisarmCannotTurnRequestIntoAnUntimedRestart() async throws {
+        enum Order: CaseIterable {
+            case timerInstalled, interrupted, interruptedThenOff
+        }
+
+        for order in Order.allCases {
+            let clock = SwitchFixtureAutoStopClock()
+            let fixture = try AutomaticFixture(policy: .pluggedInOnly)
+            let controller = fixture.controller(autoStopClock: clock.dependencies)
+            let first = try await acknowledge(controller, fixture, index: 1)
+            XCTAssertTrue(controller.canSetAutoStop)
+
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            fixture.edit { $0.holdDisarm = release }
+            controller.setAutoStop(after: 60)
+            try await wait { fixture.read { $0.events.contains("disarming") } }
+            XCTAssertNil(controller.autoStopDate)
+
+            if order == .timerInstalled {
+                fixture.edit { $0.holdDisarm = nil }
+                release.signal()
+                try await wait { controller.automaticPhase == .off && controller.autoStopDate != nil }
+            }
+
+            fixture.edit {
+                $0.source = .battery(percent: 63)
+                $0.close(first, reason: "ac-disconnect")
+            }
+            controller.simulateHeartbeatEndForTesting(sessionID: first, reason: "helper-terminal-ac-disconnect")
+            if order == .interruptedThenOff { controller.setKeepAwakeEnabled(false) }
+            if order != .timerInstalled {
+                fixture.edit { $0.holdDisarm = nil }
+                release.signal()
+            }
+
+            try await wait { controller.automaticPhase == .off && !controller.isBusy && !controller.isChecking }
+            XCTAssertNil(fixture.read { $0.record })
+            XCTAssertEqual(fixture.read { $0.registration }, .off)
+            XCTAssertEqual(controller.keepAwakeRequested, order == .timerInstalled, "\(order)")
+            XCTAssertEqual(controller.autoStopDate != nil, order == .timerInstalled, "\(order)")
+
+            clock.advance(by: .seconds(61))
+            fixture.edit { $0.source = .ac }
+            controller.powerEnvironmentChanged()
+            try await wait {
+                !controller.isChecking
+                    && (!controller.isBusy || (controller.activeSessionIDForTesting != nil
+                                               && !controller.startWorkPendingForTesting))
+            }
+            XCTAssertEqual(fixture.read { $0.begins }, [first], "\(order)")
+            XCTAssertFalse(controller.isKeepAwakeOn, "\(order)")
+            XCTAssertNil(controller.autoStopDate)
+
+            if controller.isKeepAwakeOn {
+                controller.setKeepAwakeEnabled(false)
+                try await wait { !controller.isBusy && !controller.isChecking }
+            }
+        }
+    }
+
+    @MainActor
     func testTimerDisarmsDurablyAndCannotBecomeUnlimitedOnRestart() async throws {
         let fixture = try AutomaticFixture()
         let controller = fixture.controller()
@@ -898,7 +960,7 @@ private final class AutomaticFixture: @unchecked Sendable {
     }
 
     @MainActor
-    func controller() -> PowerController {
+    func controller(autoStopClock: SessionAutoStopClock = .continuous) -> PowerController {
         var effects = PowerControllerSideEffects.recordingFixture({ event in
             self.edit { $0.events.append(event) }
         }, terminalResolution: { id, _ in
@@ -925,6 +987,7 @@ private final class AutomaticFixture: @unchecked Sendable {
         effects.makeHeartbeatWithPolicy = { _, _, _, _, _ in nil }
         return PowerController(bootstrap: false, snapshotProvider: { self.snapshot($0) },
             sideEffects: effects, automaticService: service, safeRollbackWaiter: { self.snapshot(nil) },
-            restoreVerificationWaiter: { self.snapshot(nil) }, announcementHandler: { _ in })
+            restoreVerificationWaiter: { self.snapshot(nil) }, autoStopClock: autoStopClock,
+            announcementHandler: { _ in })
     }
 }

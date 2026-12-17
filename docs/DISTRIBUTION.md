@@ -2,7 +2,7 @@
 
 ## Release status
 
-LidSwitch `0.7.1` build `32` is the source-bound candidate identity, not installed or release-qualified proof. Installation requires the held build receipt and immutable package manifest. Publication also requires native acceptance evidence for these exact bytes.
+LidSwitch `0.7.2` build `33` is the source-bound candidate identity, not installed or release-qualified proof. Installation requires the held build receipt and immutable package manifest. Publication also requires native acceptance evidence for these exact bytes.
 
 The release tier is a public manual DMG with ad-hoc signing, no Developer ID
 signature and no notarization. Recipients use Gatekeeper’s **Open Anyway**

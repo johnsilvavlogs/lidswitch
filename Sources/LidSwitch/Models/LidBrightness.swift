@@ -12,8 +12,8 @@ enum LidBrightnessMode: String, CaseIterable {
     }
 }
 
-/// Only a real close commits the next open to 100%. A tilt that reverses
-/// before closing returns to the user's original level, even after a restart.
+/// Only a real close commits the next open to 100%. A manual adjustment
+/// supersedes the entire movement, including any pending recovery.
 struct LidBrightness {
     enum Phase: Equatable {
         case idle
@@ -21,6 +21,7 @@ struct LidBrightness {
         case closed
         case opening
         case restoring(Float)
+        case manual
     }
 
     private(set) var phase: Phase = .idle
@@ -35,14 +36,14 @@ struct LidBrightness {
 
     var pendingRestore: Float? {
         switch phase {
-        case .idle: nil
+        case .idle, .manual: nil
         case .closed, .opening: 1
         case .closing(let level, _), .restoring(let level): level
         }
     }
 
     mutating func update(mode: LidBrightnessMode, closed: Bool?, angle: Int?,
-                         current: @autoclosure () -> Float?, settled: Bool = false) -> Float? {
+                         current: @autoclosure () -> Float?) -> Float? {
         let oldAngle = previousAngle
         if let angle { previousAngle = angle }
         if closed == true && mode != .off {
@@ -52,12 +53,25 @@ struct LidBrightness {
         }
         guard closed == false else { return nil }
 
+        if phase == .manual {
+            // A new descent from fully open can use the user's new baseline.
+            if let angle, angle >= Self.fullAngle { phase = .idle }
+            return nil
+        }
         if phase == .closed { phase = .opening }
-        if mode == .gradual, !settled, let angle, (0..<Self.fullAngle).contains(angle) {
-            // Stay visible until the independent clamshell switch confirms closure.
-            if phase == .idle, let oldAngle, angle < oldAngle, let baseline = current(), baseline > 0 {
-                phase = .closing(baseline: baseline, start: min(oldAngle, Self.fullAngle))
+        if mode == .gradual, let angle, (0..<Self.fullAngle).contains(angle) {
+            if phase == .idle, let oldAngle, angle < oldAngle {
+                // Ignore switch-point jitter without losing slow, one-degree steps.
+                let start = min(oldAngle, Self.fullAngle)
+                guard start - angle >= 3 else {
+                    previousAngle = start
+                    return nil
+                }
+                if let baseline = current(), baseline > 0 {
+                    phase = .closing(baseline: baseline, start: start)
+                }
             }
+            // Stay visible until the independent clamshell switch confirms closure.
             switch phase {
             case let .closing(baseline, start) where angle < start:
                 return baseline * max(0.05, Float(angle) / Float(start))
@@ -70,7 +84,15 @@ struct LidBrightness {
         return target
     }
 
-    mutating func resetAngle() { previousAngle = nil }
+    mutating func useManualBrightness() {
+        phase = .manual
+        previousAngle = nil
+    }
+
+    mutating func resetAngle() {
+        previousAngle = nil
+        if phase == .manual { phase = .idle }
+    }
 
     mutating func confirmedRestore() {
         if case .restoring = phase { phase = .idle }

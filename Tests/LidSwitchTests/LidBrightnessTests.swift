@@ -26,15 +26,27 @@ final class LidBrightnessTests: XCTestCase {
         }
     }
 
-    func testSwitchWinsOverStaleSensorAndSettlesAfterLostSamples() {
+    func testSwitchWinsOverStaleSensorAndOnlyMissingAngleFallsBackToFull() {
         var lid = LidBrightness()
         XCTAssertNil(lid.update(mode: .gradual, closed: false, angle: 110, current: 0.4))
         XCTAssertEqual(lid.update(mode: .gradual, closed: true, angle: 100, current: 0.4), 0)
         XCTAssertNil(lid.update(mode: .gradual, closed: nil, angle: 80, current: 0))
         XCTAssertEqual(lid.update(mode: .gradual, closed: false, angle: 15, current: 0), 0.2)
-        XCTAssertEqual(lid.update(mode: .gradual, closed: false, angle: 15, current: 0.2, settled: true), 1)
+        XCTAssertEqual(lid.update(mode: .gradual, closed: false, angle: 15, current: 0.2), 0.2)
+        XCTAssertEqual(lid.update(mode: .gradual, closed: false, angle: nil, current: 0.2), 1)
         lid.confirmedRestore()
         XCTAssertNil(lid.update(mode: .gradual, closed: false, angle: 95, current: 0.6))
+    }
+
+    func testOneDegreeJitterDoesNotStartAFadeButSlowMovementStillDoes() throws {
+        var lid = LidBrightness()
+        for angle in [56, 55, 56, 57, 56, 55] {
+            XCTAssertNil(lid.update(mode: .gradual, closed: false, angle: angle, current: 0.75))
+        }
+        XCTAssertNil(lid.pendingRestore)
+        let level = try XCTUnwrap(lid.update(mode: .gradual, closed: false, angle: 54, current: 0.75))
+        XCTAssertEqual(level, 0.75 * 54 / 57, accuracy: 0.001)
+        XCTAssertEqual(lid.pendingRestore, 0.75)
     }
 
     func testInterruptedSessionRecoversOnlyAnOutstandingRestore() {
@@ -110,6 +122,89 @@ final class LidBrightnessTests: XCTestCase {
     }
 
     @MainActor
+    func testPartialOpeningStaysProportionalAndManualLevelWinsUntilNextTilt() async throws {
+        let sensor = TestSensor()
+        let display = TestPanel()
+        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        controller.start()
+        controller.setActive(true)
+        sensor.send(true)
+        sensor.send(false, 56)
+        // Cross the delayed switch/angle reread with the display still partially open.
+        try await Task.sleep(for: .milliseconds(1150))
+        XCTAssertEqual(display.level, 56.0 / 75, accuracy: 0.001)
+        let count = display.writes.count
+        display.level = 0.8125
+        for angle in [55, 56, 57, 56, 45, 60, 85] { sensor.tilt(angle) }
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(display.writes.count, count)
+        XCTAssertEqual(display.level, 0.8125)
+        sensor.tilt(45)
+        for _ in 0..<100 where display.writes.count == count { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertLessThan(display.level, 0.8125)
+        display.level = 0.875
+        let beforeQuit = display.writes.count
+        controller.stop()
+        XCTAssertEqual(display.writes.count, beforeQuit)
+        XCTAssertEqual(display.level, 0.875)
+    }
+
+    @MainActor
+    func testManualIncreaseDuringFrameCancelsFadeAndPendingRecheckUntilRealClose() async throws {
+        let sensor = TestSensor()
+        let display = TestPanel()
+        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        controller.start()
+        defer { controller.stop() }
+        controller.setActive(true)
+        sensor.send(true)
+        sensor.send(false, 40)
+        for _ in 0..<100 where display.level == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThan(display.level, 0)
+        XCTAssertLessThan(display.level, 0.5)
+        let count = display.writes.count
+        display.level = 0.9375
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertEqual(display.writes.count, count)
+        XCTAssertEqual(display.level, 0.9375)
+        sensor.send(true)
+        XCTAssertEqual(display.level, 0)
+        sensor.send(false, 105)
+        for _ in 0..<100 where display.level != 1 { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(display.level, 1)
+    }
+
+    @MainActor
+    func testBrightnessKeysBeforeDelayedCheckAndDuringReversalDoNotFightRestore() async throws {
+        let sensor = TestSensor()
+        let display = TestPanel()
+        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        controller.start()
+        defer { controller.stop() }
+        controller.setActive(true)
+        sensor.send(true)
+        sensor.send(false, 15)
+        for _ in 0..<100 where display.level != 0.2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(display.level, 0.2)
+        let count = display.writes.count
+        display.level = 0.25
+        try await Task.sleep(for: .milliseconds(1050))
+        XCTAssertEqual(display.writes.count, count)
+        XCTAssertEqual(display.level, 0.25)
+        sensor.tilt(95)
+        sensor.tilt(25)
+        for _ in 0..<100 where display.writes.count == count { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertLessThan(display.level, 0.25)
+        display.level = 0.625
+        let changed = display.writes.count
+        sensor.tilt(26)
+        sensor.tilt(95)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(display.writes.count, changed)
+        XCTAssertEqual(display.level, 0.625)
+    }
+
+    @MainActor
     func testReactivationSeedsAngleAndRapidRecloseCancelsAnInFlightFade() async throws {
         let sensor = TestSensor()
         let display = TestPanel()
@@ -153,6 +248,10 @@ private final class TestSensor: LidReading {
     func stop() { onChange = nil }
     func angle() -> Int? { hasAngle ? degrees : nil }
     func setAngleEnabled(_ enabled: Bool) { hasAngle = enabled && supportsAngle }
+    func tilt(_ angle: Int) {
+        degrees = angle
+        onChange?(angle)
+    }
     func send(_ closed: Bool, _ value: Int? = nil) {
         self.closed = closed
         degrees = value ?? (closed ? 1 : 105)
