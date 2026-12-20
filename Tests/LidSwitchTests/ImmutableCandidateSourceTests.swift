@@ -73,6 +73,33 @@ final class ImmutableCandidateSourceTests: XCTestCase {
         XCTAssertFalse(RawHelperControlClient.enrollmentMatches(policy, user: 501, runningApp: running, helper: nil))
     }
 
+    func testRecoveryOnUnsupportedOSRequiresMatchingKnownDaemonAndEnrollment() {
+        let running = CodeIdentity(identifier: AppPaths.bundleIdentifier,
+                                   cdhash: Data(repeating: 0x76, count: 20), teamIdentifier: nil)
+        func matches(_ daemon: String, _ enrolled: String, current: String?, owner: uid_t = 501) -> Bool {
+            let policy = EnrollmentPolicy(
+                ownerUID: owner, profile: .manualExact, appIdentifier: running.identifier, appCDHash: running.cdhash,
+                helperIdentifier: AppPaths.helperLabel, helperCDHash: cdhash, helperSHA256: digest,
+                helperSize: 42, qualifiedBuild: enrolled, teamIdentifier: nil
+            )
+            return PowerInspector.installedControlFilesMatch(
+                launchDaemon: LaunchDaemonContract.render(ownerUID: 501, qualifiedBuild: daemon),
+                enrollment: policy.storagePayload, user: 501, runningApp: running, helper: anchor(),
+                activationReference: current
+            )
+        }
+        let unknown = CompatibilityPolicy.activationReference(for: "27A101", productVersion: "28.0")
+        XCTAssertNil(unknown)
+        XCTAssertTrue(matches("25G342", "25G342", current: unknown))
+        XCTAssertTrue(matches("26B123", "26B123", current: unknown))
+        XCTAssertFalse(matches("26B123", "25G342", current: unknown))
+        XCTAssertFalse(matches("25G429", "25G429", current: unknown))
+        XCTAssertFalse(matches("25G342", "25G342", current: unknown, owner: 502))
+        let patch = CompatibilityPolicy.activationReference(for: "25G429", productVersion: "26.7.4")
+        XCTAssertTrue(matches("25G342", "25G342", current: patch))
+        XCTAssertFalse(matches("26B123", "26B123", current: patch))
+    }
+
     func testNormalBuildAnchorCategoricallyFailsClosed() {
         XCTAssertFalse(ReleaseHelperTrustAnchor.matches(
             helperIdentifier: AppPaths.helperLabel,

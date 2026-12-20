@@ -49,6 +49,8 @@ launchctl print system/com.johnsilva.lidswitch.helper
 
 `helperReportedState` and `helperReportFresh` describe the helper's last published report. The diagnostic command runs in a separate process. Its `sessionActive` and `sessionPending` fields describe only that process. Use the panel to check whether the running app owns a verified session.
 
+On compatible patches, `systemBuild` shows the running kernel and `activationReference` shows the build the helper uses for setup. For example, `25G429` on macOS `26.7.4` uses the `25G342` reference. An `unsupported` reference keeps activation off. Check the release notes before updating LidSwitch. Reinstalling the same version cannot add another macOS line.
+
 `SleepDisabled=1` alone cannot tell you who set it. LidSwitch also needs a
 current session, matching helper status and a zero idle timer for each selected
 source before it can say **Awake**. A timer you did not select can stay positive.

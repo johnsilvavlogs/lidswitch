@@ -78,17 +78,17 @@ except BaseException:
 # intentionally external: the manager bootstrap supplies it before this file
 # can execute, avoiding a self-referential hash.
 DEPENDENCY_FREEZE = {
-    "safe_file_capability": ("c711d9c650491ef84e217c349a09f225425921440fde03b4f52abfd6973e3ac0", 118329),
+    "safe_file_capability": ("35f3e154d91ba66ee955a77ab7cc07d0c9586d78c8c0bfb98d0d1089090c9925", 118728),
     "safe_process_supervisor": ("b098e1c6b49f65ab28b33e629381c4e6bf3443358d032d3f2c13a444ceb1a291", 63684),
 }
 STATIC_DATA_FREEZE = {
-    "script/live_state_envelope.sh": ("162b5c99d2e397e687ceba0f39db671d1967cecc675174bea17390caff969160", 65274),
-    "script/swift_sandbox_common.sh": ("ba8cfad0f928e465537176066dcd6c101b3d8ec94ad52aed6b6026bb12d3aa2a", 68188),
+    "script/live_state_envelope.sh": ("de168f52d8e6578a4bce35b29dd298f2b3fd7b4191efe9bd73f941bdfab562c7", 66843),
+    "script/swift_sandbox_common.sh": ("75e0ea7f53024b2902ef3e2d3ba3d144feddf1f5040f5abe1cb347d8e92c94fe", 68188),
     "script/swift_test_sandbox.sb.in": ("851794f1b655898dd2618ee880c8f9e393687b5362a3a9e81f79ef99f69e23c7", 10822),
     "script/run_swift_tests_safely.sh": ("3a455943a7bad5604f7ef493f53b67d84a2329089c4fb33a70ca9c3c0998aad1", 7727),
     "script/run_swift_build_safely.sh": ("b5313f4bb752c56873fed8081f18dc7808b64a1954310d43b80527a0a3b816af", 9701),
     "script/benchmark_baseline.sh": ("700a32f104aa0e7e849b644f0574e7dab5784173860e64f0660a0619bd6437aa", 3894),
-    "script/source_snapshot_manifest.jsonl": ("8d2cc085ac33bfa431a7954cb6c279115968d0004702d959ca6921233333682f", 3578),
+    "script/source_snapshot_manifest.jsonl": ("6dd5d40ce4f102599d56b3a7e8725c3d4be3810e671577b41d111ab81a58808f", 3578),
     # This document embeds the external self-test digest, so embedding its own
     # digest here would create a circular freeze. It is descriptor-read as data;
     # the canonical bootstrap-provided self digest and the manager's manifest
@@ -1595,6 +1595,7 @@ class SafeEnvelopeProductionFixtures(unittest.TestCase):
 
     def test_receipt_status_matrix_and_terminal_call_ordering(self):
         envelope = verified_static_text("script/live_state_envelope.sh")
+        self._assert_patch_train_qualification()
         validation = verified_static_text("docs/VALIDATION.md")
         safe_file = FILES.__verified_source_bytes__.decode("utf-8")
         self.assertIn('body == "state = running" || body == "state = not running"', envelope)
@@ -1705,6 +1706,94 @@ class SafeEnvelopeProductionFixtures(unittest.TestCase):
         self.assertIn("not offline-verifiable", normalized_validation)
         self.assertIn("root-owned collector or externally anchored verifier key", normalized_validation)
 
+    def _assert_patch_train_qualification(self):
+        command = r'''
+exec 32<"$1" || exit 74
+source /dev/fd/32 || exit $?
+LIVE_KERNEL_BUILD="$2"
+LIVE_KERNEL_REFERENCE_BUILD="$(live_envelope_reference_build "$LIVE_KERNEL_BUILD" "$3")" || LIVE_KERNEL_REFERENCE_BUILD=none
+LIDSWITCH_HELD_HOSTED_RUNNER_AUTHORITY="$4"
+if [[ -n "$5" ]]; then
+  LIVE_HELPER_PATH="$LIDSWITCH_LIVE_ROOT_SUPPORT/Current/LidSwitchHelper"
+  live_envelope_capture_candidate_arguments "$5" 501 || exit $?
+  printf '%s|%s\n' "$LIVE_KERNEL_BUILD" "$LIVE_PLIST_QUALIFIED_BUILD"
+else
+  printf '%s\n' "$LIVE_KERNEL_REFERENCE_BUILD"
+  if live_envelope_accepts_native_idle_proof; then
+    printf 'native-idle-proof\n'
+  fi
+fi
+'''
+        environment = dict(os.environ, LIDSWITCH_HELD_ENTRY="v1", LIDSWITCH_HELD_COMMON_LOADED="1")
+
+        def probe(build: str, version: str, *, hosted: str = "", plist: pathlib.Path | None = None):
+            return subprocess.run(
+                ["/bin/bash", "-p", "-c", command, "bash", str(ROOT / "live_state_envelope.sh"),
+                 build, version, hosted, str(plist) if plist else ""],
+                text=True, capture_output=True, check=False, env=environment,
+            )
+
+        for build, version, reference in (
+            ("25G342", "", "25G342"),
+            ("26B123", "", "26B123"),
+            ("25G343", "26.7.4", "25G342"),
+            ("25G429", "26.7.4", "25G342"),
+            ("25G1000", "26.7.999", "25G342"),
+            ("26B124", "27.2.1", "26B123"),
+            ("26B9999", "27.2.999", "26B123"),
+            ("25G341", "26.7.4", "none"),
+            ("25G429", "26.7", "none"),
+            ("25G429", "26.7.3", "none"),
+            ("25G429", "26.7.04", "none"),
+            ("25G429", "26.7.4.1", "none"),
+            ("25G429", "26.7.1000", "none"),
+            ("25G429", "27.2.4", "none"),
+            ("25G429", "", "none"),
+            ("25G４２９", "26.7.4", "none"),
+            ("25G429", "26.7.４", "none"),
+            ("25G0429", "26.7.4", "none"),
+            ("25G10000", "26.7.4", "none"),
+            ("25G429a", "26.7.4", "none"),
+            ("25G429 ", "26.7.4", "none"),
+            ("25g429", "26.7.4", "none"),
+            ("25H429", "26.7.4", "none"),
+            ("26B124", "27.2.0", "none"),
+            ("26B122", "27.2.1", "none"),
+            ("26B124", "26.7.4", "none"),
+        ):
+            with self.subTest(build=build, version=version):
+                result = probe(build, version)
+                proof = "native-idle-proof\n" if reference == "25G342" else ""
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, reference + "\n" + proof)
+        self.assertEqual(probe("25G429", "26.7.4", hosted="v1").stdout, "25G342\n")
+
+        support = "/Library/Application Support/LidSwitch"
+        arguments = [
+            f"{support}/Current/LidSwitchHelper", "--owner-uid", "501", "--qualified-build", "25G342",
+            "--support-directory", support, "--applied-state", f"{support}/applied-state",
+            "--status-path", f"{support}/helper-status", "--policy-path", f"{support}/Current/enrollment-policy",
+        ]
+        with tempfile.TemporaryDirectory(prefix="lidswitch-plist-arguments-") as private:
+            plist = pathlib.Path(private) / "launchd.plist"
+            for build, version, actual_arguments, expected in (
+                ("25G342", "26.7.3", arguments, "25G342"),
+                ("25G429", "26.7.4", arguments, "25G342"),
+                ("26B124", "27.2.1", arguments[:4] + ["26B123"] + arguments[5:], "26B123"),
+                ("25G429", "26.7.4", arguments[:4] + ["25G429"] + arguments[5:], None),
+                ("25G429", "26.7.4", arguments[:4] + ["26B123"] + arguments[5:], None),
+                ("25G429", "26.7.4", arguments[:4] + ["25G342\n"] + arguments[5:], None),
+                ("25G429", "26.7.4", arguments[:2] + [501] + arguments[3:], None),
+                ("25G429", "26.7.4", arguments[:-1], None),
+                ("25G429", "26.7.4", arguments + ["extra"], None),
+                ("25G429", "26.8.0", arguments, None),
+            ):
+                with self.subTest(build=build, version=version, arguments=actual_arguments):
+                    plist.write_bytes(plistlib.dumps({"ProgramArguments": actual_arguments}))
+                    result = probe(build, version, plist=plist)
+                    self.assertEqual(result.returncode, 0 if expected else 74, result.stderr)
+                    self.assertEqual(result.stdout, f"{build}|{expected}\n" if expected else "")
+
     def test_hosted_absent_sleepdisabled_is_limited_to_exact_idle_uninstalled_proof(self):
         envelope = verified_static_text("script/live_state_envelope.sh")
         start = envelope.index('sleep_row="$(/usr/bin/awk \'')
@@ -1770,7 +1859,7 @@ class SafeEnvelopeProductionFixtures(unittest.TestCase):
         ):
             self.assertNotEqual(parse_assertions(malformed_assertions).returncode, 0)
 
-        # Exercise the exact native proof used on 25G342 with typed plists.
+        # Exercise the exact native proof used on the 25G patch train with typed plists.
         start = envelope.index("/usr/sbin/ioreg -a -r -c IOPMrootDomain -d 1 | ")
         parser = envelope[start:].split("-B -c '", 1)[1].split("\n' || return 74", 1)[0]
         root = {"IORegistryEntryName": "IOPMrootDomain", "SleepDisabled": False}
@@ -1853,6 +1942,8 @@ live_envelope_hosted_absent_sleep_is_exact_idle_uninstalled /nonexistent absent 
         pairing_start = envelope.index('case "$LIVE_SLEEP_DISABLED:$LIVE_SLEEP_PROOF" in')
         pairing = envelope[pairing_start : envelope.index('if [[ "$LIVE_STATUS_BOOT_ID" != "none" ]]', pairing_start)]
         self.assertIn('0:pmset-live|1:pmset-live|absent:pmset-assertions-system-prevent-system-sleep-0)', pairing)
+        self.assertIn('0:iopm-root-domain-false) live_envelope_accepts_native_idle_proof || return 74', pairing)
+        self.assertIn('if live_envelope_accepts_native_idle_proof; then', envelope)
 
         active = envelope[envelope.index('if [[ "$LIVE_STATUS_PRESENCE" == "present" && "$LIVE_STATUS_STATE" == "active" ]]') : envelope.index('elif [[ "$LIVE_SLEEP_DISABLED" == "0" ]]')]
         self.assertIn('"$LIVE_SLEEP_DISABLED" == "1"', active)
@@ -1864,6 +1955,10 @@ live_envelope_hosted_absent_sleep_is_exact_idle_uninstalled /nonexistent absent 
         self.assertIn('sleep_proof=%s', envelope)
         compare = envelope[envelope.index("live_envelope_compare()") : envelope.index("live_envelope_write_receipt()")]
         self.assertIn('sleep_disabled sleep_proof ac_sleep_minutes', compare)
+        self.assertIn('host_class kernel_boot kernel_build power_source', compare)
+        self.assertIn('plist_contract plist_qualified_build plist_meta plist_sha256', compare)
+        self.assertIn('"$LIVE_KERNEL_BOOT" "$LIVE_KERNEL_BUILD" "$LIVE_KERNEL_MONOTONIC"', envelope)
+        self.assertIn('"$LIVE_PLIST_CONTRACT" "$LIVE_PLIST_QUALIFIED_BUILD" "$LIVE_PLIST_META"', envelope)
         self.assertIn('original_battery_meta user_history_diagnostic_meta', compare)
 
 

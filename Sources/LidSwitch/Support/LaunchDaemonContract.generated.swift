@@ -30,8 +30,8 @@ enum LaunchDaemonContract {
             + ["--mode", "recover-once", "--intent", intent.rawValue]
     }
 
-    static func render(ownerUID: UInt32) -> String {
-        let renderedArguments = programArguments(ownerUID: ownerUID)
+    static func render(ownerUID: UInt32, qualifiedBuild: String = ReleaseIdentity.qualifiedSystemBuild) -> String {
+        let renderedArguments = ReleaseIdentity.programArguments(ownerUID: ownerUID, qualifiedBuild: qualifiedBuild)
             .map { "    <string>\(xmlEscaped($0))</string>" }
             .joined(separator: "\n")
         return template.replacingOccurrences(

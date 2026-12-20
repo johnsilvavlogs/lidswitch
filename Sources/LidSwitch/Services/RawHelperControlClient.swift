@@ -813,7 +813,7 @@ final class RawHelperControlClient: @unchecked Sendable {
         }
     }
 
-    private static func installedEnrollmentText() -> String? {
+    static func installedEnrollmentText() -> String? {
         let readPolicy = BoundedFileReadPolicy(maximumBytes: EnrollmentPolicy.maximumBytes, expectedOwnerUID: 0,
                                                requireSingleLink: true, rejectGroupOrWorldWritable: true,
                                                requireNonEmpty: true, safeParentDepth: 1)
@@ -821,16 +821,12 @@ final class RawHelperControlClient: @unchecked Sendable {
         return raw
     }
 
-    static func installedEnrollmentMatchesCurrentProcess() -> Bool {
-        enrollmentMatches(installedEnrollmentText(), user: getuid(),
-                          runningApp: CodeIdentity.current(), helper: ReleaseHelperTrustAnchor.value)
-    }
-
     /// A matching executable alone is insufficient after an app-only update.
     /// The root policy must enroll this exact app, owner and bundled helper.
     /// This check only controls readiness. XPC still authenticates both peers.
     static func enrollmentMatches(
-        _ raw: String?, user: uid_t, runningApp: CodeIdentity?, helper: ReleaseHelperTrustAnchor.Value?
+        _ raw: String?, user: uid_t, runningApp: CodeIdentity?, helper: ReleaseHelperTrustAnchor.Value?,
+        qualifiedBuild: String = ReleaseIdentity.qualifiedSystemBuild
     ) -> Bool {
         guard let raw, let runningApp, let helper, user != 0,
               runningApp.identifier == AppPaths.bundleIdentifier,
@@ -840,7 +836,7 @@ final class RawHelperControlClient: @unchecked Sendable {
             ownerUID: user, profile: .manualExact, appIdentifier: runningApp.identifier,
             appCDHash: runningApp.cdhash, helperIdentifier: helper.helperIdentifier,
             helperCDHash: helper.helperCDHash, helperSHA256: helper.helperSHA256,
-            helperSize: helper.helperSize, qualifiedBuild: ReleaseIdentity.qualifiedSystemBuild,
+            helperSize: helper.helperSize, qualifiedBuild: qualifiedBuild,
             teamIdentifier: nil
         )
         return raw == expected.storagePayload

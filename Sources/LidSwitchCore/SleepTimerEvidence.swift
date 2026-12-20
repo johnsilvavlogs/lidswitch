@@ -46,6 +46,13 @@ public enum PreservedSleepTimers: String, Sendable, CaseIterable {
 }
 
 extension SessionPowerPolicy {
+    /// Recovery needs a readable AC baseline even for a battery-only session.
+    /// Reject values the helper could not write back before requesting BEGIN.
+    public func hasRestorableTimers(ac: Int?, battery: Int?) -> Bool {
+        guard let ac, (0...1_440).contains(ac) else { return false }
+        return !onBattery || battery.map { (0...1_440).contains($0) } == true
+    }
+
     /// A missing selected reading is different from a verified zero.
     public func selectedTimersAreZero(ac: Int?, battery: Int?) -> Bool? {
         // A known contradiction must survive even if the other input is missing.

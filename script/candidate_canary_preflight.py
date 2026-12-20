@@ -24,6 +24,7 @@ import uuid
 sys.dont_write_bytecode = True
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+RELEASE_IDENTITY = os.path.join(os.path.dirname(ROOT), "release", "identity.json")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from immutable_candidate_core import CandidateError, canonical, parse, validate_manifest
@@ -34,6 +35,8 @@ LEGACY_RECEIPT_SCHEMA = "lidswitch-candidate-canary-receipt-v2"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 CDHASH = re.compile(r"[0-9a-f]{40}\Z")
 SESSION = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+SYSTEM_BUILD = re.compile(r"([0-9]{2}[A-Z])([1-9][0-9]{0,3})")
+PRODUCT_VERSION = re.compile(r"([1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]{0,2})")
 SAFE_INACTIVE_REASONS = frozenset(("legacy-migration", "legacy-migration-superseded", "pristine"))
 SAFE_TERMINAL_REASONS = frozenset(("legacy-migration", "peer-restore", "user-end"))
 PEER_DEATH_REASON = "peer-process-invalid"
@@ -159,6 +162,60 @@ def _command(argv, runner=None, accepted=(0,)) -> str:
     return output
 
 
+def _system_build(runner=None) -> str:
+    return _command(("/usr/sbin/sysctl", "-n", "kern.osversion"), runner).removesuffix("\n")
+
+
+def _enrollment_build(build, product_version, qualified_builds, patch_baselines):
+    current = SYSTEM_BUILD.fullmatch(build)
+    if current is None:
+        return None
+    if build in qualified_builds:
+        return build
+
+    product = PRODUCT_VERSION.fullmatch(product_version)
+    if product is None:
+        return None
+    for anchor, baseline in patch_baselines.items():
+        enrolled = SYSTEM_BUILD.fullmatch(anchor)
+        base_product = PRODUCT_VERSION.fullmatch(baseline)
+        if (anchor in qualified_builds and enrolled is not None and base_product is not None
+                and current[1] == enrolled[1] and int(current[2]) > int(enrolled[2])
+                and product.groups()[:2] == base_product.groups()[:2]
+                and int(product[3]) > int(base_product[3])):
+            return anchor
+    return None
+
+
+def _running_enrollment_build(runner=None):
+    try:
+        identity = json.loads(_read_regular(RELEASE_IDENTITY))
+    except (UnicodeError, json.JSONDecodeError):
+        fail("release-build-policy-invalid")
+    if not isinstance(identity, dict) or identity.get("schemaVersion") != 3:
+        fail("release-build-policy-invalid")
+    qualified = identity.get("qualifiedSystemBuilds")
+    baselines = identity.get("patchBaselines")
+    if (not isinstance(qualified, list) or not qualified or not isinstance(baselines, dict)
+            or any(not isinstance(build, str) or not SYSTEM_BUILD.fullmatch(build) for build in qualified)
+            or len({build[:3] for build in qualified}) != len(qualified) or set(qualified) != set(baselines)
+            or any(anchor not in qualified or not isinstance(version, str) or not PRODUCT_VERSION.fullmatch(version)
+                   for anchor, version in baselines.items())
+            or len({v.rsplit(".", 1)[0] for v in baselines.values()}) != len(qualified)):
+        fail("release-build-policy-invalid")
+
+    build = _system_build(runner)
+    product_version = ""
+    if build not in qualified and SYSTEM_BUILD.fullmatch(build):
+        product_version = _command(("/usr/sbin/sysctl", "-n", "kern.osproductversion"), runner).removesuffix("\n")
+    return _enrollment_build(build, product_version, qualified, baselines)
+
+
+def _verify_running_build(binding, runner=None):
+    if _system_build(runner) != binding["qualified_system_build"]:
+        fail("system-build-mismatch")
+
+
 def _digest_at(path: str, runner=None) -> str:
     output = _command(("/usr/bin/shasum", "-a", "256", path), runner)
     match = re.fullmatch(r"([0-9a-f]{64})  .+\n?", output)
@@ -197,9 +254,9 @@ def _sleep_disabled(live: str, runner=None) -> int:
         if rows not in ([["SleepDisabled", "0"]], [["SleepDisabled", "1"]]):
             fail("pmset-live-invalid")
         return int(rows[0][1])
-    # 25G342 may omit an unset preference. Like the native app, require
-    # IOPMrootDomain's actual Boolean. Never infer "off" from an absent row.
-    if _command(("/usr/sbin/sysctl", "-n", "kern.osversion"), runner).strip() != "25G342":
+    # The 25G342 baseline and its supported patches may omit an unset
+    # preference. Require IOPMrootDomain's actual Boolean in that case.
+    if _running_enrollment_build(runner) != "25G342":
         fail("pmset-live-invalid")
     raw = _command(("/usr/sbin/ioreg", "-a", "-r", "-c", "IOPMrootDomain", "-d", "1"), runner)
     try:
@@ -386,7 +443,7 @@ def make_binding(args, runner=None):
             "executable_cdhash": app_cdhash,
         },
         "helper": {"installed_path": args.helper, "sha256": helper_sha256, "cdhash": helper_cdhash},
-        "qualified_system_build": _command(("/usr/sbin/sysctl", "-n", "kern.osversion"), runner).strip(),
+        "qualified_system_build": _system_build(runner),
         "helper_version": helper_version,
     }
     _text(binding["qualified_system_build"], 128)
@@ -399,8 +456,7 @@ def _observe_before(args, runner=None):
     manifest, binding, binding_sha = _binding(args.candidate_manifest, args.canary_binding)
     lid_observation = _lid_open_observation(args.lid_open_observed, runner)
     _verify_installed(binding, args.app_bundle, args.helper, runner)
-    if _command(("/usr/sbin/sysctl", "-n", "kern.osversion"), runner).strip() != binding["qualified_system_build"]:
-        fail("system-build-mismatch")
+    _verify_running_build(binding, runner)
     if _read_regular(args.helper_version, 256).decode("utf-8", "strict").strip() != binding["helper_version"]:
         fail("helper-version-mismatch")
     if _command(("/usr/bin/pgrep", "-x", "LidSwitch"), runner, accepted=(0, 1)).strip():
@@ -468,6 +524,7 @@ def bind_active(preflight_path: str, active_path: str, status_path: str, manifes
     if preflight["candidate"] != {"candidate_id": manifest["candidate_id"], "manifest_sha256": hashlib.sha256(_read_regular(manifest_path)).hexdigest(), "binding_sha256": binding_sha}:
         fail("candidate-receipt-mismatch")
     _verify_installed(binding, app_bundle, helper, runner)
+    _verify_running_build(binding, runner)
     batt = _command(("/usr/bin/pmset", "-g", "batt"), runner)
     live = _command(("/usr/bin/pmset", "-g", "live"), runner)
     status, status_sha = _status(status_path)
@@ -486,6 +543,7 @@ def finalize(active_path: str, final_path: str, status_path: str, manifest_path:
     if active["candidate"] != {"candidate_id": manifest["candidate_id"], "manifest_sha256": hashlib.sha256(_read_regular(manifest_path)).hexdigest(), "binding_sha256": binding_sha}:
         fail("candidate-receipt-mismatch")
     _verify_installed(binding, app_bundle, helper, runner)
+    _verify_running_build(binding, runner)
     batt = _command(("/usr/bin/pmset", "-g", "batt"), runner)
     live = _command(("/usr/bin/pmset", "-g", "live"), runner)
     custom = _command(("/usr/bin/pmset", "-g", "custom"), runner)
@@ -505,6 +563,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("read-sleep-disabled")
+    sub.add_parser("read-enrollment-build", help="print the release-qualified helper enrollment build")
     before = sub.add_parser("preflight")
     before.add_argument("--candidate-manifest", required=True); before.add_argument("--canary-binding", required=True)
     before.add_argument("--receipt", required=True); before.add_argument("--app-bundle", required=True); before.add_argument("--helper", required=True)
@@ -521,6 +580,11 @@ def main(argv=None):
     try:
         if args.command == "read-sleep-disabled":
             print(_sleep_disabled(_command(("/usr/bin/pmset", "-g", "live"))))
+        elif args.command == "read-enrollment-build":
+            enrollment_build = _running_enrollment_build()
+            if enrollment_build is None:
+                fail("system-build-unqualified")
+            print(enrollment_build)
         elif args.command == "make-binding":
             make_binding(args)
         elif args.command == "preflight":

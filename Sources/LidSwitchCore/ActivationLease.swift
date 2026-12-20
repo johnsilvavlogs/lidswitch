@@ -207,42 +207,81 @@ public enum BootIdentity {
 
 public enum SystemBuild {
     private static let cache = ProcessInvariantCache<String>()
+    private static let versionCache = ProcessInvariantCache<String>()
 
     public static func current() -> String? {
-        cache.value(load: readCurrent)
+        cache.value { kernelString("kern.osversion") }
     }
 
-    private static func readCurrent() -> String? {
+    public static func productVersion() -> String? {
+        versionCache.value { kernelString("kern.osproductversion") }
+    }
+
+    private static func kernelString(_ key: String) -> String? {
         var size = 0
-        guard sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0,
-              size > 1
+        guard sysctlbyname(key, nil, &size, nil, 0) == 0, (2...65).contains(size)
         else {
             return nil
         }
         var buffer = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("kern.osversion", &buffer, &size, nil, 0) == 0 else {
-            return nil
-        }
-        if let terminator = buffer.firstIndex(of: 0) {
-            buffer.removeSubrange(terminator...)
-        }
-        let value = String(decoding: buffer.map(UInt8.init(bitPattern:)), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
+        guard sysctlbyname(key, &buffer, &size, nil, 0) == 0,
+              size == buffer.count, buffer.firstIndex(of: 0) == size - 1
+        else { return nil }
+        return String(bytes: buffer.dropLast().map(UInt8.init(bitPattern:)), encoding: .ascii)
     }
 }
 
 public enum CompatibilityPolicy {
     public static let qualifiedBuilds = ReleaseIdentity.qualifiedSystemBuilds
 
-    // A recovery command still needs a well-formed argument on an unknown OS.
-    // Installation and activation independently require the real kernel build.
-    static func helperArgumentBuild(for current: String?) -> String {
-        guard let current, isQualified(systemBuild: current) else { return ReleaseIdentity.recoveryBuild }
-        return current
-    }
-
+    /// Only a release's exact reference builds are legal launchd and policy
+    /// values. Never accept a caller-provided patch build as a new reference.
     public static func isQualified(systemBuild: String) -> Bool {
         qualifiedBuilds.contains(systemBuild)
+    }
+
+    /// App and daemon resolve their own kernel observations independently.
+    /// Keep the real build for leases and diagnostics. Only enrollment uses
+    /// the stable reference, so a patch need not rewrite root-owned files.
+    public static func activationReference(
+        for systemBuild: String?, productVersion: String? = SystemBuild.productVersion()
+    ) -> String? {
+        guard let systemBuild else { return nil }
+        if isQualified(systemBuild: systemBuild) { return systemBuild }
+        guard let productVersion, let patch = patchNumber(productVersion),
+              let revision = buildRevision(systemBuild) else { return nil }
+        for (reference, baseline) in ReleaseIdentity.patchBaselines {
+            guard isQualified(systemBuild: reference),
+                  systemBuild.prefix(3) == reference.prefix(3),
+                  let minimum = buildRevision(reference), revision > minimum,
+                  let basePatch = patchNumber(baseline),
+                  patch.line == basePatch.line, patch.number > basePatch.number
+            else { continue }
+            return reference
+        }
+        return nil
+    }
+
+    private static func buildRevision(_ build: String) -> Int? {
+        guard (4...7).contains(build.utf8.count) else { return nil }
+        let digits = build.dropFirst(3)
+        guard digits.first != "0", digits.utf8.allSatisfy({ (48...57).contains($0) })
+        else { return nil }
+        return Int(digits)
+    }
+
+    private static func patchNumber(_ version: String) -> (line: Substring, number: Int)? {
+        guard version.utf8.count <= 9, let separator = version.lastIndex(of: ".") else { return nil }
+        let digits = version[version.index(after: separator)...]
+        guard (1...3).contains(digits.utf8.count), digits.count == 1 || digits.first != "0",
+              digits.utf8.allSatisfy({ (48...57).contains($0) }), let patch = Int(digits)
+        else { return nil }
+        return (version[..<separator], patch)
+    }
+
+    // A recovery command still needs valid arguments on an unknown OS.
+    // Never use this fallback to grant installation or activation.
+    static func helperArgumentBuild(for current: String?) -> String {
+        activationReference(for: current) ?? ReleaseIdentity.recoveryBuild
     }
 }

@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 const repository = join(dirname(fileURLToPath(import.meta.url)), '..');
 const rendererSource = join(repository, 'scripts/render-release-identity.mjs');
 const identity = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   appVersion: '0.2.10',
   appBuild: 2,
   helperVersion: 5,
@@ -19,6 +19,7 @@ const identity = {
   helperLabel: 'com.johnsilva.lidswitch.helper',
   machService: 'com.johnsilva.lidswitch.helper.control',
   qualifiedSystemBuilds: ['25F84', '25G342'],
+  patchBaselines: { '25F84': '26.6.0', '25G342': '26.7.3' },
   channel: 'manual-ad-hoc'
 };
 
@@ -55,6 +56,7 @@ function makeFixture() {
   ]) mkdirSync(join(root, directory), { recursive: true });
   copyFileSync(rendererSource, join(root, 'scripts/render-release-identity.mjs'));
   writeIdentity(root, identity);
+  writeFileSync(join(root, 'script/live_state_envelope.sh'), 'readonly LIDSWITCH_HELD_PATCH_BASELINES=""\n');
   run(root, ['--write']);
   writeFileSync(join(root, 'package.json'), JSON.stringify({ version: identity.appVersion }, null, 2));
   writeFileSync(join(root, 'package-lock.json'), JSON.stringify({
@@ -105,6 +107,17 @@ for (const [label, mutate] of [
   ['no qualified builds', (value) => { value.qualifiedSystemBuilds = []; }],
   ['duplicate qualified build', (value) => { value.qualifiedSystemBuilds = ['25F84', '25F84']; }],
   ['unbounded version', (value) => { value.qualifiedSystemBuilds = ['25G*']; }],
+  ['missing patch reference', (value) => { value.patchBaselines = { '25G342': '26.7.3' }; }],
+  ['unknown patch reference', (value) => { value.patchBaselines = { ...identity.patchBaselines, '25G444': '26.7.4' }; }],
+  ['ambiguous version line', (value) => { value.patchBaselines = { ...identity.patchBaselines, '25F84': '26.7.0' }; }],
+  ['ambiguous build train', (value) => {
+    value.qualifiedSystemBuilds = ['25G50', '25G342'];
+    value.patchBaselines = { '25G50': '26.6.0', '25G342': '26.7.3' };
+  }],
+  ...['26.7', '26.7.03', '26.7.*', '26.7.3b', '26.7.1000', 2673].map((version) => [
+    'invalid patch baseline ' + version,
+    (value) => { value.patchBaselines = { ...identity.patchBaselines, '25G342': version }; }
+  ]),
   ['wrong build type', (value) => { value.qualifiedSystemBuilds = [123]; }]
 ]) {
   expectRejected(label, (root) => {
@@ -114,6 +127,9 @@ for (const [label, mutate] of [
   });
 }
 
+expectRejected('held patch policy drift', (root) => {
+  writeFileSync(join(root, 'script/live_state_envelope.sh'), 'readonly LIDSWITCH_HELD_PATCH_BASELINES="25G342=26.7.0"\n');
+});
 expectRejected('generated mirror drift', (root) => {
   const path = join(root, 'Sources/LidSwitchCore/ReleaseIdentity.generated.swift');
   writeFileSync(path, `${readFileSync(path, 'utf8')}// hand edit\n`);

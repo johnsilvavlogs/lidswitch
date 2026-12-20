@@ -314,7 +314,7 @@ enum SecureHelperInstaller {
             appIdentifier: runningApp.identifier, appCDHash: runningApp.cdhash,
             helperIdentifier: stagedIdentity.identifier, helperCDHash: stagedIdentity.cdhash,
             helperSHA256: helperDigest, helperSize: UInt64(helperBytes.count),
-            qualifiedBuild: SystemBuild.current() ?? "unqualified", teamIdentifier: nil
+            qualifiedBuild: ReleaseIdentity.qualifiedSystemBuild, teamIdentifier: nil
         )
         guard EnrollmentPolicy.parse(policy.storagePayload) == policy else {
             throw HelperControlError.rejected("policy-self-check")

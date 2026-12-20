@@ -14,13 +14,13 @@ enum PrivilegedHelperManager {
     static let maximumAdministratorAppleScriptBytes = 256 * 1_024
 
     static func install() throws -> AdministratorOperationResult {
-        guard CompatibilityPolicy.isQualified(systemBuild: SystemBuild.current() ?? "") else {
+        guard CompatibilityPolicy.activationReference(for: SystemBuild.current()) != nil else {
             throw NSError(
                 domain: "LidSwitch.Compatibility",
                 code: 1,
                 userInfo: [
                     NSLocalizedDescriptionKey:
-                        "This macOS build has not passed LidSwitch safety checks. Protection remains off."
+                        "This version of LidSwitch doesn’t support your macOS build. Check for a LidSwitch update."
                 ]
             )
         }

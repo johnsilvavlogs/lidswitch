@@ -1544,14 +1544,15 @@ def validate_release_identity(payload: bytes) -> dict[str, object]:
         "schemaVersion", "appVersion", "appBuild", "helperVersion",
         "xpcProtocolVersion", "enrollmentPolicyProtocolVersion", "releaseTag",
         "appBundleIdentifier", "helperLabel", "machService",
-        "qualifiedSystemBuilds", "channel",
+        "qualifiedSystemBuilds", "patchBaselines", "channel",
     }
     if not isinstance(value, dict) or set(value) != expected_keys:
         fail("release identity resource has an unexpected schema")
     version = value.get("appVersion")
     builds = value["qualifiedSystemBuilds"]
+    baselines = value["patchBaselines"]
     if (
-        value.get("schemaVersion") != 2
+        value.get("schemaVersion") != 3
         or not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
         or value.get("releaseTag") != "v" + version
         or value.get("appBundleIdentifier") != RELEASE_APP_IDENTIFIER
@@ -1561,8 +1562,12 @@ def validate_release_identity(payload: bytes) -> dict[str, object]:
         or any(not isinstance(value.get(key), int) or isinstance(value.get(key), bool) or value[key] <= 0
                for key in ("appBuild", "helperVersion", "xpcProtocolVersion", "enrollmentPolicyProtocolVersion"))
         or not isinstance(builds, list) or not builds
-        or any(not isinstance(build, str) or not re.fullmatch(r"[0-9]{2}[A-Z][0-9]{1,3}", build) for build in builds)
-        or len(set(builds)) != len(builds)
+        or any(not isinstance(build, str) or not re.fullmatch(r"[0-9]{2}[A-Z][1-9][0-9]{0,3}", build) for build in builds)
+        or len({build[:3] for build in builds}) != len(builds)
+        or not isinstance(baselines, dict) or set(baselines) != set(builds)
+        or any(not isinstance(v, str) or not re.fullmatch(r"[1-9][0-9]?\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]{0,2})", v)
+               for v in baselines.values())
+        or len({v.rsplit(".", 1)[0] for v in baselines.values()}) != len(builds)
     ):
         fail("release identity resource is not the manual ad-hoc identity")
     return value
