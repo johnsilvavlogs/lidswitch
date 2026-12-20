@@ -2349,8 +2349,9 @@ final class PowerController: ObservableObject {
 
         // Capture every selected timer before BEGIN. An absent baseline can
         // never later become a successful rollback by nil equality.
-        guard (!powerPolicy.pluggedIn || freshSnapshot.acIdleSleepMinutes.map { $0 >= 0 } == true),
-              (!powerPolicy.onBattery || freshSnapshot.batteryIdleSleepMinutes.map { $0 >= 0 } == true) else {
+        guard powerPolicy.hasRestorableTimers(
+            ac: freshSnapshot.acIdleSleepMinutes, battery: freshSnapshot.batteryIdleSleepMinutes
+        ) else {
             finishRejectedStart("LidSwitch could not verify the sleep settings for your selected power sources. Keep Mac awake stays off.")
             return
         }

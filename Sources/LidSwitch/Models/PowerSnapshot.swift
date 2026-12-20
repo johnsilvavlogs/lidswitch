@@ -643,7 +643,8 @@ struct PowerSnapshot: Equatable, Sendable {
             return "This copy of LidSwitch cannot safely control power settings. Protection remains off."
         }
         if !systemBuildQualified {
-            return "This macOS build has not passed LidSwitch safety checks. Protection remains off."
+            let build = systemBuild.map { "macOS build \($0)" } ?? "your macOS build"
+            return "LidSwitch couldn’t verify \(build). Check for a LidSwitch update. Protection is off."
         }
         if helperNeedsUpdate {
             return "Turn on to update the helper. macOS requires administrator approval."

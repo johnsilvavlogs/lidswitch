@@ -49,8 +49,8 @@ swift_sandbox_verified_python() {
   case "$helper" in
     safe-file)
       fd=34
-      expected="c711d9c650491ef84e217c349a09f225425921440fde03b4f52abfd6973e3ac0"
-      size=118329
+      expected="35f3e154d91ba66ee955a77ab7cc07d0c9586d78c8c0bfb98d0d1089090c9925"
+      size=118728
       ;;
     supervisor)
       fd=35

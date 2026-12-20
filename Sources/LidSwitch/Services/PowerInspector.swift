@@ -177,7 +177,7 @@ enum PowerInspector {
                 ownedSessionID: ownedSessionID,
                 helperStatus: dependencies.helperStatus(),
                 systemBuild: systemBuild,
-                systemBuildQualified: systemBuild.map(CompatibilityPolicy.isQualified) ?? false,
+                systemBuildQualified: CompatibilityPolicy.activationReference(for: systemBuild) != nil,
                 bundleIntegrityValid: inventory.bundleIntegrityValid,
                 bundleVersionValid: inventory.bundleVersionValid,
                 checkedAt: dependencies.now(),
@@ -705,8 +705,12 @@ enum PowerInspector {
 
     private static func staticArtifactValidation() -> Bool {
         installedHelperVersionMatches()
-            && artifact(rootArtifactText(AppPaths.launchDaemonPath, maximumBytes: 64 * 1_024), matches: PrivilegedHelperManager.diagnosticLaunchDaemonPlist())
-            && RawHelperControlClient.installedEnrollmentMatchesCurrentProcess()
+            && installedControlFilesMatch(
+                launchDaemon: rootArtifactText(AppPaths.launchDaemonPath, maximumBytes: 64 * 1_024),
+                enrollment: RawHelperControlClient.installedEnrollmentText(),
+                user: getuid(), runningApp: CodeIdentity.current(), helper: ReleaseHelperTrustAnchor.value,
+                activationReference: CompatibilityPolicy.activationReference(for: SystemBuild.current())
+            )
             && helperArtifactMatches(bundledHelper: AppPaths.bundledHelperFile, installedHelperPath: AppPaths.rootHelperPath)
     }
 
@@ -1038,8 +1042,22 @@ enum PowerInspector {
         return raw
     }
 
-    private static func artifact(_ installed: String?, matches expected: String) -> Bool {
-        installed?.trimmingCharacters(in: .newlines) == expected.trimmingCharacters(in: .newlines)
+    /// On an unrecognized OS the installed helper may still serve RESTORE.
+    /// Require the same known reference in both root files and the same exact
+    /// peers. Installation and BEGIN separately require an activation reference.
+    static func installedControlFilesMatch(
+        launchDaemon: String?, enrollment: String?, user: uid_t,
+        runningApp: CodeIdentity?, helper: ReleaseHelperTrustAnchor.Value?, activationReference: String?
+    ) -> Bool {
+        guard let launchDaemon, let enrollment,
+              let reference = EnrollmentPolicy.parse(enrollment)?.qualifiedBuild,
+              CompatibilityPolicy.isQualified(systemBuild: reference),
+              activationReference == nil || activationReference == reference,
+              RawHelperControlClient.enrollmentMatches(
+                enrollment, user: user, runningApp: runningApp, helper: helper, qualifiedBuild: reference
+              ) else { return false }
+        let expected = LaunchDaemonContract.render(ownerUID: user, qualifiedBuild: reference)
+        return launchDaemon.trimmingCharacters(in: .newlines) == expected.trimmingCharacters(in: .newlines)
     }
 
     static func helperArtifactMatches(

@@ -288,7 +288,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
             return .transientFailure
         }
         guard activationAllowed else {
-            // An OS update is a permanent compatibility boundary, not a crash.
+            // An incompatible OS is a recovery-only boundary, not a crash.
             // Keep authenticated restore available without reconnecting an old
             // generation, starting a timer, or changing durable state at launch.
             recoveryRequired = true
@@ -745,8 +745,7 @@ final class HelperSessionAuthority: @unchecked Sendable {
         let (observedAC, originalBattery) = powerPolicy.onBattery
             ? power.sleepTimers() : (power.acSleepMinutes(), nil)
         let originalAC = powerPolicy.pluggedIn ? observedAC : nil
-        guard validTimerBaseline(observedAC),
-              (!powerPolicy.onBattery || validTimerBaseline(originalBattery))
+        guard powerPolicy.hasRestorableTimers(ac: observedAC, battery: originalBattery)
         else { return snapshot(result: 74, reason: "preflight-failed", requested: sessionID) }
         guard let boot = bootIdentity() else { return snapshot(result: 74, reason: "boot-identity-unavailable", requested: sessionID) }
         let deadline = monotonicNow() + Self.leaseLifetime
@@ -1219,10 +1218,6 @@ final class HelperSessionAuthority: @unchecked Sendable {
 
     private func excludedSourceReason(_ source: HelperPowerSource) -> String {
         source == .battery ? "ac-disconnect" : "power-source-excluded"
-    }
-
-    private func validTimerBaseline(_ value: Int?) -> Bool {
-        value.map { (0...1_440).contains($0) } == true
     }
 
     private func nativePowerObservation(policy: SessionPowerPolicy? = nil) -> NativePowerObservation {
@@ -1895,9 +1890,13 @@ struct HelperControlServiceOperations: @unchecked Sendable {
 }
 
 enum HelperControlService {
-    static func activationAllowed(currentSystemBuild: String?, qualifiedBuild: String) -> Bool {
-        currentSystemBuild == qualifiedBuild
-            && CompatibilityPolicy.isQualified(systemBuild: qualifiedBuild)
+    static func activationAllowed(
+        currentSystemBuild: String?, qualifiedBuild: String,
+        productVersion: String? = SystemBuild.productVersion()
+    ) -> Bool {
+        CompatibilityPolicy.activationReference(
+            for: currentSystemBuild, productVersion: productVersion
+        ) == qualifiedBuild
     }
 
     static func run(configuration: HelperServiceConfiguration) -> Int32 {

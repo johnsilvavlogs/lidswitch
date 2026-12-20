@@ -27,6 +27,8 @@ IOREG_OPEN_OUTPUT = (
     '  |   "AppleClamshellState" = No\n'
     "  | }\n"
 )
+QUALIFIED_BUILDS = ["26B123", "25G342"]
+PATCH_BASELINES = {"26B123": "27.2.0", "25G342": "26.7.3"}
 
 
 def status(state, reason, session):
@@ -42,6 +44,17 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
         self.binding = self.root / "candidate-canary-binding.json"
         self.status = self.root / "helper-status"
         self.version = self.root / "helper-version"
+        identity = self.root / "identity.json"
+        identity.write_text(json.dumps({
+            "schemaVersion": 3,
+            "qualifiedSystemBuilds": QUALIFIED_BUILDS,
+            "patchBaselines": PATCH_BASELINES,
+        }), encoding="utf-8")
+        identity_patch = mock.patch.object(preflight, "RELEASE_IDENTITY", str(identity))
+        identity_patch.start()
+        self.addCleanup(identity_patch.stop)
+        self.system_build = "26B123"
+        self.product_version = "27.2"
         self.receipt = self.root / "preflight.json"
         self.active = self.root / "active.json"
         self.final = self.root / "final.json"
@@ -59,7 +72,7 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
             "candidate_manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
             "app": {"installed_path": "/Applications/LidSwitch.app", "bundle_identifier": "com.johnsilva.LidSwitch", "executable_relative_path": "Contents/MacOS/LidSwitch", "executable_sha256": "b" * 64, "executable_cdhash": "c" * 40},
             "helper": {"installed_path": "/Library/Application Support/LidSwitch/Current/LidSwitchHelper", "sha256": "d" * 64, "cdhash": "e" * 40},
-            "qualified_system_build": "25F84",
+            "qualified_system_build": self.system_build,
             "helper_version": "6",
         }
         self.binding.write_bytes(canonical(self.binding_value))
@@ -73,20 +86,56 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
         preflight.validate_manifest = self.original_validate
         self.temp.cleanup()
 
-    def test_25g342_omission_needs_explicit_native_false(self):
+    def test_release_enrollment_build_requires_a_canonical_later_patch_in_both_versions(self):
+        cases = (
+            ("25G342", "", "25G342"),
+            ("26B123", "27.2", "26B123"),
+            ("25G429", "26.7.4", "25G342"),
+            ("25G9999", "26.7.999", "25G342"),
+            ("26B124", "27.2.1", "26B123"),
+            ("25G341", "26.7.4", None),
+            ("25G0", "26.7.4", None),
+            ("25G0429", "26.7.4", None),
+            ("25G429a", "26.7.4", None),
+            ("25G429 ", "26.7.4", None),
+            ("25G429\n", "26.7.4", None),
+            ("25G４２９", "26.7.4", None),
+            ("25G10000", "26.7.4", None),
+            ("25H429", "26.7.4", None),
+            ("25G429", "26.7.3", None),
+            ("25G429", "26.7.2", None),
+            ("25G429", "26.7", None),
+            ("25G429", "26.7.04", None),
+            ("25G429", "26.7.1000", None),
+            ("25G429", "26.7.4 (a)", None),
+            ("25G429", "26.7.4 ", None),
+            ("25G429", "26.7.４", None),
+            ("25G429", "26.8.4", None),
+            ("25G429", "27.2.1", None),
+            ("26B124", "27.2.0", None),
+        )
+        for build, version, anchor in cases:
+            with self.subTest(build=build, version=version):
+                self.assertEqual(
+                    preflight._enrollment_build(build, version, QUALIFIED_BUILDS, PATCH_BASELINES),
+                    anchor,
+                )
+
+    def test_patch_family_omission_needs_explicit_native_false(self):
         root = {"IORegistryEntryName": "IOPMrootDomain", "SleepDisabled": False}
+
         def native(rows):
             def run(argv):
-                if argv == ("/usr/sbin/sysctl", "-n", "kern.osversion"):
-                    return 0, "25G342\n"
-                self.assertEqual(argv, ("/usr/sbin/ioreg", "-a", "-r", "-c", "IOPMrootDomain", "-d", "1"))
-                return 0, plistlib.dumps(rows).decode()
+                if argv == ("/usr/sbin/ioreg", "-a", "-r", "-c", "IOPMrootDomain", "-d", "1"):
+                    return 0, plistlib.dumps(rows).decode()
+                return self.runner(argv)
             return run
 
         missing = " sleep 1\n"
-        self.assertEqual(preflight._sleep_disabled(missing, native([root])), 0)
-        with self.assertRaises(preflight.PreflightError):
-            preflight._sleep_disabled(missing, self.runner)
+        for build, version in (("25G342", "26.7.3"), ("25G429", "26.7.4")):
+            self.system_build, self.product_version = build, version
+            with self.subTest(build=build):
+                self.assertEqual(preflight._sleep_disabled(missing, native([root])), 0)
         for bad in ([], [root, root], [{}], [dict(root, SleepDisabled=0)],
                     [dict(root, SleepDisabled=True)], [dict(root, IORegistryEntryName="Other")]):
             with self.assertRaises(preflight.PreflightError):
@@ -95,6 +144,11 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
                           "SleepDisabled 0\nSleepDisabled invalid"):
             with self.assertRaises(preflight.PreflightError):
                 preflight._sleep_disabled(malformed, native([root]))
+        for build, version in (("25G429", "26.7.3"), ("25G429", "26.8.4"), ("26B124", "27.2.1")):
+            self.system_build, self.product_version = build, version
+            with self.subTest(build=build, version=version):
+                with self.assertRaisesRegex(preflight.PreflightError, "pmset-live-invalid"):
+                    preflight._sleep_disabled(missing, native([root]))
 
     def test_regular_receipt_read_ignores_atime_only_drift(self):
         self.receipt.write_bytes(b"receipt\n")
@@ -140,7 +194,8 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
             ("/usr/bin/codesign", "-d", "--verbose=4", "/Applications/LidSwitch.app/Contents/MacOS/LidSwitch"): (0, "CDHash=" + "c" * 40 + "\n"),
             ("/usr/bin/shasum", "-a", "256", "/Library/Application Support/LidSwitch/Current/LidSwitchHelper"): (0, "d" * 64 + "  helper\n"),
             ("/usr/bin/codesign", "-d", "--verbose=4", "/Library/Application Support/LidSwitch/Current/LidSwitchHelper"): (0, "CDHash=" + "e" * 40 + "\n"),
-            ("/usr/sbin/sysctl", "-n", "kern.osversion"): (0, "25F84\n"),
+            ("/usr/sbin/sysctl", "-n", "kern.osversion"): (0, self.system_build + "\n"),
+            ("/usr/sbin/sysctl", "-n", "kern.osproductversion"): (0, self.product_version + "\n"),
             ("/usr/bin/pgrep", "-x", "LidSwitch"): (1, ""),
             ("/usr/bin/pmset", "-g", "batt"): (0, "Now drawing from 'AC Power'\n"),
             ("/usr/bin/pmset", "-g", "live"): (0, " SleepDisabled 0\n"),
@@ -207,8 +262,47 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
         _, binding, _ = preflight._binding(str(self.manifest), str(self.produced_binding))
         self.assertEqual(binding["app"]["executable_sha256"], "b" * 64)
         self.assertEqual(binding["helper"]["cdhash"], "e" * 40)
-        self.assertEqual(binding["qualified_system_build"], "25F84")
+        self.assertEqual(binding["qualified_system_build"], "26B123")
         self.assertGreaterEqual(self.commands.count(("/usr/bin/shasum", "-a", "256", "/Applications/LidSwitch.app/Contents/MacOS/LidSwitch")), 2)
+
+    def test_patch_receipts_require_the_exact_running_build_even_with_a_shared_enrollment(self):
+        self.system_build, self.product_version = "25G429", "26.7.4"
+        preflight.make_binding(self.binding_args(), self.runner)
+        self.binding = self.produced_binding
+        _, binding, _ = preflight._binding(str(self.manifest), str(self.binding))
+        self.assertEqual(binding["qualified_system_build"], "25G429")
+        self.assertEqual(preflight._running_enrollment_build(self.runner), "25G342")
+
+        self.system_build, self.product_version = "25G500", "26.7.5"
+        self.assertEqual(preflight._running_enrollment_build(self.runner), "25G342")
+        with self.assertRaisesRegex(preflight.PreflightError, "system-build-mismatch"):
+            preflight._observe_before(self.args(), self.runner)
+
+        self.system_build, self.product_version = "25G429", "26.7.4"
+        value = preflight._observe_before(self.args(), self.runner)
+        preflight._write_new(str(self.receipt), value)
+        session = "12345678-1234-1234-1234-123456789abc"
+        self.status.write_text(status("active", "steady", session), encoding="utf-8")
+        bind_args = (str(self.receipt), str(self.active), str(self.status), str(self.manifest), str(self.binding),
+                     self.args().app_bundle, self.args().helper)
+
+        self.system_build, self.product_version = "25G500", "26.7.5"
+        with self.assertRaisesRegex(preflight.PreflightError, "system-build-mismatch"):
+            preflight.bind_active(*bind_args, self.power_runner(disabled=1))
+        self.assertFalse(self.active.exists())
+
+        self.system_build, self.product_version = "25G429", "26.7.4"
+        preflight.bind_active(*bind_args, self.power_runner(disabled=1))
+        self.status.write_text(status("terminal", "peer-process-invalid", session), encoding="utf-8")
+        self.system_build, self.product_version = "25G500", "26.7.5"
+        with self.assertRaisesRegex(preflight.PreflightError, "system-build-mismatch"):
+            self.finalize_fixture(self.power_runner())
+        self.assertFalse(self.final.exists())
+
+        self.system_build, self.product_version = "25G429", "26.7.4"
+        self.finalize_fixture(self.power_runner())
+        final = preflight._canonical_json(self.final.read_bytes())
+        self.assertEqual(final["candidate"]["binding_sha256"], hashlib.sha256(self.binding.read_bytes()).hexdigest())
 
     def test_make_binding_is_create_once(self):
         preflight.make_binding(self.binding_args(), self.runner)
@@ -455,6 +549,7 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
             ("terminal", "user-end", "12345678-1234-1234-9234-123456789ABC"),
             ("terminal", "peer-process-invalid", "none"),
             ("terminal", "peer-process-invalid", "12345678-1234-1234-9234-123456789abc"),
+            ("terminal", "detached-user-restore", "12345678-1234-1234-9234-123456789abc"),
         )
         for state_name, reason, session in rejected:
             with self.subTest(rejected=(state_name, reason, session)):
@@ -489,7 +584,7 @@ class CandidateCanaryPreflightFixtures(unittest.TestCase):
 
     def test_live_script_requires_receipt_chain_without_removing_existing_rollback_checks(self):
         source = (pathlib.Path(__file__).resolve().parent / "validate_live_state.sh").read_text(encoding="utf-8")
-        for token in ("LIDSWITCH_CANARY_PREFLIGHT_RECEIPT", "LIDSWITCH_CANARY_ACTIVE_RECEIPT", "LIDSWITCH_CANARY_FINAL_RECEIPT", "bind-active", "finalize", "kill -KILL", "system sleep did not restore", "sleep override rearmed", "power_is_unchanged", "source_sleep_minutes", "active helper session changed", "terminal session is not the killed generation"):
+        for token in ("LIDSWITCH_CONTROLLED_CANARY", "LIDSWITCH_CANARY_PREFLIGHT_RECEIPT", "LIDSWITCH_CANARY_ACTIVE_RECEIPT", "LIDSWITCH_CANARY_FINAL_RECEIPT", "read-enrollment-build", '= "$enrollment_build"', "bind-active", "finalize", "kill -KILL", "system sleep did not restore", "sleep override rearmed", "power_is_unchanged", "source_sleep_minutes", "active helper session changed", "terminal session is not the killed generation"):
             self.assertIn(token, source)
         self.assertNotIn("power_is_ac", source)
 

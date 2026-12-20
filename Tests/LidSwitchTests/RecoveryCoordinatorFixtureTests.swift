@@ -3649,7 +3649,7 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         )
     }
 
-    func testActivationRequiresKnownExactQualifiedSystemBuild() {
+    func testEnrollmentRequiresAnExactReferenceBuild() {
         for build in ["25G342", "26B123"] {
             XCTAssertTrue(CompatibilityPolicy.isQualified(systemBuild: build))
             var arguments = ReleaseIdentity.programArguments(ownerUID: 501)
@@ -3678,6 +3678,45 @@ final class RecoveryCoordinatorFixtureTests: XCTestCase {
         XCTAssertFalse(HelperControlService.activationAllowed(
             currentSystemBuild: "unqualified-test-build", qualifiedBuild: "unqualified-test-build"
         ))
+    }
+
+    func testLaterPatchesReuseOnlyTheirOwnReferenceAndKeepTheRealBuild() {
+        for (build, version, reference) in [
+            ("25G429", "26.7.4", "25G342"), ("25G507", "26.7.5", "25G342"),
+            ("25G1001", "26.7.10", "25G342"), ("26B124", "27.2.1", "26B123")
+        ] {
+            XCTAssertFalse(CompatibilityPolicy.isQualified(systemBuild: build))
+            XCTAssertEqual(CompatibilityPolicy.activationReference(for: build, productVersion: version), reference)
+            XCTAssertTrue(HelperControlService.activationAllowed(
+                currentSystemBuild: build, qualifiedBuild: reference, productVersion: version
+            ))
+            for wrong in [build, reference == "25G342" ? "26B123" : "25G342"] {
+                XCTAssertFalse(HelperControlService.activationAllowed(
+                    currentSystemBuild: build, qualifiedBuild: wrong, productVersion: version
+                ))
+            }
+            let lease = ActivationLease(sessionID: UUID(), bootID: Self.boot, expiresAt: Date(),
+                                        issuedMonotonic: 1, expiresMonotonic: 10,
+                                        ownerUID: 501, systemBuild: reference)
+            XCTAssertEqual(lease.validationFailure(now: Date(), nowMonotonic: 2, currentBootID: Self.boot,
+                                                   expectedOwnerUID: 501, currentSystemBuild: build), .buildMismatch)
+        }
+    }
+
+    func testPatchActivationRequiresBothCanonicalKernelAndProductEvidence() {
+        for build: String? in [nil, "", "25G341", "25G0429", "25G429a", "25G429 ", "25G429\n",
+                               "25G４２９", "25G+429", "25G10000", "25H429", "25g429", "26B124"] {
+            XCTAssertNil(CompatibilityPolicy.activationReference(for: build, productVersion: "26.7.4"))
+        }
+        for version: String? in [nil, "", "26.7", "26.7.3", "26.7.2", "26.7.04", "26.7.4a", "26.7.4 ",
+                                 "26.7.４", "26.7.1000", "26.7.4.1", "26.8.4", "27.2.1"] {
+            XCTAssertNil(CompatibilityPolicy.activationReference(for: "25G429", productVersion: version))
+            XCTAssertFalse(HelperControlService.activationAllowed(
+                currentSystemBuild: "25G429", qualifiedBuild: "25G342", productVersion: version
+            ))
+        }
+        XCTAssertNil(CompatibilityPolicy.activationReference(for: "26B124", productVersion: "27.2.0"))
+        XCTAssertNil(CompatibilityPolicy.activationReference(for: nil, productVersion: "27.2.1"))
     }
 
     func testUnqualifiedBuildStartsOnlyRecoveryListenerWithoutTouchingAuthority() throws {

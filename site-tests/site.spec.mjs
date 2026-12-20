@@ -106,12 +106,12 @@ test('the website and download page disclose the qualified macOS build', async (
   await page.goto('/');
   for (const build of qualifiedSystemBuilds) await expect(page.locator('.manual-note')).toContainText(`macOS build ${build}`);
   await expect(page.locator('.manual-note')).toBeVisible();
-  await expect(page.getByText(/Other builds remain off/i)).toBeVisible();
+  await expect(page.getByText(/Only releases that list patch support/i)).toBeVisible();
   await page.goto('/download/', { waitUntil: 'domcontentloaded' });
   const download = page.locator('.download-card');
   await expect(download).toBeVisible();
   for (const build of qualifiedSystemBuilds) await expect(download).toContainText(`macOS build ${build}`);
-  await expect(download).toContainText('Other builds keep protection off.');
+  await expect(download).toContainText('Protection stays off if LidSwitch can’t verify your version or sleep settings.');
 });
 
 test('responsive lossless LidSwitch icons render in the brand and use-case cards', async ({ page }) => {

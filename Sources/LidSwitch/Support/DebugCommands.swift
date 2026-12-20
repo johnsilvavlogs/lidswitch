@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import LidSwitchCore
 
 enum DebugCommands {
     static func handleIfNeeded() {
@@ -25,6 +26,10 @@ enum DebugCommands {
             exit(0)
         case "--print-helper-status":
             let snapshot = PowerInspector.snapshot(inspectionPolicy: .forceFresh)
+            print("systemBuild=\(snapshot.systemBuild ?? "unknown")")
+            print("systemVersion=\(SystemBuild.productVersion() ?? "unknown")")
+            let reference = CompatibilityPolicy.activationReference(for: snapshot.systemBuild)
+            print("activationReference=\(reference ?? "unsupported")")
             print("helperArtifactsPresent=\(snapshot.helperArtifactsPresent)")
             print("helperLoaded=\(snapshot.helperLoaded)")
             print("helperReady=\(snapshot.helperReady)")

@@ -180,7 +180,7 @@ if (/private until final approval|pending final approval|DMG status/i.test(norma
 const downloadCopy = normalizeWhitespace(downloadPage.replace(/<[^>]+>/g, ' ')).replace(/\s+([.,])/g, '$1');
 for (const phrase of [
   ...releaseIdentity.qualifiedSystemBuilds.map((build) => `macOS build ${build}`),
-  'Other builds keep protection off.',
+  'Protection stays off if LidSwitch can’t verify your version or sleep settings.',
   'Plugged in, On battery, or Both below the switch and turn on Keep Mac awake',
   'Wait for Awake before closing the lid.',
 ]) {

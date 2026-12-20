@@ -14,7 +14,7 @@ const expectedKeys = [
   'schemaVersion', 'appVersion', 'appBuild', 'helperVersion',
   'xpcProtocolVersion', 'enrollmentPolicyProtocolVersion', 'releaseTag',
   'appBundleIdentifier', 'helperLabel', 'machService',
-  'qualifiedSystemBuilds', 'channel'
+  'qualifiedSystemBuilds', 'patchBaselines', 'channel'
 ];
 const rawIdentity = readFileSync(identityPath, 'utf8');
 const identity = JSON.parse(rawIdentity);
@@ -31,7 +31,9 @@ const safeIdentifier = (value) => typeof value === 'string'
   && value.length <= 128
   && /^[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*$/.test(value);
 const builds = identity.qualifiedSystemBuilds;
-if (identity.schemaVersion !== 2
+const baselines = identity.patchBaselines;
+const versionPattern = /^[1-9][0-9]?\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]{0,2})$/;
+if (identity.schemaVersion !== 3
   || typeof identity.appVersion !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(identity.appVersion)
   || !positiveInteger(identity.appBuild)
   || !positiveInteger(identity.helperVersion)
@@ -43,7 +45,12 @@ if (identity.schemaVersion !== 2
   || !safeIdentifier(identity.helperLabel) || identity.helperLabel !== identity.helperLabel.toLowerCase()
   || !safeIdentifier(identity.machService) || identity.machService !== `${identity.helperLabel}.control`
   || !Array.isArray(builds) || builds.length === 0 || new Set(builds).size !== builds.length
-  || builds.some((build) => typeof build !== 'string' || !/^[0-9]{2}[A-Z][0-9]{1,3}$/.test(build))
+  || builds.some((build) => typeof build !== 'string' || !/^[0-9]{2}[A-Z][1-9][0-9]{0,3}$/.test(build))
+  || !baselines || typeof baselines !== 'object' || Array.isArray(baselines)
+  || Object.keys(baselines).length !== builds.length
+  || builds.some((build) => typeof baselines[build] !== 'string' || !versionPattern.test(baselines[build]))
+  || new Set(builds.map((build) => build.slice(0, 3))).size !== builds.length
+  || new Set(builds.map((build) => baselines[build].split('.').slice(0, 2).join('.'))).size !== builds.length
   || identity.channel !== 'manual-ad-hoc') {
   throw new Error('release/identity.json has invalid types, normalization, protocol separation, or unsafe identifiers');
 }
@@ -129,6 +136,9 @@ public enum ReleaseIdentity {
     public static let helperLabel = "${identity.helperLabel}"
     public static let machService = "${identity.machService}"
     public static let qualifiedSystemBuilds: Set<String> = [${builds.map((b) => JSON.stringify(b)).join(', ')}]
+    public static let patchBaselines: [String: String] = [
+${builds.map((build) => `        "${build}": "${baselines[build]}",`).join('\n')}
+    ]
     public static let recoveryBuild = "${builds[0]}"
     public static var qualifiedSystemBuild: String {
         CompatibilityPolicy.helperArgumentBuild(for: SystemBuild.current())
@@ -140,11 +150,13 @@ public enum ReleaseIdentity {
     public static let rootStatusPath = "${rootStatusPath}"
     public static let rootEnrollmentPolicyPath = "${rootEnrollmentPolicyPath}"
 
-    public static func programArguments(ownerUID: UInt32, executable: String = rootHelperPath) -> [String] {
+    public static func programArguments(
+        ownerUID: UInt32, executable: String = rootHelperPath, qualifiedBuild: String = qualifiedSystemBuild
+    ) -> [String] {
         [
             executable,
             "--owner-uid", String(ownerUID),
-            "--qualified-build", qualifiedSystemBuild,
+            "--qualified-build", qualifiedBuild,
             "--support-directory", rootSupportDirectory,
             "--applied-state", rootAppliedStatePath,
             "--status-path", rootStatusPath,
@@ -227,8 +239,8 @@ enum LaunchDaemonContract {
             + ["--mode", "recover-once", "--intent", intent.rawValue]
     }
 
-    static func render(ownerUID: UInt32) -> String {
-        let renderedArguments = programArguments(ownerUID: ownerUID)
+    static func render(ownerUID: UInt32, qualifiedBuild: String = ReleaseIdentity.qualifiedSystemBuild) -> String {
+        let renderedArguments = ReleaseIdentity.programArguments(ownerUID: ownerUID, qualifiedBuild: qualifiedBuild)
             .map { "    <string>\\(xmlEscaped($0))</string>" }
             .joined(separator: "\\n")
         return template.replacingOccurrences(
@@ -251,6 +263,7 @@ ${swiftTemplate.replace(programArguments.map((argument) => `        <string>${ar
     }
 }
 `;
+const patchPolicy = builds.map((build) => `${build}=${baselines[build]}`).join(' ');
 const releaseEnv = `LIDSWITCH_APP_VERSION="${identity.appVersion}"
 LIDSWITCH_APP_BUILD="${identity.appBuild}"
 LIDSWITCH_HELPER_VERSION="${identity.helperVersion}"
@@ -303,9 +316,18 @@ function identityMirrorFiles(directory, displayDirectory = directory) {
   });
 }
 
+// The held build wrapper can only consume its already opened descriptors.
+// Keep its one embedded policy line in sync without sourcing release.env.
+const envelopePath = join(root, 'script/live_state_envelope.sh');
+const envelope = readFileSync(envelopePath, 'utf8');
+const policyLine = /^readonly LIDSWITCH_HELD_PATCH_BASELINES=.*$/gm;
+if (envelope.match(policyLine)?.length !== 1) throw new Error('missing or duplicate held patch policy');
+const renderedEnvelope = envelope.replace(policyLine, `readonly LIDSWITCH_HELD_PATCH_BASELINES="${patchPolicy}"`);
 if (mode === '--write') {
+  if (envelope !== renderedEnvelope) writeFileSync(envelopePath, renderedEnvelope);
   for (const [path, content] of outputs) writeFileSync(join(root, path), content);
 } else {
+  if (envelope !== renderedEnvelope) throw new Error('held patch policy drifts from release/identity.json');
   for (const [path, content] of outputs) {
     if (readFileSync(join(root, path), 'utf8') !== content) throw new Error(`${path} drifts from release/identity.json`);
   }

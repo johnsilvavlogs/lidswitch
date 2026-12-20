@@ -930,10 +930,21 @@ final class SessionSafetyTests: XCTestCase {
             contentsOf: root.appendingPathComponent("Sources/LidSwitch/Services/PowerController.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(controller.contains("freshSnapshot.acIdleSleepMinutes.map { $0 >= 0 } == true"))
-        XCTAssertTrue(controller.contains("freshSnapshot.batteryIdleSleepMinutes.map { $0 >= 0 } == true"))
+        XCTAssertTrue(controller.contains("guard powerPolicy.hasRestorableTimers("))
+        XCTAssertTrue(controller.contains("ac: freshSnapshot.acIdleSleepMinutes, battery: freshSnapshot.batteryIdleSleepMinutes"))
         XCTAssertTrue(controller.contains("reply.sessionID == sessionID"))
         XCTAssertTrue(controller.contains("No change to your sleep settings was confirmed"))
+    }
+
+    func testBeginCanRestoreAllRequiredTimersBeforeMutatingPower() {
+        for invalid: Int? in [nil, -1, 1_441] {
+            for policy: SessionPowerPolicy in [.pluggedInOnly, .batteryOnly, .all] {
+                XCTAssertFalse(policy.hasRestorableTimers(ac: invalid, battery: 10))
+                XCTAssertEqual(policy.hasRestorableTimers(ac: 10, battery: invalid), !policy.onBattery)
+            }
+        }
+        XCTAssertTrue(SessionPowerPolicy.all.hasRestorableTimers(ac: 0, battery: 1_440))
+        XCTAssertTrue(SessionPowerPolicy.batteryOnly.hasRestorableTimers(ac: 1_440, battery: 0))
     }
     func testSystemPowerSystemReadsLiveOverrideAndNativePowerPreferencesWithoutPMSet() {
         let values: [String: Any] = [
