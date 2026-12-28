@@ -1,6 +1,6 @@
 # Architecture
 
-LidSwitch `0.7.3` is a SwiftPM menu bar app with four targets:
+LidSwitch `0.8.0` is a SwiftPM menu bar app with four targets:
 
 - `LidSwitch`: UI, inspection, authenticated raw-XPC client, installation, and recovery controls.
 - `LidSwitchCore`: shared wire schemas, release identity, bounded file primitives, monotonic clock, boot identity, and compatibility policy.
@@ -61,7 +61,7 @@ new session. The helper never restarts or extends an expired lease.
 
 ## Session flow
 
-1. The user prepares helper version `34` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
+1. The user prepares helper version `35` in the root-owned `Current` directory. Setup removes legacy login and shell-helper artifacts while protection remains off.
 2. **Plugged in**, **On battery** and **Both** each save a complete source policy. A policy change ends the old generation before starting another or waiting for a matching source. The switch, Command-K, a timed start and Option-click all use the same activation path. Only an explicit automatic request can start a new session on relaunch.
 3. The app checks the signed bundle, installed helper bytes, enrollment for this app and owner, and launchd state. Independent probes run in parallel between metadata samples. A changed fingerprint invalidates the result.
 4. The raw-XPC client and helper authenticate each other. The old user-owned activation lease has no authority. The service uses neither `WatchPaths` nor `StartInterval`.
@@ -247,7 +247,7 @@ Release identity schema 3 pairs each reference build with a macOS version in `pa
 
 An exact reference keeps its existing behavior. For any other build, the three-character build prefix and the macOS major and minor versions must match the same reference. Both the build revision and the patch number must increase. Numeric fields must be canonical ASCII. For example, `26.7.4` (`25G429`) resolves to `25G342`, and `27.2.1` with a later matching 26B build resolves to `26B123`. A missing or malformed patch version, a suffixed build or a different version line grants no new activation. A valid reference alone can only support recovery on an unknown OS.
 
-The app verifies the exact enrolled owner, app and helper identities. The helper independently checks the same reference in its launch arguments and enrollment policy before allowing activation. A patch never relaxes the live boot, caller, session, power or rollback checks. Both processes require a readable AC sleep timer in the range the helper can restore, plus the battery timer when selected. The packaged app uses `CFBundleShortVersionString=0.7.3`, `CFBundleVersion=34` and helper version `34`. The helper retains the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
+The app verifies the exact enrolled owner, app and helper identities. The helper independently checks the same reference in its launch arguments and enrollment policy before allowing activation. A patch never relaxes the live boot, caller, session, power or rollback checks. Both processes require a readable AC sleep timer in the range the helper can restore, plus the battery timer when selected. The packaged app uses `CFBundleShortVersionString=0.8.0`, `CFBundleVersion=35` and helper version `35`. The helper retains the authenticated raw-XPC Mach service. A `WatchPaths` trigger cannot start a lease.
 
 Automatic gates build, test, sign, mount, and inspect artifacts without launching the app or changing power state. The live canary is separate.
 
@@ -258,3 +258,9 @@ The GUI observes verified active sessions. An IOPMrootDomain clamshell notificat
 The controller compares panel brightness with its last applied level before each fade frame, on the next sensor update, before a retry and on exit. An external change cancels the fade and its saved restore. A real close or a new tilt from fully open starts a new cycle. A three-degree threshold filters idle hinge jitter while preserving slow motion.
 
 The app resolves DisplayServices dynamically and checks for a built-in online panel at each access. This private API can change with macOS. Missing support never redirects writes to an external monitor. Brightness has no helper, login-item or sleep-setting authority.
+
+## Mute on lid close
+
+The GUI uses the same clamshell switch and verified session as the display. An angle reading alone cannot mute sound. The output preference defaults to on and works independently of the display mode. A session ending with the lid closed defers restoration until the next confirmed open. Turning off the preference or quitting normally releases the app’s mutes.
+
+Core Audio observes the default output while closed. Each newly selected device with a writable main mute control can be muted once per close. The controller verifies the device ID and UID, serializes delayed writes, and yields to manual changes. It never changes volume levels or input devices. Only this process tracks its outstanding changes. After a crash, an existing mute is left alone.

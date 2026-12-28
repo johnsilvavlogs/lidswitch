@@ -63,8 +63,8 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
 
     private var statusItem: NSStatusItem?
     private var statusObservation: AnyCancellable?
-    private var brightness: LidBrightnessController?
-    private var brightnessObservation: AnyCancellable?
+    private var lid: LidController?
+    private var lidObservation: AnyCancellable?
     private var wakeObservation: AnyCancellable?
     private var powerOffObservation: AnyCancellable?
     private var automaticObservation: AnyCancellable?
@@ -79,12 +79,12 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let controller = Self.controller else { return }
-        let brightness = LidBrightnessController()
-        self.brightness = brightness
-        brightness.start()
-        brightnessObservation = controller.$snapshot.map(\.sessionActive)
+        let lid = LidController(output: SystemAudioOutput())
+        self.lid = lid
+        lid.start()
+        lidObservation = controller.$snapshot.map(\.sessionActive)
             .removeDuplicates()
-            .sink { [weak brightness] in brightness?.setActive($0) }
+            .sink { [weak lid] in lid?.setActive($0) }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.autosaveName = LidSwitchStatusButton.identifier
         statusItem = item
@@ -226,7 +226,7 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     }
 
     private func openControlPanel(anchor: NSRect? = nil, activate: Bool = true) {
-        guard let controller = Self.controller, let brightness,
+        guard let controller = Self.controller, let lid,
               let confirmationPresenter = Self.confirmationPresenter else {
             return
         }
@@ -237,7 +237,7 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
             let hostingController = NSHostingController(
                 rootView: LidSwitchPanel(
                     controller: controller,
-                    brightness: brightness,
+                    lid: lid,
                     confirmationPresenter: confirmationPresenter,
                     panelState: panelState
                 ).frame(width: 368)
@@ -321,8 +321,8 @@ final class LidSwitchApplicationDelegate: NSObject, NSApplicationDelegate, NSWin
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        brightnessObservation?.cancel()
-        brightness?.stop()
+        lidObservation?.cancel()
+        lid?.stop()
         DistributedNotificationCenter.default().removeObserver(self, name: AutomaticLaunchRegistration.started, object: nil)
         attention?.cancel()
         automaticObservation?.cancel()

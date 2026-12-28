@@ -10,6 +10,8 @@ The helper reads local power state through IOKit and macOS's local power-prefere
 
 The menu bar app uses the lid switch and, in Follow lid angle mode, local hinge readings. It keeps the display preference, a pending brightness level for recovery and the most recent confirmed zero-brightness time in your local preferences. It does not store a history of angles.
 
+The app saves your **Mute on lid close** choice locally. While the lid is closed, it checks the default sound output and tracks which devices it muted in memory. It never records audio, accesses the microphone or saves audio device identifiers.
+
 ## Power sources and recovery
 
 LidSwitch remembers which power sources you selected. Battery protection and

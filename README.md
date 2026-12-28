@@ -2,13 +2,15 @@
 
 LidSwitch is a native macOS menu bar app that keeps your Mac awake while its lid is closed. Turn on **Keep Mac awake** and choose whether it works **Plugged in**, **On battery**, or both.
 
-LidSwitch `0.7.3` (build `34`) is a candidate for macOS `26.7.3` (`25G342`), macOS `27.2` (`26B123`) and compatible later patches in those two lines. A patch such as `26.7.4` (`25G429`) can use the same helper after fresh checks. Earlier versions still require the exact macOS builds listed in their [release notes](https://github.com/johnsilvavlogs/lidswitch/releases).
+LidSwitch `0.8.0` (build `35`) is a candidate for macOS `26.7.3` (`25G342`), macOS `27.2` (`26B123`) and compatible later patches in those two lines. A patch such as `26.7.4` (`25G429`) can use the same helper after fresh checks. Earlier versions still require the exact macOS builds listed in their [release notes](https://github.com/johnsilvavlogs/lidswitch/releases).
 
 LidSwitch dims the **Built-in display** to 0% when you close the lid while **Awake** and brings it to 100% when you reopen it. External displays keep their brightness.
 
 - **Follow lid angle** is the default. The screen fades as the lid moves through the last 75° of travel. Pause partway and the screen holds its level. Reverse direction before closing and the screen returns to your original brightness. If you use the brightness keys or slider, your setting takes priority until you close the lid or start a new tilt from fully open.
 - **On close and open** switches directly between 0% and 100%. LidSwitch also uses this behavior if the angle sensor is unavailable.
 - **Off** leaves brightness to you. The brightness choice is independent of the keep-awake switch. **Options** shows the latest time LidSwitch confirmed 0% with the lid closed.
+
+**Mute on lid close** is on by default. While **Awake**, closing the lid mutes the current sound output. Reopening restores sound if LidSwitch muted it. An output you already muted stays muted. You can change mute yourself while the lid is closed or turn this option off independently of brightness. Volume levels and the microphone stay unchanged.
 
 Turn on **Resume automatically** once to start now, at login and after an interruption. LidSwitch checks that the login item starts, even after an update. When it reopens quietly, it verifies the helper and your sleep settings before starting a new session.
 
@@ -29,7 +31,7 @@ Opening LidSwitch from Finder or Spotlight brings up the controls, even when the
 ## Safety model
 
 - Protection starts off by default. Battery operation and automatic resume each require an explicit choice. The login item runs only for your account and the selected sources. If macOS asks, allow LidSwitch under **System Settings → General → Login Items & Extensions**.
-- First setup installs helper version `34` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
+- First setup installs helper version `35` into the root-owned `Current` release directory and removes old startup artifacts. macOS may ask for administrator approval during setup, updates, repairs or removal. Ordinary switching and quitting use the installed helper.
 - **Keep Mac awake** starts protection on a selected, known power source after live state and bundle checks pass.
 - The app begins one authenticated process-bound raw-XPC session. The helper chooses its same-boot monotonic deadline, capped at 30 seconds, and the app renews every 8 seconds.
 - The compiled helper validates the enrolled caller identity, exact live process tuple, session UUID, private recovery authority, power source, build, and native power-preference state.
