@@ -167,3 +167,35 @@ struct LidSessionTimer: View {
         .help(deadline == nil ? "More durations" : "Change the timer starting now")
     }
 }
+
+struct LidMuteControl: View {
+    @ObservedObject var mute: LidMuteController
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "speaker.slash")
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 17)
+                .foregroundStyle(mute.enabled ? Color.lidAccent : .secondary)
+                .accessibilityHidden(true)
+            Toggle(isOn: Binding(get: { mute.enabled }, set: mute.select)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mute on lid close").font(.system(size: 13, weight: .medium))
+                    Text(mute.detail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .toggleStyle(.switch)
+            .tint(.lidAccent)
+            .controlSize(.small)
+            .accessibilityLabel("Mute on lid close")
+            .accessibilityHint(mute.detail)
+        }
+        .frame(minHeight: 36)
+        .help("While Awake, mute the sound output when the lid closes. If it was already muted, it stays muted.")
+    }
+}

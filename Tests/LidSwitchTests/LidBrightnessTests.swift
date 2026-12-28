@@ -76,7 +76,7 @@ final class LidBrightnessTests: XCTestCase {
     func testInactiveAndInstantModesAndTimerWhileClosed() {
         let sensor = TestSensor()
         let display = TestPanel()
-        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        let controller = LidController(sensor: sensor, display: display, output: TestAudioOutput(), defaults: nil)
         controller.start()
         defer { controller.stop() }
         sensor.send(true)
@@ -105,7 +105,7 @@ final class LidBrightnessTests: XCTestCase {
         let sensor = TestSensor()
         sensor.supportsAngle = false
         let display = TestPanel()
-        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        let controller = LidController(sensor: sensor, display: display, output: TestAudioOutput(), defaults: nil)
         controller.start()
         defer { controller.stop() }
         controller.setActive(true)
@@ -125,7 +125,7 @@ final class LidBrightnessTests: XCTestCase {
     func testPartialOpeningStaysProportionalAndManualLevelWinsUntilNextTilt() async throws {
         let sensor = TestSensor()
         let display = TestPanel()
-        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        let controller = LidController(sensor: sensor, display: display, output: TestAudioOutput(), defaults: nil)
         controller.start()
         controller.setActive(true)
         sensor.send(true)
@@ -153,7 +153,7 @@ final class LidBrightnessTests: XCTestCase {
     func testManualIncreaseDuringFrameCancelsFadeAndPendingRecheckUntilRealClose() async throws {
         let sensor = TestSensor()
         let display = TestPanel()
-        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        let controller = LidController(sensor: sensor, display: display, output: TestAudioOutput(), defaults: nil)
         controller.start()
         defer { controller.stop() }
         controller.setActive(true)
@@ -178,7 +178,7 @@ final class LidBrightnessTests: XCTestCase {
     func testBrightnessKeysBeforeDelayedCheckAndDuringReversalDoNotFightRestore() async throws {
         let sensor = TestSensor()
         let display = TestPanel()
-        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        let controller = LidController(sensor: sensor, display: display, output: TestAudioOutput(), defaults: nil)
         controller.start()
         defer { controller.stop() }
         controller.setActive(true)
@@ -208,7 +208,7 @@ final class LidBrightnessTests: XCTestCase {
     func testReactivationSeedsAngleAndRapidRecloseCancelsAnInFlightFade() async throws {
         let sensor = TestSensor()
         let display = TestPanel()
-        let controller = LidBrightnessController(sensor: sensor, display: display, defaults: nil)
+        let controller = LidController(sensor: sensor, display: display, output: TestAudioOutput(), defaults: nil)
         controller.start()
         defer { controller.stop() }
         controller.setActive(true)
@@ -237,7 +237,7 @@ final class LidBrightnessTests: XCTestCase {
 }
 
 @MainActor
-private final class TestSensor: LidReading {
+final class TestSensor: LidReading {
     var onChange: ((Int?) -> Void)?
     var closed: Bool? = false
     let hasSwitchEvents = true

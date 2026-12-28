@@ -3,7 +3,7 @@
 ## Requirements
 
 - Apple Silicon Mac
-- For the `0.7.3` candidate, macOS `26.7.3` (`25G342`) or `27.2` (`26B123`), or a compatible later patch within `26.7.x` or `27.2.x`
+- For the `0.8.0` candidate, macOS `26.7.3` (`25G342`) or `27.2` (`26B123`), or a compatible later patch within `26.7.x` or `27.2.x`
 - Administrator access to install, update, repair or remove the helper
 
 ## Install the manual build

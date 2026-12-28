@@ -84,7 +84,7 @@ final class LidSwitchPanelState: @MainActor ObservableObject {
 
 struct LidSwitchPanel: View {
     let controller: PowerController
-    @ObservedObject var brightness: LidBrightnessController
+    @ObservedObject var lid: LidController
     let confirmationPresenter: NativeConfirmationPresenter
     @ObservedObject var panelState: LidSwitchPanelState
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
@@ -143,6 +143,7 @@ struct LidSwitchPanel: View {
                 }
 
                 brightnessControl
+                LidMuteControl(mute: lid.mute)
 
                 if summary.showsTimer {
                     LidSessionTimer(isOn: content.isOn,
@@ -173,18 +174,18 @@ struct LidSwitchPanel: View {
             Image(systemName: "sun.max")
                 .font(.system(size: 14, weight: .medium))
                 .frame(width: 17)
-                .foregroundStyle(brightness.mode == .off ? Color.secondary : .lidAccent)
+                .foregroundStyle(lid.mode == .off ? Color.secondary : .lidAccent)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Built-in display").font(.system(size: 13, weight: .medium))
-                Text(brightness.detail)
+                Text(lid.detail)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Picker("Built-in display brightness", selection: Binding(
-                get: { brightness.mode }, set: brightness.select
+                get: { lid.mode }, set: lid.select
             )) {
                 ForEach(LidBrightnessMode.allCases, id: \.self) { mode in
                     Text(mode.title).tag(mode)
@@ -193,7 +194,7 @@ struct LidSwitchPanel: View {
             .labelsHidden()
             .controlSize(.small)
             .fixedSize()
-            .accessibilityHint(brightness.detail)
+            .accessibilityHint(lid.detail)
         }
         .frame(minHeight: 36)
         .help("While Awake, dim the built-in display when closing the lid and brighten it when opening.")
@@ -334,7 +335,7 @@ struct LidSwitchPanel: View {
             Menu {
                 Text(content.systemSummary)
                 Text(content.status.detail)
-                if let lastClose = brightness.lastClose {
+                if let lastClose = lid.lastClose {
                     Text("Closed at 0% · \(lastClose.formatted(date: .abbreviated, time: .shortened))")
                 }
                 Text("Option-click the menu bar icon to turn on or off.")

@@ -2,11 +2,12 @@ import AppKit
 import Combine
 
 /// Owned by the GUI only. Neither the privileged helper nor the login item
-/// needs display access. All events and delayed reads are serialized on main.
+/// needs display or audio access. All events and delayed reads are serialized on main.
 @MainActor
-final class LidBrightnessController: ObservableObject {
+final class LidController: ObservableObject {
     private static let modeKey = "lidBrightnessMode"
     private static let restoreKey = "lidBrightnessRestore"
+    let mute: LidMuteController
     private let sensor: any LidReading
     private let motion = LidMotion()
     private let display: (any DisplayBrightness)?
@@ -24,7 +25,8 @@ final class LidBrightnessController: ObservableObject {
     @Published private(set) var lastClose: Date?
 
     init(sensor: any LidReading = LidSensor(), display: (any DisplayBrightness)? = BuiltInDisplay(),
-         defaults: UserDefaults? = .standard) {
+         output: any AudioOutput, defaults: UserDefaults? = .standard) {
+        mute = LidMuteController(output: output, sensor: sensor, defaults: defaults)
         self.sensor = sensor
         self.display = display
         self.defaults = defaults
@@ -87,7 +89,7 @@ final class LidBrightnessController: ObservableObject {
             detail = "0% closed, 100% open."
         }
         fallback?.cancel()
-        if !sensor.hasSwitchEvents && (effectiveMode != .off || policy.pendingRestore != nil) {
+        if !sensor.hasSwitchEvents && (active || policy.pendingRestore != nil || mute.hasPendingRestore) {
             fallback = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -99,8 +101,11 @@ final class LidBrightnessController: ObservableObject {
     }
 
     private func refresh(angle: Int? = nil, checkingOpen: Bool = false) {
-        guard let display, effectiveMode != .off || policy.pendingRestore != nil else { return }
         let closed = sensor.closed
+        mute.update(active: active, closed: closed)
+        if closed == nil && mute.hasPendingRestore { recheck(after: .seconds(2)) }
+        if !active && !mute.hasPendingRestore && policy.pendingRestore == nil { fallback?.cancel() }
+        guard let display, effectiveMode != .off || policy.pendingRestore != nil else { return }
         let level = display.brightness()
         if closed == false { _ = yieldToManualChange(level) }
         let previous = policy
@@ -184,7 +189,7 @@ final class LidBrightnessController: ObservableObject {
             expectedLevel = nil
             defaults?.removeObject(forKey: Self.restoreKey)
             failures = 0
-            if effectiveMode == .off { fallback?.cancel() }
+            if !active && !mute.hasPendingRestore { fallback?.cancel() }
         } else {
             failures += 1
             recheck(after: failures <= 3 ? .milliseconds(200) : .seconds(5))
@@ -209,6 +214,7 @@ final class LidBrightnessController: ObservableObject {
         if let level = policy.pendingRestore, let display, display.set(level) {
             defaults?.removeObject(forKey: Self.restoreKey)
         }
+        mute.restore()
         sensor.stop()
     }
 }
